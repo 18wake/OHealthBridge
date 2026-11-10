@@ -2,25 +2,33 @@ package dev.ohealth.bridge.clock;
 
 import android.content.Context;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 import dev.ohealth.bridge.Xp;
+import dev.ohealth.bridge.util.Diag;
 
 /**
- * ClockLinkManager / AlarmDataController 解析器。
+ * ClockLinkManager / AlarmDataController 解析器 (支持 6.7.x - 6.10.x)。
  *
- * 目标 App 版本差异:
- *  - 6.9.x: AlarmDataController 为 Kotlin lazy 属性, 公开 getMAlarmDataController(),
- *           调用即自动创建, 无任何 OPROM 依赖 —— 直接用。
- *  - 6.7.x: init(Context) 网关内直接赋值字段 mAlarmDataController —— 仿修改版,
- *           反射设 mContext 字段(若存在) + init(ctx) + 读字段。
+ * 旧版 (6.7 - 6.9):
+ *  - 6.9.x: AlarmDataController 为 Kotlin lazy 属性, 公开 getMAlarmDataController();
+ *  - 6.7.x: init(Context) 网关内直接赋值字段 mAlarmDataController;
  *  - 兜底: mAlarmDataController$delegate (kotlin.Lazy) 调 getValue()。
+ *
+ * 新版 (6.10+): 类名被 R8 混淅
+ *  - ClockLinkManager -> com.heytap.wearable.watch.clock.manager.f
+ *      字段 a/b/c 均为 kotlin.Lazy: a->AlarmDataController(d), b->Global(g), c->Third(h)
+ *  - AlarmDataController -> com.heytap.wearable.watch.clock.manager.d
+ *      方法名保留: alarmClockRing(PlatformClockInfo) / dismissClock(J) / snoozeClock(J)
  */
 public final class ClockLink {
 
     private static final String TAG = "OHealthBridge.ClockLink";
     private static final String CLM = "com.heytap.wearable.watch.clock.manager.ClockLinkManager";
     private static final String ADC = "com.heytap.wearable.watch.clock.manager.AlarmDataController";
+    private static final String NEW_CLM = "com.heytap.wearable.watch.clock.manager.f";
+    private static final String NEW_ADC = "com.heytap.wearable.watch.clock.manager.d";
 
     private static boolean sLoggedUnavailable = false;
 
@@ -32,11 +40,28 @@ public final class ClockLink {
         getAlarmController(null);
     }
 
+    /** 判断对象是否具备 alarmClockRing(PlatformClockInfo) 能力 */
+    private static boolean looksLikeAlarmController(Object o) {
+        if (o == null) {
+            return false;
+        }
+        try {
+            Class<?> info = Xp.findClass("com.coloros.platformalarmclock.PlatformClockInfo");
+            o.getClass().getMethod("alarmClockRing", info);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /**
      * 取 AlarmDataController 实例(按版本多策略)。
      * @param context 可空; 仅旧版 init(Context) 需要
      */
     public static Object getAlarmController(Context context) {
+        Object found = null;
+
+        // ---- 旧版 (6.7 - 6.9) ----
         try {
             Class<?> clmCls = Xp.findClass(CLM);
             Object clm = resolveManager(clmCls);
@@ -46,50 +71,95 @@ public final class ClockLink {
                 Method m = clmCls.getMethod("getMAlarmDataController");
                 Object r = m.invoke(clm);
                 if (r != null) {
-                    dev.ohealth.bridge.util.Diag.record("clocklink", "strategy1 ok");
-                    return r;
+                    Diag.record("clocklink", "strategy1 ok");
+                    found = r;
                 }
-                dev.ohealth.bridge.util.Diag.record("clocklink", "strategy1 null");
             } catch (Throwable ignored) {
             }
 
             // 策略2: 直接字段 (6.7.x)
-            Object ctrl = getFieldValue(clm, "mAlarmDataController");
-            if (ctrl != null) {
-                return ctrl;
+            if (found == null) {
+                found = getFieldValue(clm, "mAlarmDataController");
+                if (found != null) {
+                    Diag.record("clocklink", "strategy2 ok");
+                }
             }
 
             // 策略3: 旧版 init(Context) 赋值后再读
-            try {
-                if (hasMethod(clmCls, "init", Context.class) && context != null) {
-                    Xp.callMethod(clm, "init", context);
-                    Object after = getFieldValue(clm, "mAlarmDataController");
-                    if (after != null) {
-                        return after;
-                    }
-                    // init 后仍无 → 旧版网关在 OPPO 分支内, 手动 new 并赋值(镜像修改版做法)
+            if (found == null && context != null && hasMethod(clmCls, "init", Context.class)) {
+                Xp.callMethod(clm, "init", context);
+                found = getFieldValue(clm, "mAlarmDataController");
+                if (found == null) {
+                    // 旧版网关在 OPPO 分支内, 手动 new 并赋值
                     Object created = Xp.newInstance(Xp.findClass(ADC));
                     trySetField(clm, "mContext", context);
                     trySetField(clm, "mAlarmDataController", created);
-                    return created;
+                    found = created;
                 }
-            } catch (Throwable ignored) {
+                if (found != null) {
+                    Diag.record("clocklink", "strategy3 ok");
+                }
             }
 
             // 策略4: lazy delegate
-            Object delegate = getFieldValue(clm, "mAlarmDataController$delegate");
-            if (delegate != null) {
-                return Xp.callMethod(delegate, "getValue");
+            if (found == null) {
+                Object delegate = getFieldValue(clm, "mAlarmDataController$delegate");
+                if (delegate != null) {
+                    found = Xp.callMethod(delegate, "getValue");
+                    if (found != null) {
+                        Diag.record("clocklink", "strategy4 ok");
+                    }
+                }
             }
-
-            return null;
-        } catch (Throwable t) {
-            if (!sLoggedUnavailable) {
-                sLoggedUnavailable = true;
-                Xp.log(TAG, "getAlarmController failed: " + t);
-            }
-            return null;
+        } catch (Throwable ignoredOld) {
+            // 新版下旧类名不存在, 正常
         }
+
+        if (found != null) {
+            return found;
+        }
+
+        // ---- 新版 (6.10+): manager.f INSTANCE + kotlin.Lazy 字段 ----
+        try {
+            Class<?> f = Xp.findClass(NEW_CLM);
+            Object inst = Xp.getStaticObjectField(f, "INSTANCE");
+            if (inst != null) {
+                for (Field fl : f.getDeclaredFields()) {
+                    if (!"kotlin.Lazy".equals(fl.getType().getName())) {
+                        continue;
+                    }
+                    fl.setAccessible(true);
+                    Object lazy = fl.get(inst);
+                    if (lazy == null) {
+                        continue;
+                    }
+                    Object ctrl = Xp.callMethod(lazy, "getValue");
+                    if (looksLikeAlarmController(ctrl)) {
+                        Diag.record("clocklink", "strategy5 ok(field=" + fl.getName() + ")");
+                        return ctrl;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Diag.record("clocklink", "strategy5 failed: " + t);
+        }
+
+        // ---- 新版兜底: 直接实例化 manager.d ----
+        try {
+            Object ctrl = Xp.newInstance(Xp.findClass(NEW_ADC));
+            if (ctrl != null) {
+                Diag.record("clocklink", "strategy6 ok(direct new)");
+                return ctrl;
+            }
+        } catch (Throwable t) {
+            Diag.record("clocklink", "strategy6 failed: " + t);
+        }
+
+        if (!sLoggedUnavailable) {
+            sLoggedUnavailable = true;
+            Xp.log(TAG, "getAlarmController: all strategies failed");
+        }
+        return null;
     }
 
     /**
@@ -100,12 +170,12 @@ public final class ClockLink {
     private static Object resolveManager(Class<?> clmCls) {
         Object m = Xp.getStaticObjectField(clmCls, "INSTANCE");
         if (m != null) {
-            dev.ohealth.bridge.util.Diag.record("clocklink", "singleton=INSTANCE");
+            Diag.record("clocklink", "singleton=INSTANCE");
             return m;
         }
         m = Xp.callStaticMethod(clmCls, "getInstance");
         if (m != null) {
-            dev.ohealth.bridge.util.Diag.record("clocklink", "singleton=getInstance");
+            Diag.record("clocklink", "singleton=getInstance");
         }
         return m;
     }

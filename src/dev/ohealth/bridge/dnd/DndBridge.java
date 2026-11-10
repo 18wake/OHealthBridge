@@ -30,12 +30,7 @@ public final class DndBridge {
     private static Context ctx() {
         Context c = Diag.getTargetContext();
         if (c == null) {
-            try {
-                Class<?> holder = Xp.findClass(
-                        "com.heytap.health.base.base.GlobalApplicationHolder");
-                c = (Context) Xp.callStaticMethod(holder, "getAppContext");
-            } catch (Throwable ignored) {
-            }
+            c = dev.ohealth.bridge.Targets.appContext();
         }
         return c != null ? c.getApplicationContext() : null;
     }

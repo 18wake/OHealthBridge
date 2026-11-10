@@ -218,12 +218,11 @@ public final class AlarmBridge {
         }
     }
 
-    /** dismissClock 内部依赖 buildByMac/getBoundDeviceByMac, 拿不到设备对象时会抛异常 */
+    /** dismissClock 内部依赖设备能力对象, 拿不到时会抛异常; 此处直接以命令号兜底 */
     private static void sendAlarmCommandFallback(String kind) {
         int cmd = -1;
         try {
-            Object mgrApi = Xp.getStaticObjectField(
-                    Xp.findClass("com.heytap.health.devicemanager.client.DMHeytap"), "managerApi");
+            Object mgrApi = dev.ohealth.bridge.Targets.managerApi();
             Object mac = Xp.callMethod(mgrApi, "getCurrentConnectId");
             Object ability = Xp.callStaticMethod(
                     Xp.findClass("com.heytap.health.deviceability.ClockAbilityTool"),
@@ -234,13 +233,20 @@ public final class AlarmBridge {
                 cmd = (Integer) v;
             }
         } catch (Throwable ignored) {
+            // 6.10+ 无 ClockAbilityTool, 使用默认命令号 (旧类型 7/8, 新类型 22/23)
         }
         if (cmd < 0) {
             cmd = "SNOOZE".equals(kind) ? 23 : 22; // ClockAbility 新类型默认值
         }
         try {
             Object controller = ClockLink.getAlarmController(sContext);
-            Method sm = Xp.findMethodExact(controller.getClass(), "sendAlarmCommand", int.class);
+            Method sm;
+            try {
+                sm = Xp.findMethodExact(controller.getClass(), "sendAlarmCommand", int.class);
+            } catch (Throwable t610) {
+                // 6.10+ 混淆名 manager.d.b(I)
+                sm = Xp.findMethodExact(controller.getClass(), "b", int.class);
+            }
             sm.invoke(controller, Integer.valueOf(cmd));
             sWatchCommandSent = true;
             Diag.record("watch_command_result", "fallback sendAlarmCommand(" + cmd + ") ok"
@@ -252,16 +258,7 @@ public final class AlarmBridge {
     }
 
     private static boolean isCurrentConnected() {
-        try {
-            Object mgrApi = Xp.getStaticObjectField(
-                    Xp.findClass("com.heytap.health.devicemanager.client.DMHeytap"), "managerApi");
-            Method m = Xp.findClass("com.heytap.health.devicemanager.client.api.DMManagerApi")
-                    .getMethod("isCurrentConnected");
-            Object r = m.invoke(mgrApi);
-            return Boolean.TRUE.equals(r);
-        } catch (Throwable t) {
-            return false;
-        }
+        return dev.ohealth.bridge.Targets.isCurrentConnected();
     }
 
     /* ================= 手表→手机: 关闭 / 贪睡 ================= */

@@ -121,6 +121,18 @@ public final class Xp {
         }
     }
 
+    /** 直接按 Method 对象挂 Hook (用于混淆后按名找不到的方法) */
+    public static boolean hookMethod(java.lang.reflect.Method m, MethodHook hook) {
+        try {
+            m.setAccessible(true);
+            sXp.hook(m).intercept(hook);
+            return true;
+        } catch (Throwable t) {
+            log("OHealthBridge", "hook failed: "
+                    + (m == null ? "null" : m.toString()), t);
+            return false;
+        }
+    }
     public static int hookAllMethods(Class<?> cls, String name, MethodHook hook) {
         int n = 0;
         for (Class<?> k = cls; k != null; k = k.getSuperclass()) {
@@ -294,3 +306,4 @@ public final class Xp {
         return out;
     }
 }
+

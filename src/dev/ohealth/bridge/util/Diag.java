@@ -51,15 +51,10 @@ public final class Diag {
         Context c = sTargetContext;
         if (c == null) {
             // fallback: 直接向目标 App 要上下文(v2.7 起任何 hook 回调都可能先于 anchor 触发)
-            try {
-                Class<?> holder = dev.ohealth.bridge.Xp.findClass(
-                        "com.heytap.health.base.base.GlobalApplicationHolder");
-                Object appCtx = dev.ohealth.bridge.Xp.callStaticMethod(holder, "getAppContext");
-                if (appCtx instanceof Context) {
-                    sTargetContext = (Context) appCtx;
-                    c = sTargetContext;
-                }
-            } catch (Throwable ignored) {
+            Context fallback = dev.ohealth.bridge.Targets.appContext();
+            if (fallback != null) {
+                sTargetContext = fallback;
+                c = sTargetContext;
             }
         }
         if (c == null) {

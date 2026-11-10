@@ -11,6 +11,7 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 
+import dev.ohealth.bridge.Targets;
 import dev.ohealth.bridge.Xp;
 import dev.ohealth.bridge.util.Diag;
 
@@ -290,6 +291,14 @@ public final class DndSync {
             Diag.record("dnd_support", "cmd110 support=1 result=" + r + " pid="
                     + android.os.Process.myPid() + " @" + now);
         } catch (Throwable t) {
+            if (Targets.isNewGen()) {
+                // 6.10+: support 由组包链路自带 (readDNDFromPhone 已 setSupportLinkage(1)),
+                // 触发一次原生初始化即可
+                boolean ok = Targets.tryInitDnd();
+                Diag.record("dnd_support", "native init ok=" + ok
+                        + " (direct failed: " + t + ")");
+                return;
+            }
             try {
                 Object c = companion();
                 Method m = Xp.findMethodExact(c.getClass(),
@@ -306,6 +315,15 @@ public final class DndSync {
     /* ---------------- 实际下发 ---------------- */
 
     private static String sendToWatch(boolean enable, int changedAt) {
+        // v2.20: 6.10+ 优先走 App 原生全量同步
+        // (新版 readDNDFromPhone 已自带 setSupportLinkage(1), 本 hook 注入真实状态)
+        if (Targets.isNewGen()) {
+            String r = Targets.triggerPhoneDndSync("OHealthBridge:" + (enable ? 1 : 0));
+            Diag.record("dnd_send_native", r + " @" + System.currentTimeMillis());
+            if (!r.startsWith("FAILED")) {
+                return r;
+            }
+        }
         Object evt;
         try {
             byte[] bytes = buildProtoBytes(enable, changedAt, 1);
@@ -316,7 +334,7 @@ public final class DndSync {
             return legacyChangeDeviceDND(enable, changedAt);
         }
         try {
-            Object mgrApi = Xp.getStaticObjectField(Xp.findClass(DMHEYTAP), "managerApi");
+            Object mgrApi = Targets.managerApi();
             Object nodeId = getActiveNodeId(mgrApi);
             return sendViaCallApi(nodeId, evt);
         } catch (Throwable t) {
@@ -386,13 +404,21 @@ public final class DndSync {
     }
 
     private static Object sendViaMessageApi(Object evt) throws Exception {
-        Object dp = Xp.getStaticObjectField(Xp.findClass(DMHEYTAP), "devicePrimary");
-        Object api = Xp.getObjectField(dp, "messageApi");
-        if (api == null) {
-            throw new IllegalStateException("messageApi=null");
+        try {
+            Object dp = Xp.getStaticObjectField(Xp.findClass(DMHEYTAP), "devicePrimary");
+            Object api = Xp.getObjectField(dp, "messageApi");
+            if (api == null) {
+                throw new IllegalStateException("messageApi=null");
+            }
+            Method sm = Xp.findClass(MESSAGE_API).getMethod("sendMessage", Xp.findClass(MESSAGE_EVENT));
+            return sm.invoke(api, evt);
+        } catch (Throwable oldFail) {
+            // 6.10+: ys.n.devicePrimary.b(dt.h).d(MessageEvent)
+            if (Targets.sendMessageToWatch(evt)) {
+                return "native primary(dt.h)";
+            }
+            throw oldFail;
         }
-        Method sm = Xp.findClass(MESSAGE_API).getMethod("sendMessage", Xp.findClass(MESSAGE_EVENT));
-        return sm.invoke(api, evt);
     }
 
     /** 最后兜底: 复用 App 自带 changeDeviceDND(Z,I) (proto 里 supportLinkage=0) */
