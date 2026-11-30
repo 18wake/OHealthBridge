@@ -15,6 +15,8 @@ import dev.ohealth.bridge.alarm.AlarmBridge;
 import dev.ohealth.bridge.clock.ClockLink;
 import dev.ohealth.bridge.dnd.DndBridge;
 import dev.ohealth.bridge.dnd.DndSync;
+import dev.ohealth.bridge.fluid.AmapFluidBridge;
+import dev.ohealth.bridge.fluid.AmapRouteSource;
 import dev.ohealth.bridge.util.Diag;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -30,7 +32,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.20";
+    public static final String MODULE_VERSION = "2.43";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -59,6 +61,18 @@ public class HookEntry extends XposedModule {
 
     private void installAll(String pkg, ClassLoader cl, String phase) {
         try {
+            if (AmapRouteSource.AMAP_PACKAGE.equals(pkg)
+                    && AmapRouteSource.AMAP_PACKAGE.equals(sProcessName)) {
+                synchronized (HookEntry.class) {
+                    if (sInstalled) {
+                        return;
+                    }
+                    sInstalled = true;
+                }
+                Xp.setAppClassLoader(cl);
+                AmapRouteSource.install(this);
+                return;
+            }
             if (!TARGET_PKG.equals(pkg)) {
                 return;
             }
@@ -92,6 +106,10 @@ public class HookEntry extends XposedModule {
             // v2.14: DND 类一律延迟到 Application.onCreate 之后安装, 早期绝不触碰
             // DoNotDisturbManager / DoNotDisturbRepository (见 hookAppAnchor / onAppReady)
             if (Config.get().alarmSync) installAlarmHooks();
+            if ((TARGET_PKG + ":transport").equals(sProcessName)) {
+                Diag.record("amap_fluid_enabled", String.valueOf(Config.get().amapFluidSync));
+                AmapFluidBridge.install(Config.get().amapFluidSync);
+            }
             installInitHooks();
             Diag.record("module_state", "installed_all_hooks");
         } catch (Throwable t) {
@@ -229,7 +247,7 @@ public class HookEntry extends XposedModule {
                                 Diag.record("watch_dnd_raw", "mac=" + mac + " svc=" + svc
                                         + " cmd=" + cmd + " dataLen=" + len
                                         + " @" + System.currentTimeMillis());
-                                if (data instanceof byte[]) {
+                                if ("1".equals(svc) && "109".equals(cmd) && data instanceof byte[]) {
                                     Object proto = Xp.callStaticMethod(Xp.findClass(
                                             "com.heytap.health.protocol.dnd.DNDProto$DoNotDisturb"),
                                             "parseFrom", data);
@@ -338,8 +356,14 @@ public class HookEntry extends XposedModule {
             "moresettings",
     };
     private static final String[] LINKAGE_STACK_EXACT = {
-            "mt.c", // 新版 MessageEventBuild (DeviceInfoRequesterData 组包)
+            "mt.c", // 6.10.15 DeviceInfoRequesterData 组包
+            "tt.c", // 6.11.10 DeviceInfoRequesterData 组包
     };
+
+    private static boolean isHandshakeCaller(String systemUtilsClass) {
+        String expected = Targets.gen() == Targets.GEN_611 ? "tt.c" : "mt.c";
+        return expected.equals(directCallerOf(systemUtilsClass));
+    }
 
     private void installUiGateHooks() {
         // 1. 勿扰设置页闸门 (仅旧版; 新版由 sleep.e#b isPhoneSupportDND hook 覆盖)
@@ -405,7 +429,7 @@ public class HookEntry extends XposedModule {
                                     return result;
                                 }
                                 if (stackHit(LINKAGE_STACK_CONTAINS, LINKAGE_STACK_EXACT)
-                                        || directCallerOf(suName).equals("mt.c")) {
+                                        || isHandshakeCaller(suName)) {
                                     return Integer.valueOf(17);
                                 }
                                 return result;
@@ -447,7 +471,7 @@ public class HookEntry extends XposedModule {
                                     return result;
                                 }
                                 if (stackHit(LINKAGE_STACK_CONTAINS, LINKAGE_STACK_EXACT)
-                                        || directCallerOf(suName).equals("mt.c")) {
+                                        || isHandshakeCaller(suName)) {
                                     return Boolean.TRUE;
                                 }
                                 return result;
@@ -460,7 +484,7 @@ public class HookEntry extends XposedModule {
                                 if (Boolean.TRUE.equals(result)) {
                                     return result;
                                 }
-                                return directCallerOf(suName).equals("mt.c")
+                                return isHandshakeCaller(suName)
                                         ? Boolean.TRUE : result;
                             }
                         });
@@ -687,7 +711,7 @@ public class HookEntry extends XposedModule {
             }
         } else {
             // 新版 (6.10+): 命令处理内联进 ClockSyncHandler.onMessageReceived
-            // (svc=10 cmd=9 -> AlarmCommand; STOP/DELAY 原实现只持持 OPPO 时钟 AIDL)
+            // (svc=10, cmd=9/24 关闭，10/25 贪睡；原实现依赖 OPPO 时钟 AIDL)
             try {
                 Class<?> handler = Targets.clockSyncHandlerClass();
                 int n = Xp.hookAllMethods(handler, "onMessageReceived", new Xp.MethodHook() {

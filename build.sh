@@ -9,7 +9,7 @@ SDK="$TOOLS/android-sdk"
 BT="$SDK/build-tools/34.0.0"
 AJAR="$SDK/platforms/android-34/android.jar"
 BUILD="$ROOT/build"
-OUT_APK="$ROOT/OHealthBridge-v2.20.apk"
+OUT_APK="$ROOT/OHealthBridge-v2.43.apk"
 
 JAVAC="${JAVAC:-javac}"
 AAPT="$BT/aapt.exe"

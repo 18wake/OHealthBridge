@@ -4,6 +4,7 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.app.Notification;
+import android.os.Build;
 import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
@@ -80,8 +81,27 @@ public final class AlarmBridge {
                                 + " actions=" + n.actions.length + " verdict=" + verdict
                                 + " @" + System.currentTimeMillis());
                 Notification.Action[] actions = n.actions;
-                PendingIntent dismissPi = actions[0].actionIntent;
-                PendingIntent snoozePi = actions.length > 1 ? actions[1].actionIntent : null;
+                PendingIntent dismissPi = null;
+                PendingIntent snoozePi = null;
+                for (Notification.Action action : actions) {
+                    String title = String.valueOf(action.title).toLowerCase(Locale.ROOT);
+                    if (title.contains("贪睡") || title.contains("稍后")
+                            || title.contains("推迟") || title.contains("延迟") || title.contains("snooze")) {
+                        snoozePi = action.actionIntent;
+                    } else if (title.contains("关闭") || title.contains("停止")
+                            || title.contains("dismiss") || title.contains("stop")) {
+                        dismissPi = action.actionIntent;
+                    }
+                }
+                if (dismissPi == null) {
+                    PendingIntent first = actions[0].actionIntent;
+                    dismissPi = first != null && first.equals(snoozePi)
+                            ? (actions.length > 1 ? actions[1].actionIntent : null) : first;
+                }
+                if (snoozePi == null && actions.length > 1
+                        && !java.util.Objects.equals(dismissPi, actions[1].actionIntent)) {
+                    snoozePi = actions[1].actionIntent;
+                }
                 if (dismissPi == null) {
                     return;
                 }
@@ -93,13 +113,18 @@ public final class AlarmBridge {
                 dev.ohealth.bridge.util.Diag.setTargetContext(context);
 
                 if (sameAsFiring) {
+                    sDismissIntent = dismissPi;
+                    sSnoozeIntent = snoozePi;
                     return; // 该响铃通知已转发过 (仅按钮更新)
                 }
                 sNotificationKey = key;
                 sClockPkg = sbn.getPackageName();
                 sDismissIntent = dismissPi;
                 sSnoozeIntent = snoozePi;
-                sAlarmId = resolveAlarmId(sbn);
+                long alarmTime = resolveAlarmTime(sbn, n);
+                boolean xiaomiClock = "xiaomi".equalsIgnoreCase(Build.MANUFACTURER)
+                        && "com.android.deskclock".equals(sClockPkg);
+                sAlarmId = xiaomiClock ? occurrenceId(key, alarmTime) : resolveAlarmId(sbn);
                 sWatchAction = 0;
                 sWatchCommandSent = false;
 
@@ -111,9 +136,11 @@ public final class AlarmBridge {
                     return;
                 }
                 dev.ohealth.bridge.util.Diag.record("forward_step", "controller ok");
-                Object info = buildClockInfo(sbn, n);
-                Xp.callMethod(controller, "alarmClockRing", info);
-                Xp.log(TAG, "forwarded ringing alarm to watch: " + key);
+                Object info = buildClockInfo(n, alarmTime, xiaomiClock ? 10 : 60);
+                Xp.findMethodExact(controller.getClass(), "alarmClockRing", info.getClass())
+                        .invoke(controller, info);
+                Xp.log(TAG, "submitted ringing alarm to watch: " + key
+                        + " id=" + sAlarmId + " when=" + alarmTime);
                 sForwardedKey = key;
                 Diag.record("alarm_firing", "FIRING key=" + key + " @" + System.currentTimeMillis());
                 dev.ohealth.bridge.util.Diag.record("last_forward", key + " @" + System.currentTimeMillis());
@@ -140,15 +167,16 @@ public final class AlarmBridge {
                 Diag.record("phone_alarm_event", "REMOVED key=" + key
                         + " isFiring=" + isFiring + " watchAction=" + sWatchAction
                         + " @" + System.currentTimeMillis());
-                if (isFiring && sWatchAction == 0 && !sWatchCommandSent) {
-                    handlePhoneEnd("DISMISS", "REMOVED");
+                if (isFiring) {
+                    if (sWatchAction == 0 && !sWatchCommandSent) {
+                        handlePhoneEnd("DISMISS", "REMOVED");
+                    }
+                    clearAlarm();
                 }
             } catch (Throwable t) {
                 Xp.log(TAG, "unable to stop watch alarm");
                 Xp.log(TAG, "error", t);
                 Diag.record("forward_fail", String.valueOf(t) + " @" + System.currentTimeMillis());
-            } finally {
-                clearAlarm();
             }
         }
     }
@@ -174,6 +202,7 @@ public final class AlarmBridge {
         if (sWatchAction != 0) {
             Diag.record("phone_dismiss_detected", "ignored watch-origin=" + sWatchAction
                     + " @" + System.currentTimeMillis());
+            clearAlarm();
             return;
         }
         Diag.record("phone_dismiss_detected", kind + " via=" + via + " key=" + sForwardedKey
@@ -264,25 +293,28 @@ public final class AlarmBridge {
     /* ================= 手表→手机: 关闭 / 贪睡 ================= */
 
     public static boolean dismissCurrent() {
-        synchronized (AlarmBridge.class) {
-            sWatchAction = 1;
-            dev.ohealth.bridge.util.Diag.record("watch_dismiss", "@" + System.currentTimeMillis());
-            if (sendPendingIntent(sDismissIntent, "dismiss")) {
-                return true;
-            }
-            return startAlarmAction(ACTION_DISMISS, "dismiss");
-        }
+        return applyWatchAction(false);
     }
 
     public static boolean snoozeCurrent() {
-        synchronized (AlarmBridge.class) {
-            sWatchAction = 2;
-            dev.ohealth.bridge.util.Diag.record("watch_snooze", "@" + System.currentTimeMillis());
-            if (sendPendingIntent(sSnoozeIntent, "snooze")) {
-                return true;
-            }
-            return startAlarmAction(ACTION_SNOOZE, "snooze");
+        return applyWatchAction(true);
+    }
+
+    private static synchronized boolean applyWatchAction(boolean snooze) {
+        String what = snooze ? "snooze" : "dismiss";
+        if (sNotificationKey == null || sClockPkg == null) {
+            Diag.record("watch_alarm_result", what + " no active phone alarm");
+            return false;
         }
+        int previousAction = sWatchAction;
+        sWatchAction = snooze ? 2 : 1;
+        boolean applied = sendPendingIntent(snooze ? sSnoozeIntent : sDismissIntent, what)
+                || startAlarmAction(snooze ? ACTION_SNOOZE : ACTION_DISMISS, what);
+        if (!applied) {
+            sWatchAction = previousAction;
+        }
+        Diag.record("watch_alarm_result", what + (applied ? " dispatched" : " failed"));
+        return applied;
     }
 
     /* ================= 内部 ================= */
@@ -443,6 +475,13 @@ public final class AlarmBridge {
         return id;
     }
 
+    /** 同一轮的通知重发使用同一 ID，贪睡后变化的响铃时间生成新 ID。 */
+    static int occurrenceId(String key, long alarmTime) {
+        long combined = 31L * alarmTime + key.hashCode();
+        int id = Long.hashCode(combined) & Integer.MAX_VALUE;
+        return id == 0 ? 1 : id;
+    }
+
     private static long resolveAlarmTime(StatusBarNotification sbn, Notification n) {
         if (n.when > 0) {
             return n.when;
@@ -466,17 +505,18 @@ public final class AlarmBridge {
     }
 
     /** 组装 com.coloros.platformalarmclock.PlatformClockInfo(App 自带类, 反射构建) */
-    private static Object buildClockInfo(StatusBarNotification sbn, Notification n) throws Exception {
+    private static Object buildClockInfo(Notification n, long alarmTime, int duration) throws Exception {
         Class<?> cls = Xp.findClass(
                 "com.coloros.platformalarmclock.PlatformClockInfo");
         Object info = Xp.newInstance(cls);
         Xp.callMethod(info, "setScheduleId", sAlarmId);
-        Xp.callMethod(info, "setAlarmTime", resolveAlarmTime(sbn, n));
+        Xp.callMethod(info, "setAlarmTime", alarmTime);
         Xp.callMethod(info, "setTagName", resolveAlarmTitle(n));
         Xp.callMethod(info, "setDelayReminder", sSnoozeIntent != null);
         Xp.callMethod(info, "setLanguage", Locale.getDefault().getLanguage());
         Xp.callMethod(info, "setmIsGarbAlarm", false);
-        Xp.callMethod(info, "setmSnoozeTime", 60);
+        // 健康 App 将该值序列化为 AlarmMessage.ringDuration。
+        Xp.callMethod(info, "setmSnoozeTime", duration);
         Xp.callMethod(info, "setmRingNum", 1);
         return info;
     }

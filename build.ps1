@@ -4,7 +4,7 @@ $T = Join-Path $PWD 'analysis\tools'
 $BT = Join-Path $T 'android-sdk\build-tools\34.0.0'
 $AJ = Join-Path $T 'android-sdk\platforms\android-34\android.jar'
 $BUILD = Join-Path $ROOT 'build'
-$OUT = Join-Path $ROOT 'OHealthBridge-v2.20.apk'
+$OUT = Join-Path $ROOT 'OHealthBridge-v2.43.apk'
 
 # 1. api stub (jar 形式提供, 规避沙箱目录枚举限制)
 $apiSources = Get-ChildItem -Recurse (Join-Path $ROOT 'apistub') -Filter *.java | ForEach-Object { $_.FullName }

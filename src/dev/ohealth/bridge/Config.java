@@ -18,9 +18,12 @@ public class Config {
     public static final String DEFAULT_CLOCK_PKGS =
             "com.android.deskclock,com.hihonor.deskclock,com.google.android.deskclock,com.sec.android.app.clockpackage";
 
+    public static final String AMAP_FLUID_KEY = "amap_compat_card_sync";
+
     public final boolean enabled;
     public final boolean dndSync;
     public final boolean alarmSync;
+    public final boolean amapFluidSync;
     /** true: 只按 notification.category==alarm 识别, 不校验包名(最通用) */
     public final boolean anyPackage;
     /** 勿扰写权限未授予时, 用 root 执行 cmd notification set_dnd 兜底 */
@@ -37,16 +40,22 @@ public class Config {
     private static volatile Config instance;
 
     private Config(boolean enabled, boolean dnd, boolean alarm, boolean anyPkg, boolean root,
-                   boolean strict, boolean dndAllProc, String mode, java.util.List<String> pkgs) {
+                   boolean strict, boolean dndAllProc, String mode, java.util.List<String> pkgs,
+                   boolean amapFluidSync) {
         this.enabled = enabled;
         this.dndSync = dnd;
         this.alarmSync = alarm;
+        this.amapFluidSync = amapFluidSync;
         this.anyPackage = anyPkg;
         this.rootFallback = root;
         this.strictRinging = strict;
         this.dndAllProcesses = dndAllProc;
         this.brandMode = mode;
         this.clockPackages = pkgs;
+    }
+
+    public static boolean defaultAmapFluidSync() {
+        return "xiaomi".equalsIgnoreCase(android.os.Build.MANUFACTURER);
     }
 
     private static java.util.List<String> parsePkgs(String csv) {
@@ -77,7 +86,7 @@ public class Config {
 
     private static Config load() {
         boolean enabled = true, dnd = true, alarm = true, anyPkg = true, root = true,
-                strict = true, dndAllProc = false;
+                strict = true, dndAllProc = false, amapFluidSync = defaultAmapFluidSync();
         String mode = "auto", pkgs = DEFAULT_CLOCK_PKGS;
 
         // 目标 App 私有 prefs 文件(UI root 写入并 chown; hook 侧同 uid 直读)
@@ -95,6 +104,7 @@ public class Config {
                 enabled = parseBool(xml, "enabled", enabled);
                 dnd = parseBool(xml, "dnd_sync", dnd);
                 alarm = parseBool(xml, "alarm_sync", alarm);
+                amapFluidSync = parseBool(xml, AMAP_FLUID_KEY, amapFluidSync);
                 anyPkg = parseBool(xml, "any_package", anyPkg);
                 root = parseBool(xml, "root_fallback", root);
                 strict = parseBool(xml, "strict_ringing", strict);
@@ -106,7 +116,7 @@ public class Config {
         }
 
         return new Config(enabled, dnd, alarm, anyPkg, root, strict, dndAllProc,
-                mode, parsePkgs(pkgs));
+                mode, parsePkgs(pkgs), amapFluidSync);
     }
 
     /** SharedPreferences XML: boolean/int 用 value="..", string 用元素文本 */

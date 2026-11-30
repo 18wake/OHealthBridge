@@ -110,6 +110,17 @@ public class ConfigActivity extends Activity {
                     }
                 }));
 
+        Miuix.addDivider(this, cardFn);
+        final boolean[] vAmap = {uiPrefs.getBoolean(Config.AMAP_FLUID_KEY, Config.defaultAmapFluidSync())};
+        cardFn.addView(Miuix.switchRow(this, "高德导航同步（试验）",
+                "将小米超级岛的导航提示转为手表流体云卡片，需要 OPPO 健康 6.11.10",
+                vAmap[0], new Miuix.SwitchRowListener() {
+                    public void onChanged(boolean checked) {
+                        vAmap[0] = checked;
+                        uiPrefs.edit().putBoolean(Config.AMAP_FLUID_KEY, checked).apply();
+                    }
+                }));
+
         /* ---------- 闹钟识别 ---------- */
         root.addView(Miuix.sectionTitle(this, "闹钟识别"));
         LinearLayout cardAlarm = Miuix.card(this);
@@ -274,7 +285,7 @@ public class ConfigActivity extends Activity {
             @Override
             public void onClick(View v) {
                 saveConfigToHealth(vEnabled[0], vDnd[0], vAlarm[0],
-                        vAny[0], vRoot[0], editPkgs.getText().toString().trim());
+                        vAny[0], vRoot[0], editPkgs.getText().toString().trim(), vAmap[0]);
             }
         });
     }
@@ -282,12 +293,13 @@ public class ConfigActivity extends Activity {
     /* ---------------- 配置: root 写入目标 App prefs ---------------- */
 
     private void saveConfigToHealth(boolean enabled, boolean dnd, boolean alarm,
-                                    boolean anyPkg, boolean root, String pkgs) {
+                                    boolean anyPkg, boolean root, String pkgs, boolean amapFluidSync) {
         // 本地镜像
         uiPrefs.edit()
                 .putBoolean("enabled", enabled)
                 .putBoolean("dnd_sync", dnd)
                 .putBoolean("alarm_sync", alarm)
+                .putBoolean(Config.AMAP_FLUID_KEY, amapFluidSync)
                 .putBoolean("any_package", anyPkg)
                 .putBoolean("root_fallback", root)
                 .putString("clock_pkgs", pkgs)
@@ -299,6 +311,7 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"enabled\" value=\"").append(enabled).append("\" />\n");
         x.append("    <boolean name=\"dnd_sync\" value=\"").append(dnd).append("\" />\n");
         x.append("    <boolean name=\"alarm_sync\" value=\"").append(alarm).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.AMAP_FLUID_KEY).append("\" value=\"").append(amapFluidSync).append("\" />\n");
         x.append("    <boolean name=\"any_package\" value=\"").append(anyPkg).append("\" />\n");
         x.append("    <boolean name=\"root_fallback\" value=\"").append(root).append("\" />\n");
         x.append("    <string name=\"brand_mode\">auto</string>\n");

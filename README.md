@@ -7,7 +7,7 @@ OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 Hy
 | | |
 |---|---|
 | 运行方式 | [LSPosed](https://github.com/LSPosed/LSPosed) 或兼容的现代 libxposed 框架，作用域已内置 |
-| 目标应用 | OPPO 健康 `com.heytap.health` 6.7.x – 6.10.x（已适配 6.10.15） |
+| 目标应用 | OPPO 健康 `com.heytap.health` 6.7.x – 6.9.x、6.10.15、6.11.10 |
 | 系统要求 | Android 8.0+，已 Root |
 | 下载 | [最新版本](https://github.com/18wake/OHealthBridge/releases/latest) |
 
@@ -24,7 +24,7 @@ OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 Hy
 
 ## 安装
 
-1. 安装 APK，在 LSPosed 中启用模块（作用域已内置 OPPO 健康）
+1. 安装 APK，在 LSPosed 中启用模块并勾选「OPPO 健康」
 2. 重启手机，或强停后重新打开 OPPO 健康
 3. 打开 OHealthBridge → **勿扰权限 → 授权勿扰访问**（需 Root，仅需一次）
 4. 系统设置 → 特殊应用权限 → **通知使用权** → 授予 **OPPO 健康**
@@ -61,6 +61,16 @@ cd OHealthBridge && bash build.sh
 ```
 
 产物为自签名 APK，仅供自用；正式分发请自行更换签名证书。
+
+## 高德导航流体云（试验）
+
+已在小米 17 Pro Max、OPPO 健康 6.11.10 和 OPPO Watch X3 上通过高德骑行模拟导航验证。表盘顶部显示高德 App 图标，展开后显示白色转向箭头、下一步转向提示和到终点的剩余距离、时间。
+
+1. 在 OHealthBridge 打开「高德导航同步（试验）」并保存，确认 OPPO 健康已获通知使用权。
+2. 如需显示到终点的剩余距离和时间，在 LSPosed 的模块作用域勾选「高德地图」。这两项数据取自高德导航，未勾选时仍可转发超级岛的转向提示。
+3. 彻底关闭并重新打开 OPPO 健康和高德地图。连接手表，在高德开始导航，待手机出现超级岛后，点开手表的流体云查看卡片。
+
+Watch X3 的兼容卡片将到终点的剩余距离和时间放在第二行，原有补充路名可能省略。
 
 ## 已知限制
 

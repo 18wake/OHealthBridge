@@ -24,6 +24,7 @@ import dev.ohealth.bridge.util.Diag;
  *     com.heytap.health.base.app.SystemUtils                    -> com.heytap.health.base.app.v
  *     com.heytap.health.devicemanager.client.DMHeytap           -> ys.n
  *     com.heytap.health.base.base.GlobalApplicationHolder       -> com.heytap.health.base.base.m
+ * GEN_611: 6.11.10，单独解析勿扰、传输和应用上下文锚点。
  * 解析策略: 方法优先按旧名查找, 失败后按实测新名(含参数校验)兜底;
  * 类则旧/新双候选逐个尝试, 两代目标 App 都能命中。
  */
@@ -31,6 +32,7 @@ public final class Targets {
 
     public static final int GEN_OLD = 0;
     public static final int GEN_NEW = 1;
+    public static final int GEN_611 = 2;
 
     private static volatile int sGen = -1;
 
@@ -48,6 +50,8 @@ public final class Targets {
             }
             if (hasClass("com.heytap.device.sleep.DoNotDisturbManager")) {
                 sGen = GEN_OLD;
+            } else if (hasClass("com.heytap.device.sleep.c") && hasClass("ft.n")) {
+                sGen = GEN_611;
             } else if (hasClass("com.heytap.device.sleep.d")
                     && hasClass("com.heytap.device.sleep.e")) {
                 sGen = GEN_NEW;
@@ -59,7 +63,7 @@ public final class Targets {
     }
 
     public static boolean isNewGen() {
-        return gen() == GEN_NEW;
+        return gen() != GEN_OLD;
     }
 
     private static boolean hasClass(String name) {
@@ -83,17 +87,26 @@ public final class Targets {
 
     /** DoNotDisturbManager 或其混淆名 (com.heytap.device.sleep.d) */
     public static Class<?> dndManagerClass() throws ClassNotFoundException {
+        if (gen() == GEN_611) {
+            return Xp.findClass("com.heytap.device.sleep.c");
+        }
         return pick("com.heytap.device.sleep.DoNotDisturbManager", "com.heytap.device.sleep.d");
     }
 
     /** DoNotDisturbRepository$Companion 或其混淆名 (com.heytap.device.sleep.e) */
     public static Class<?> dndRepoCompanionClass() throws ClassNotFoundException {
+        if (gen() == GEN_611) {
+            return Xp.findClass("com.heytap.device.sleep.d");
+        }
         return pick("com.heytap.device.sleep.DoNotDisturbRepository$Companion",
                 "com.heytap.device.sleep.e");
     }
 
     /** DNDMsgProcessor 或其混淆名 (…receive.q); 手表 cmd109 勿扰上报入口 */
     public static Class<?> dndMsgProcessorClass() throws ClassNotFoundException {
+        if (gen() == GEN_611) {
+            return Xp.findClass("com.heytap.device.data.sporthealth.receive.r");
+        }
         return pick("com.heytap.device.data.sporthealth.receive.DNDMsgProcessor",
                 "com.heytap.device.data.sporthealth.receive.q");
     }
@@ -248,47 +261,29 @@ public final class Targets {
     }
 
     /**
-     * 新版 (6.10+) 手表→手机闹钟命令解析:
-     * event svc=10 cmd=9 -> ClockMessageProto$AlarmCommand
-     *   STOP_ALARM  -> dismiss (true = 已处理, 调用方应跳过原方法)
-     *   DELAY_ALARM -> snooze  (true = 已处理)
-     * 其余返回 false (继续原逻辑)。
+     * ClockSyncHandler 在 6.10.15 和 6.11.10 按命令号处理手表侧关闭/贪睡。
+     * 成功转交手机闹钟后才跳过 App 原有处理。
      */
     public static boolean dispatchWatchAlarmCommand(Object evt) {
-        try {
-            if (evt == null) {
-                return false;
-            }
-            Object svc = Xp.callMethod(evt, "getServiceId");
-            Object cmd = Xp.callMethod(evt, "getCommandId");
-            if (!(svc instanceof Integer) || !(cmd instanceof Integer)) {
-                return false;
-            }
-            if ((Integer) svc != 10 || (Integer) cmd != 9) {
-                return false;
-            }
-            Object data = Xp.callMethod(evt, "getData");
-            if (!(data instanceof byte[])) {
-                return false;
-            }
-            Class<?> cmdCls = Xp.findClass("com.heytap.wearable.watch.ClockMessageProto$AlarmCommand");
-            Object command = Xp.callStaticMethod(cmdCls, "parseFrom", data);
-            if (command == null) {
-                return false;
-            }
-            Object op = Xp.callMethod(command, "getAlarmOperation");
-            String opName = op == null ? "" : op.toString();
-            Diag.record("watch_alarm_cmd", "op=" + opName + " @" + System.currentTimeMillis());
-            if (opName.contains("STOP")) {
+        if (evt == null || !Integer.valueOf(10).equals(Xp.callMethod(evt, "getServiceId"))) {
+            return false;
+        }
+        Object command = Xp.callMethod(evt, "getCommandId");
+        if (!(command instanceof Integer)) {
+            return false;
+        }
+        int commandId = (Integer) command;
+        switch (commandId) {
+            case 9:
+            case 24:
+                Diag.record("watch_alarm_cmd", "cmd=" + commandId + " dismiss");
                 return AlarmBridge.dismissCurrent();
-            }
-            if (opName.contains("DELAY")) {
+            case 10:
+            case 25:
+                Diag.record("watch_alarm_cmd", "cmd=" + commandId + " snooze");
                 return AlarmBridge.snoozeCurrent();
-            }
-            return false;
-        } catch (Throwable t) {
-            Diag.record("watch_alarm_cmd", "parse FAILED: " + t + " @" + System.currentTimeMillis());
-            return false;
+            default:
+                return false;
         }
     }
 
@@ -296,6 +291,9 @@ public final class Targets {
 
     /** DMHeytap (旧) / ys.n (新) — 静态字段 managerApi / devicePrimary 两代同名 */
     public static Class<?> dmHolderClass() throws ClassNotFoundException {
+        if (gen() == GEN_611) {
+            return Xp.findClass("ft.n");
+        }
         return pick("com.heytap.health.devicemanager.client.DMHeytap", "ys.n");
     }
 
@@ -349,6 +347,10 @@ public final class Targets {
                 return false;
             }
             Class<?> evtCls = evt.getClass();
+            if (gen() == GEN_611) {
+                return Boolean.TRUE.equals(Xp.findMethodExact(api.getClass(), "d", evtCls)
+                        .invoke(api, evt));
+            }
             try {
                 Method m = api.getClass().getMethod("sendMessage", evtCls);
                 Object r = m.invoke(api, evt);
@@ -388,12 +390,11 @@ public final class Targets {
         } catch (Throwable ignoredOld) {
         }
         try {
-            Class<?> m = Xp.findClass("com.heytap.health.base.base.m");
-            Object c;
-            try {
+            Class<?> m = Xp.findClass(gen() == GEN_611
+                    ? "com.badlogic.gdx.scenes.scene2d.ui.s" : "com.heytap.health.base.base.m");
+            Object c = Xp.getStaticObjectField(m, "a");
+            if (!(c instanceof Context) && gen() != GEN_611) {
                 c = Xp.callStaticMethod(m, "a");
-            } catch (Throwable ignoredMethod) {
-                c = Xp.getStaticObjectField(m, "a");
             }
             if (c instanceof Context) {
                 return (Context) c;
