@@ -9,7 +9,7 @@ SDK="$TOOLS/android-sdk"
 BT="$SDK/build-tools/34.0.0"
 AJAR="$SDK/platforms/android-34/android.jar"
 BUILD="$ROOT/build"
-OUT_APK="$ROOT/OHealthBridge-v2.45.apk"
+OUT_APK="$ROOT/OHealthBridge-v2.46.apk"
 
 JAVAC="${JAVAC:-javac}"
 AAPT="$BT/aapt.exe"
@@ -58,8 +58,9 @@ echo "== 5. add classes.dex =="
 echo "== 6. add META-INF/xposed files =="
 cp "$ROOT/META-INF/xposed/java_init.list" "$ROOT/META-INF/xposed/module.prop" "$ROOT/META-INF/xposed/scope.list" \
    "$BUILD/meta/META-INF/xposed/"
+cp "$ROOT/META-INF/OHealthFluidUnlock-LICENSE.txt" "$BUILD/meta/META-INF/"
 (cd "$BUILD/meta" && "$AAPT" add "$(to_win "$BUILD/unsigned/base.apk")" \
-    META-INF/xposed/java_init.list META-INF/xposed/module.prop META-INF/xposed/scope.list)
+    META-INF/xposed/java_init.list META-INF/xposed/module.prop META-INF/xposed/scope.list META-INF/OHealthFluidUnlock-LICENSE.txt)
 
 echo "== 7. zipalign =="
 "$ZIPALIGN" -f 4 "$BUILD/unsigned/base.apk" "$BUILD/unsigned/aligned.apk"

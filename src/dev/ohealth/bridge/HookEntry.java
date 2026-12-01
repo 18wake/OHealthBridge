@@ -33,7 +33,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.45";
+    public static final String MODULE_VERSION = "2.46";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -116,7 +116,8 @@ public class HookEntry extends XposedModule {
             }
             if ((TARGET_PKG + ":transport").equals(sProcessName)) {
                 Diag.record("amap_fluid_enabled", String.valueOf(Config.get().amapFluidSync));
-                AmapFluidBridge.install(Config.get().amapFluidSync);
+                Diag.record("focus_fluid_enabled", String.valueOf(Config.get().focusFluidSync));
+                AmapFluidBridge.install(Config.get().amapFluidSync, Config.get().focusFluidSync);
             }
             installInitHooks();
             Diag.record("module_state", "installed_all_hooks");

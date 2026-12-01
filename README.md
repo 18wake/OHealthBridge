@@ -72,6 +72,12 @@ cd OHealthBridge && bash build.sh
 
 Watch X3 的兼容卡片将到终点的剩余距离和时间放在第二行，原有补充路名可能省略。
 
+## 多应用流体云（试验）
+
+在 OPPO 健康 6.11.10 上，进入 OHealthBridge 打开「多应用流体云（试验）」并保存，再重新打开 OPPO 健康。可将受支持应用的实时通知转为手表流体云卡片，覆盖百度地图、公交地铁、打车、外卖快递、取餐取件及铁路航班行程。卡片内容取决于手机通知提供的信息，显示样式取决于手表固件。高德导航仍可通过单独的「高德导航同步（试验）」开关管理。
+
+多应用流体云的焦点通知解析和卡片模板集成自 **酷安@无尽世界的尽头** 的 [OHealth Fluid Unlock](https://github.com/edgeofendlessworld/ohealth-fluid-unlock/tree/f6381b5b3de891f909288c31cefa3282e9b9a9d5)，原项目的 [MIT 许可证](META-INF/OHealthFluidUnlock-LICENSE.txt) 随源码和 APK 保留。
+
 ## 已知限制
 
 - “手表 → 手机”方向的勿扰写入依赖勿扰访问授权（Root 授予）或 Root 兜底；“手机 → 手表”方向无需任何权限

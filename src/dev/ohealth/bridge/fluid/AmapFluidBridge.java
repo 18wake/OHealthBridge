@@ -48,6 +48,7 @@ public final class AmapFluidBridge {
     private final Method remove;
     private final Class<?> transceiver;
     private final boolean enabled;
+    private final FocusFluidCards focusCards;
     private boolean cleanupSubmitted;
     private String activeKey;
     private String lastTitle;
@@ -62,15 +63,16 @@ public final class AmapFluidBridge {
     private volatile int listenerGeneration;
 
     private AmapFluidBridge(Method enqueue, Method post, Method remove, Class<?> transceiver,
-                            boolean enabled) {
+                            boolean enabled, boolean focusEnabled) {
         this.enqueue = enqueue;
         this.post = post;
         this.remove = remove;
         this.transceiver = transceiver;
         this.enabled = enabled;
+        this.focusCards = new FocusFluidCards(focusEnabled, post, remove);
     }
 
-    public static void install(boolean enabled) {
+    public static void install(boolean enabled, boolean focusEnabled) {
         if (Targets.gen() != Targets.GEN_611) {
             record("unsupported_health");
             return;
@@ -83,23 +85,28 @@ public final class AmapFluidBridge {
                     Xp.findMethodExact(worker, "b", Runnable.class),
                     Xp.findMethodExact(injector, "a", Bundle.class),
                     Xp.findMethodExact(injector, "b", Bundle.class),
-                    Xp.findClass("ig0.n"), enabled);
+                    Xp.findClass("ig0.n"), enabled, focusEnabled);
+            if (focusEnabled) {
+                FocusFluidCards.hookNotificationLevel();
+            }
             Class<?> listener = Xp.findClass(
                     "com.heytap.health.watch.commonnotification.HeytapNotificationListenerService");
-            boolean posted = enabled && Xp.hookMethod(listener, "onNotificationPosted",
+            boolean posted = (enabled || focusEnabled) && Xp.hookMethod(listener, "onNotificationPosted",
                     new Class<?>[]{StatusBarNotification.class, NotificationListenerService.RankingMap.class},
                     new Xp.MethodHook() {
                         @Override
                         protected Object after(XposedInterface.Chain chain, Object result) {
-                            bridge.updated((StatusBarNotification) chain.getArg(0), false);
+                            bridge.notificationChanged((NotificationListenerService) chain.getThisObject(),
+                                    (StatusBarNotification) chain.getArg(0), false);
                             return result;
                         }
                     });
-            boolean removed = enabled && Xp.hookMethod(listener, "onNotificationRemoved",
+            boolean removed = (enabled || focusEnabled) && Xp.hookMethod(listener, "onNotificationRemoved",
                     new Class<?>[]{StatusBarNotification.class}, new Xp.MethodHook() {
                         @Override
                         protected Object after(XposedInterface.Chain chain, Object result) {
-                            bridge.updated((StatusBarNotification) chain.getArg(0), true);
+                            bridge.notificationChanged((NotificationListenerService) chain.getThisObject(),
+                                    (StatusBarNotification) chain.getArg(0), true);
                             return result;
                         }
                     });
@@ -111,6 +118,9 @@ public final class AmapFluidBridge {
                                     (NotificationListenerService) chain.getThisObject();
                             int generation = ++bridge.listenerGeneration;
                             bridge.replayActiveNavigation(service, generation, 0);
+                            if (bridge.focusCards.needsReplay(service)) {
+                                bridge.replayFocusCards(service, generation, 0);
+                            }
                             return result;
                         }
                     });
@@ -118,6 +128,75 @@ public final class AmapFluidBridge {
         } catch (Throwable t) {
             record("hook_failed " + t.getClass().getSimpleName());
         }
+    }
+
+    private void notificationChanged(Context context, StatusBarNotification sbn, boolean removed) {
+        if (sbn == null) {
+            return;
+        }
+        if (AMAP.equals(sbn.getPackageName())) {
+            if (enabled) {
+                updated(sbn, removed);
+            }
+        } else if (focusCards.accepts(sbn)) {
+            queueFocus(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        focusCards.apply(context, sbn, removed, readyConnectId());
+                    } catch (ReflectiveOperationException | RuntimeException e) {
+                        recordFocusFailure(e);
+                    }
+                }
+            });
+        }
+    }
+
+    private void replayFocusCards(NotificationListenerService service, int generation, int attempt) {
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (generation != listenerGeneration) {
+                    return;
+                }
+                queueFocus(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (generation != listenerGeneration) {
+                            return;
+                        }
+                        try {
+                            String connection = readyConnectId();
+                            if (connection == null) {
+                                if (attempt < 14) {
+                                    replayFocusCards(service, generation, attempt + 1);
+                                }
+                                return;
+                            }
+                            StatusBarNotification[] active = service.getActiveNotifications();
+                            if (active != null) {
+                                focusCards.replay(service, active, connection);
+                            }
+                        } catch (ReflectiveOperationException | RuntimeException e) {
+                            recordFocusFailure(e);
+                        }
+                    }
+                });
+            }
+        }, 1500L);
+    }
+
+    private void queueFocus(Runnable work) {
+        try {
+            enqueue.invoke(null, work);
+        } catch (ReflectiveOperationException e) {
+            recordFocusFailure(e);
+        }
+    }
+
+    private static void recordFocusFailure(Exception error) {
+        Xp.log("OHealthBridge.Fluid", "card_failed " + error.getClass().getSimpleName());
+        Diag.record("focus_fluid", "card_failed " + error.getClass().getSimpleName());
     }
 
     private void replayActiveNavigation(NotificationListenerService service, int generation,
@@ -440,7 +519,7 @@ public final class AmapFluidBridge {
         return part;
     }
 
-    private static String clean(CharSequence value) {
+    static String clean(CharSequence value) {
         if (value == null) {
             return "";
         }

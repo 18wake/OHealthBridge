@@ -4,7 +4,7 @@ $T = Join-Path $PWD 'analysis\tools'
 $BT = Join-Path $T 'android-sdk\build-tools\34.0.0'
 $AJ = Join-Path $T 'android-sdk\platforms\android-34\android.jar'
 $BUILD = Join-Path $ROOT 'build'
-$OUT = Join-Path $ROOT 'OHealthBridge-v2.45.apk'
+$OUT = Join-Path $ROOT 'OHealthBridge-v2.46.apk'
 
 # 1. api stub (jar 形式提供, 规避沙箱目录枚举限制)
 $apiSources = Get-ChildItem -Recurse (Join-Path $ROOT 'apistub') -Filter *.java | ForEach-Object { $_.FullName }
@@ -29,7 +29,7 @@ Write-Output "3 dex=$LASTEXITCODE"
 & "$BT\aapt.exe" package -f -M "$ROOT\AndroidManifest.xml" -S "$ROOT\res" -I $AJ -F "$BUILD\unsigned\base.apk" > "$BUILD\log4.txt" 2>&1
 Write-Output "4 aapt=$LASTEXITCODE"
 Push-Location "$BUILD\dex"; & "$BT\aapt.exe" add "$BUILD\unsigned\base.apk" classes.dex > $null 2>&1; Pop-Location
-Push-Location $ROOT; & "$BT\aapt.exe" add "$BUILD\unsigned\base.apk" META-INF/xposed/java_init.list META-INF/xposed/module.prop META-INF/xposed/scope.list > $null 2>&1; Pop-Location
+Push-Location $ROOT; & "$BT\aapt.exe" add "$BUILD\unsigned\base.apk" META-INF/xposed/java_init.list META-INF/xposed/module.prop META-INF/xposed/scope.list META-INF/OHealthFluidUnlock-LICENSE.txt > $null 2>&1; Pop-Location
 
 # 5. align + sign
 & "$BT\zipalign.exe" -f 4 "$BUILD\unsigned\base.apk" "$BUILD\unsigned\aligned.apk" | Out-Null

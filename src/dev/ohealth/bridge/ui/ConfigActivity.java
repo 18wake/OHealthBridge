@@ -125,6 +125,17 @@ public class ConfigActivity extends Activity {
                     }
                 }));
 
+        Miuix.addDivider(this, cardFn);
+        final boolean[] vFocus = {uiPrefs.getBoolean(Config.FOCUS_FLUID_KEY, false)};
+        cardFn.addView(Miuix.switchRow(this, "多应用流体云（试验）",
+                "同步百度地图、出行和订单等实时通知，需要 OPPO 健康 6.11.10",
+                vFocus[0], new Miuix.SwitchRowListener() {
+                    public void onChanged(boolean checked) {
+                        vFocus[0] = checked;
+                        uiPrefs.edit().putBoolean(Config.FOCUS_FLUID_KEY, checked).apply();
+                    }
+                }));
+
         /* ---------- 闹钟识别 ---------- */
         root.addView(Miuix.sectionTitle(this, "闹钟识别"));
         LinearLayout cardAlarm = Miuix.card(this);
@@ -289,7 +300,7 @@ public class ConfigActivity extends Activity {
             @Override
             public void onClick(View v) {
                 saveConfigToHealth(vEnabled[0], vDnd[0], alarmSwitch.isChecked(),
-                        vAny[0], vRoot[0], editPkgs.getText().toString().trim(), vAmap[0]);
+                        vAny[0], vRoot[0], editPkgs.getText().toString().trim(), vAmap[0], vFocus[0]);
             }
         });
     }
@@ -324,7 +335,8 @@ public class ConfigActivity extends Activity {
     }
 
     private void saveConfigToHealth(boolean enabled, boolean dnd, boolean alarm,
-                                    boolean anyPkg, boolean root, String pkgs, boolean amapFluidSync) {
+                                    boolean anyPkg, boolean root, String pkgs, boolean amapFluidSync,
+                                    boolean focusFluidSync) {
         boolean updateAlarm = alarmEdited;
         int revision = alarmEditRevision;
         // 本地镜像
@@ -332,6 +344,7 @@ public class ConfigActivity extends Activity {
                 .putBoolean("enabled", enabled)
                 .putBoolean("dnd_sync", dnd)
                 .putBoolean(Config.AMAP_FLUID_KEY, amapFluidSync)
+                .putBoolean(Config.FOCUS_FLUID_KEY, focusFluidSync)
                 .putBoolean("any_package", anyPkg)
                 .putBoolean("root_fallback", root)
                 .putString("clock_pkgs", pkgs)
@@ -344,6 +357,7 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"dnd_sync\" value=\"").append(dnd).append("\" />\n");
         x.append("    <boolean name=\"alarm_sync\" value=\"").append(alarm).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.AMAP_FLUID_KEY).append("\" value=\"").append(amapFluidSync).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.FOCUS_FLUID_KEY).append("\" value=\"").append(focusFluidSync).append("\" />\n");
         x.append("    <boolean name=\"any_package\" value=\"").append(anyPkg).append("\" />\n");
         x.append("    <boolean name=\"root_fallback\" value=\"").append(root).append("\" />\n");
         x.append("    <string name=\"brand_mode\">auto</string>\n");
