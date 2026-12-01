@@ -32,6 +32,9 @@ public class ConfigActivity extends Activity {
     /** UI 本地镜像(供界面回显) */
     private SharedPreferences uiPrefs;
     private TextView status;
+    private Miuix.Switch alarmSwitch;
+    private boolean alarmEdited;
+    private int alarmEditRevision;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -101,14 +104,15 @@ public class ConfigActivity extends Activity {
                 }));
         Miuix.addDivider(this, cardFn);
 
-        final boolean[] vAlarm = {uiPrefs.getBoolean("alarm_sync", true)};
-        cardFn.addView(Miuix.switchRow(this, "闹钟同步", "闹钟响铃转发到手表，支持在手表上关闭或贪睡",
-                vAlarm[0], new Miuix.SwitchRowListener() {
+        View alarmRow = Miuix.switchRow(this, "闹钟同步", "闹钟响铃转发到手表，支持在手表上关闭或贪睡",
+                uiPrefs.getBoolean("alarm_sync", true), new Miuix.SwitchRowListener() {
                     public void onChanged(boolean checked) {
-                        vAlarm[0] = checked;
-                        uiPrefs.edit().putBoolean("alarm_sync", checked).apply();
+                        alarmEdited = true;
+                        alarmEditRevision++;
                     }
-                }));
+                });
+        alarmSwitch = (Miuix.Switch) alarmRow.getTag();
+        cardFn.addView(alarmRow);
 
         Miuix.addDivider(this, cardFn);
         final boolean[] vAmap = {uiPrefs.getBoolean(Config.AMAP_FLUID_KEY, Config.defaultAmapFluidSync())};
@@ -284,7 +288,7 @@ public class ConfigActivity extends Activity {
         save.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                saveConfigToHealth(vEnabled[0], vDnd[0], vAlarm[0],
+                saveConfigToHealth(vEnabled[0], vDnd[0], alarmSwitch.isChecked(),
                         vAny[0], vRoot[0], editPkgs.getText().toString().trim(), vAmap[0]);
             }
         });
@@ -292,13 +296,41 @@ public class ConfigActivity extends Activity {
 
     /* ---------------- 配置: root 写入目标 App prefs ---------------- */
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        int revision = alarmEditRevision;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                SuShell.Result result = SuShell.exec(
+                        "if [ -f '" + Config.ALARM_SYNC_FILE + "' ]; then cat '" + Config.ALARM_SYNC_FILE
+                        + "'; elif [ -f '" + HEALTH_CFG_XML + "' ]; then cat '" + HEALTH_CFG_XML
+                        + "'; else exit 1; fi", 5L);
+                Boolean enabled = result.success ? Config.readAlarmSetting(result.output) : null;
+                if (enabled != null) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isDestroyed() && !alarmEdited && alarmEditRevision == revision) {
+                                alarmSwitch.setCheckedImmediate(enabled);
+                                uiPrefs.edit().putBoolean("alarm_sync", enabled).apply();
+                            }
+                        }
+                    });
+                }
+            }
+        }).start();
+    }
+
     private void saveConfigToHealth(boolean enabled, boolean dnd, boolean alarm,
                                     boolean anyPkg, boolean root, String pkgs, boolean amapFluidSync) {
+        boolean updateAlarm = alarmEdited;
+        int revision = alarmEditRevision;
         // 本地镜像
         uiPrefs.edit()
                 .putBoolean("enabled", enabled)
                 .putBoolean("dnd_sync", dnd)
-                .putBoolean("alarm_sync", alarm)
                 .putBoolean(Config.AMAP_FLUID_KEY, amapFluidSync)
                 .putBoolean("any_package", anyPkg)
                 .putBoolean("root_fallback", root)
@@ -337,6 +369,30 @@ public class ConfigActivity extends Activity {
                 if (!r.success) {
                     post("写入失败，请确认已 Root：\n" + r.output);
                     return;
+                }
+                if (updateAlarm) {
+                    String target = Config.ALARM_SYNC_FILE;
+                    r = SuShell.exec("set -e\n"
+                            + "pending=$(mktemp '" + target + ".XXXXXX')\n"
+                            + "trap 'rm -f \"$pending\"' EXIT\n"
+                            + "printf '%s' '" + (alarm ? "1" : "0") + "' > \"$pending\"\n"
+                            + "chown $(stat -c %u:%g /data/data/" + HEALTH_PKG + ") \"$pending\"\n"
+                            + "chmod 600 \"$pending\"\n"
+                            + "restorecon \"$pending\" 2>/dev/null || true\n"
+                            + "mv -f \"$pending\" '" + target + "'");
+                    if (!r.success) {
+                        post("闹钟同步设置写入失败：\n" + r.output);
+                        return;
+                    }
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (alarmEditRevision == revision) {
+                                alarmEdited = false;
+                                uiPrefs.edit().putBoolean("alarm_sync", alarm).apply();
+                            }
+                        }
+                    });
                 }
                 // ② 重启健康 App(慢命令单独执行, 不影响写文件结果判定)
                 SuShell.Result r2 = SuShell.exec("am force-stop " + HEALTH_PKG, 20L);

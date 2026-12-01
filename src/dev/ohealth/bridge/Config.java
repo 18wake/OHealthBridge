@@ -1,8 +1,15 @@
 package dev.ohealth.bridge;
 
+import android.system.ErrnoException;
+import android.system.Os;
+
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileReader;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 /**
  * 模块配置(API 101/102: 模块无自有 Context)。
@@ -15,6 +22,8 @@ public class Config {
     public static final String TARGET_PKG = HookEntry.TARGET_PKG;
     public static final String CFG_FILE =
             "/data/data/" + TARGET_PKG + "/shared_prefs/ohealth_bridge_cfg.xml";
+    public static final String ALARM_SYNC_FILE =
+            "/data/data/" + TARGET_PKG + "/shared_prefs/ohealth_bridge_alarm_sync";
     public static final String DEFAULT_CLOCK_PKGS =
             "com.android.deskclock,com.hihonor.deskclock,com.google.android.deskclock,com.sec.android.app.clockpackage";
 
@@ -82,6 +91,44 @@ public class Config {
             }
         }
         return c;
+    }
+
+    public static boolean isAlarmSyncEnabled() {
+        try (FileInputStream in = new FileInputStream(ALARM_SYNC_FILE)) {
+            int value = in.read();
+            if (value == '1' || value == '0') {
+                return value == '1';
+            }
+        } catch (IOException ignored) {
+            // 旧版配置在用户首次切换前仍然生效。
+        }
+        return get().alarmSync;
+    }
+
+    public static Boolean readAlarmSetting(String contents) {
+        String text = contents.trim();
+        if ("1".equals(text) || "0".equals(text)) {
+            return "1".equals(text);
+        }
+        if (text.startsWith("<?xml") || text.startsWith("<map")) {
+            return parseBool(text, "alarm_sync", true);
+        }
+        return null;
+    }
+
+    public static void setAlarmSyncEnabled(boolean enabled) throws IOException {
+        File destination = new File(ALARM_SYNC_FILE);
+        Path directory = destination.getParentFile().toPath();
+        Files.createDirectories(directory);
+        Path pending = Files.createTempFile(directory, "ohealth-alarm-", ".tmp");
+        try {
+            Files.write(pending, new byte[]{(byte) (enabled ? '1' : '0')});
+            Os.rename(pending.toString(), destination.getPath());
+        } catch (ErrnoException e) {
+            throw new IOException(e);
+        } finally {
+            Files.deleteIfExists(pending);
+        }
     }
 
     private static Config load() {

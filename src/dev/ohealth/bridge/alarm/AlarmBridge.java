@@ -76,6 +76,10 @@ public final class AlarmBridge {
                 if (!verdict.startsWith("FIRING")) {
                     return; // PRE_ALARM / IGNORE: 只记录, 绝不触发响铃转发
                 }
+                if (!sameAsFiring && !Config.isAlarmSyncEnabled()) {
+                    Diag.record("alarm_forward_disabled", "new alarm skipped");
+                    return;
+                }
                 Diag.record("last_alarm_candidate",
                         sbn.getPackageName() + " cat=" + n.category
                                 + " actions=" + n.actions.length + " verdict=" + verdict

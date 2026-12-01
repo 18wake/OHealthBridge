@@ -12,6 +12,7 @@ import android.os.Looper;
 import java.lang.reflect.Method;
 
 import dev.ohealth.bridge.alarm.AlarmBridge;
+import dev.ohealth.bridge.alarm.AlarmSettingsPage;
 import dev.ohealth.bridge.clock.ClockLink;
 import dev.ohealth.bridge.dnd.DndBridge;
 import dev.ohealth.bridge.dnd.DndSync;
@@ -32,7 +33,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.43";
+    public static final String MODULE_VERSION = "2.45";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -105,7 +106,14 @@ public class HookEntry extends XposedModule {
             installUiGateHooks();
             // v2.14: DND 类一律延迟到 Application.onCreate 之后安装, 早期绝不触碰
             // DoNotDisturbManager / DoNotDisturbRepository (见 hookAppAnchor / onAppReady)
-            if (Config.get().alarmSync) installAlarmHooks();
+            boolean hasAlarmSettingsPage = Targets.gen() == Targets.GEN_611
+                    && "xiaomi".equalsIgnoreCase(Build.MANUFACTURER);
+            if (hasAlarmSettingsPage || Config.isAlarmSyncEnabled()) {
+                installAlarmHooks();
+            }
+            if (hasAlarmSettingsPage && TARGET_PKG.equals(sProcessName)) {
+                AlarmSettingsPage.install();
+            }
             if ((TARGET_PKG + ":transport").equals(sProcessName)) {
                 Diag.record("amap_fluid_enabled", String.valueOf(Config.get().amapFluidSync));
                 AmapFluidBridge.install(Config.get().amapFluidSync);

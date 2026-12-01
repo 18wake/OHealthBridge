@@ -143,6 +143,7 @@ public final class Miuix {
         });
         sw.setCheckedImmediate(checked);
         row.addView(sw);
+        row.setTag(sw);
         row.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
