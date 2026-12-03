@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OHealthBridge · 首页设计预览</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap');
+:root{font-family:"DM Sans","Noto Sans SC","Microsoft YaHei",sans-serif;color:#171717;background:#efefed}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;justify-content:center;background:#e8e8e6}
+.phone{position:relative;background:#fafaf8;width:100%;max-width:430px;min-height:100vh;box-shadow:0 0 45px #00000012}
+.statusbar{height:47px;display:flex;align-items:center;justify-content:space-between;padding:8px 27px 0;font-size:14px;font-weight:700;letter-spacing:.1px}
+.system-icons{display:flex;align-items:center;gap:6px;font-size:13px}
+.signal{font-size:15px;letter-spacing:-2px}.battery{width:23px;height:11px;border:1.7px solid #191919;border-radius:3px;position:relative}.battery:before{content:"";position:absolute;inset:2px;background:#191919;border-radius:1px}.battery:after{content:"";position:absolute;width:2px;height:5px;right:-4px;top:1.5px;background:#191919;border-radius:1px}
+main{padding:14px 24px 136px}
+.header{display:flex;justify-content:space-between;align-items:flex-start}
+.brand{display:flex;gap:10px;align-items:center;font-size:13px;font-weight:700;letter-spacing:-.15px}
+.brandmark{width:28px;height:28px;background:#171717;color:#fff;border-radius:9px;display:grid;place-items:center;font-size:15px;line-height:1}
+.preview{border:1px solid #dededb;border-radius:99px;padding:6px 9px;color:#777;font-size:10px;letter-spacing:.02em}
+h1{font-size:30px;line-height:1.2;letter-spacing:-1.1px;margin:29px 0 7px;font-weight:700}
+.subtitle{font-size:13px;color:#797976;margin:0 0 23px}
+.summary{background:#1c1c1c;color:#fff;border-radius:20px;padding:20px;display:flex;align-items:center;justify-content:space-between;min-height:112px}
+.summary .eyebrow{display:flex;align-items:center;gap:7px;color:#aaa;font-size:11px;font-weight:500}
+.dot{width:6px;height:6px;background:#d3d3d1;border-radius:100%}
+.summary h2{margin:10px 0 3px;font-size:20px;letter-spacing:-.5px}
+.summary p{margin:0;color:#a6a6a3;font-size:11px}
+.master{display:flex;align-items:center;gap:9px;font-size:11px;color:#c9c9c6}
+.switch{position:relative;display:inline-flex;width:43px;height:26px;flex:0 0 43px;cursor:pointer}
+.switch input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer;z-index:2}
+.track{width:100%;height:100%;border-radius:99px;background:#d8d8d4;transition:.2s}
+.track:after{content:"";display:block;position:absolute;width:20px;height:20px;left:3px;top:3px;border-radius:50%;background:white;box-shadow:0 1px 3px #0002;transition:.2s}
+input:checked+.track{background:#222} input:checked+.track:after{transform:translateX(17px)}
+.summary input:checked+.track{background:#f4f4f1}.summary input:checked+.track:after{background:#1c1c1c}
+input:focus-visible+.track{outline:2px solid #888;outline-offset:3px}
+.section-head{display:flex;justify-content:space-between;align-items:baseline;margin:28px 0 11px}
+.section-head h2{font-size:16px;margin:0;letter-spacing:-.3px}.section-head span{font-size:11px;color:#969692}
+.group{background:#fff;border:1px solid #eaeae6;border-radius:18px;overflow:hidden}
+.row{display:flex;align-items:center;min-height:76px;padding:14px 15px;gap:13px}
+.row+.row{border-top:1px solid #f0f0ed}
+.icon{width:38px;height:38px;display:grid;place-items:center;border-radius:12px;background:#f2f2ef;color:#292929;font-size:19px;flex-shrink:0}
+.moon{font-size:23px;line-height:1}.clock{font-size:21px}.nav{font-size:19px}.cloud{font-size:21px}
+.copy{flex:1;min-width:0}.copy strong{display:block;font-size:14px;font-weight:700;letter-spacing:-.2px}.copy small{display:block;color:#92928e;font-size:11px;margin-top:5px;line-height:1.3}
+.more{margin-top:12px;width:100%;border:1px solid #eaeae6;background:#fff;border-radius:16px;padding:15px;text-align:left;display:flex;align-items:center;gap:13px;color:inherit;font:inherit;cursor:pointer}
+.more-icon{font-size:20px}.chev{font-size:23px;color:#aaa;font-weight:300}
+.details{display:none;margin-top:8px;border-radius:16px;background:#f1f1ee;padding:13px 16px;color:#555;font-size:12px;line-height:1.9}.details.open{display:block}
+.footer{position:fixed;bottom:0;width:100%;max-width:430px;background:linear-gradient(0deg,#fafaf8 82%,#fafaf800);padding:16px 24px 22px}
+.save{width:100%;border:0;border-radius:14px;background:#1c1c1c;color:white;height:52px;font-size:14px;font-weight:700;cursor:pointer;font-family:inherit}
+.footnote{text-align:center;font-size:10px;color:#a4a4a0;margin:9px 0 0}.homebar{height:5px;width:120px;border-radius:20px;background:#1d1d1d;margin:16px auto 0}
+.toast{position:fixed;bottom:118px;left:50%;transform:translate(-50%,10px);background:#303030;color:white;padding:10px 16px;border-radius:12px;opacity:0;transition:.2s;font-size:12px;white-space:nowrap;pointer-events:none}.toast.show{opacity:1;transform:translate(-50%,0)}
+[hidden]{display:none!important}
+.back{border:0;background:none;color:inherit;padding:6px 0;font:700 25px "DM Sans","Microsoft YaHei",sans-serif;cursor:pointer}.back span{font-size:14px;vertical-align:2px}
+.settings-title{margin:22px 0 0;font-size:28px}.settings-field{padding:14px 15px;border-top:1px solid #f0f0ed}.settings-field strong{display:block;font-size:14px}.settings-field small{display:block;color:#92928e;font-size:11px;margin:6px 0 10px}.settings-field input{width:100%;border:0;border-radius:10px;background:#f3f3f0;padding:11px;color:#333;font-family:inherit;font-size:12px}
+.actions{display:flex;gap:8px;padding:4px 15px 12px}.actions button{flex:1;border:0;background:#f0f0ed;border-radius:10px;padding:12px 6px;font-family:inherit;font-size:12px;color:#303030;cursor:pointer}.settings-note{padding:15px;color:#92928e;font-size:12px}
+@media(max-width:350px){main{padding-left:18px;padding-right:18px}.footer{padding-left:18px;padding-right:18px}}
+</style>
+</head>
+<body>
+<div class="phone">
+  <div class="statusbar"><span>9:41</span><div class="system-icons"><span class="signal">▮▮▮</span><span>◕</span><span class="battery"></span></div></div>
+  <main>
+    <div id="home-page">
+    <div class="header"><div class="brand"><span class="brandmark">↗</span> OHealthBridge</div><span class="preview">界面预览 · 示例数据</span></div>
+    <h1>连接你的手表</h1>
+    <p class="subtitle">在这里管理手机与手表的同步功能</p>
+    <section class="summary">
+      <div><div class="eyebrow"><span class="dot"></span> 模块总开关</div><h2 id="master-title">同步已开启</h2><p>状态以实际设备检测结果为准</p></div>
+      <label class="master"><span id="master-label">开启</span><span class="switch"><input type="checkbox" checked aria-label="启用模块"><span class="track"></span></span></label>
+    </section>
+    <div class="section-head"><h2>同步功能</h2><span>按需开启</span></div>
+    <section class="group" aria-label="同步功能">
+      <div class="row"><span class="icon moon">◔</span><div class="copy"><strong>勿扰同步</strong><small>手机与手表勿扰状态互相跟随</small></div><label class="switch"><input type="checkbox" checked aria-label="勿扰同步"><span class="track"></span></label></div>
+      <div class="row"><span class="icon clock">◷</span><div class="copy"><strong>闹钟同步</strong><small>手表提醒，支持关闭和贪睡</small></div><label class="switch"><input type="checkbox" checked aria-label="闹钟同步"><span class="track"></span></label></div>
+      <div class="row"><span class="icon cloud">◌</span><div class="copy"><strong>多应用流体云</strong><small>同步应用的实时信息到手表</small></div><label class="switch"><input type="checkbox" checked aria-label="多应用流体云"><span class="track"></span></label></div>
+    </section>
+    <button class="more" id="more" aria-expanded="false"><span class="icon more-icon">⚙</span><span class="copy"><strong>更多设置</strong><small>闹钟识别、权限与诊断工具</small></span><span class="chev">›</span></button>
+    </div>
+    <div id="settings-page" hidden>
+      <button class="back" id="back">‹ <span>返回</span></button>
+      <h1 class="settings-title">更多设置</h1>
+      <div class="section-head"><h2>闹钟识别</h2></div>
+      <section class="group">
+        <div class="row"><div class="copy"><strong>按通知类别识别</strong><small>识别所有应用的闹钟通知</small></div><label class="switch"><input type="checkbox" checked aria-label="按通知类别识别"><span class="track"></span></label></div>
+        <div class="settings-field"><strong>应用白名单</strong><small>关闭按类别识别后生效，多个包名用逗号分隔</small><input aria-label="应用白名单" value="com.android.deskclock"></div>
+      </section>
+      <div class="section-head"><h2>勿扰权限</h2></div>
+      <section class="group">
+        <div class="row"><div class="copy"><strong>Root 兜底</strong><small>未获授权时通过 Root 写入勿扰状态</small></div><label class="switch"><input type="checkbox" checked aria-label="Root 兜底"><span class="track"></span></label></div>
+        <div class="actions"><button class="mock-action">授权勿扰访问</button><button class="mock-action">测试开关</button></div>
+      </section>
+      <div class="section-head"><h2>状态与维护</h2></div>
+      <section class="group">
+        <div class="settings-note">运行状态与诊断结果会显示在这里。</div>
+        <div class="actions"><button class="mock-action">运行状态</button></div>
+        <div class="actions"><button class="mock-action">检查作用域</button><button class="mock-action">完整日志</button></div>
+        <div class="actions"><button class="mock-action">查询作用域数据库</button><button class="mock-action">重启健康</button></div>
+      </section>
+    </div>
+  </main>
+  <div class="footer"><button class="save" id="save">保存并生效</button><p class="footnote">设置需保存后生效</p><div class="homebar"></div></div>
+</div>
+<div class="toast" role="status" id="toast">这是预览，设置不会写入设备</div>
+<script>
+const master=document.querySelector('.master input');
+master.addEventListener('change',()=>{document.querySelector('#master-title').textContent=master.checked?'同步已开启':'同步已关闭';document.querySelector('#master-label').textContent=master.checked?'开启':'关闭'});
+const more=document.querySelector('#more');
+const home=document.querySelector('#home-page'), settings=document.querySelector('#settings-page');
+function showSettings(open){home.hidden=open;settings.hidden=!open;more.setAttribute('aria-expanded',open);window.scrollTo(0,0)}
+more.addEventListener('click',()=>{history.pushState({settings:true},'', '#settings');showSettings(true)});
+document.querySelector('#back').addEventListener('click',()=>{if(location.hash==='#settings')history.back();else showSettings(false)});
+window.addEventListener('popstate',()=>showSettings(location.hash==='#settings'));
+document.querySelectorAll('.mock-action').forEach(button=>button.addEventListener('click',showToast));
+function showToast(){let toast=document.querySelector('#toast');toast.classList.add('show');setTimeout(()=>toast.classList.remove('show'),2200)}
+document.querySelector('#save').addEventListener('click',showToast);
+if(new URLSearchParams(location.search).get('page')==='settings')showSettings(true);
+</script>
+</body>
+</html>

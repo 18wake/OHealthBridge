@@ -1,0 +1,211 @@
+package dev.ohealth.bridge.fluid;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+
+final class AmapSceneData {
+    final int type;
+    final boolean end;
+    final String title;
+    final String body;
+    final int meters;
+    final int seconds;
+    final int percent;
+    final byte[] arrow;
+
+    AmapSceneData(int type, boolean end, String title, String body, int meters, int seconds, int percent) {
+        this(type, end, title, body, meters, seconds, percent, null);
+    }
+
+    AmapSceneData(int type, boolean end, String title, String body, int meters, int seconds,
+                  int percent, byte[] arrow) {
+        this.type = type;
+        this.end = end;
+        this.title = AmapFluidBridge.clean(title);
+        this.body = AmapFluidBridge.clean(body);
+        this.meters = meters;
+        this.seconds = seconds;
+        this.percent = percent;
+        this.arrow = arrow == null || arrow.length == 0 ? null : arrow;
+    }
+
+    static boolean supports(int type) {
+        return type == AmapSceneSource.TRANSIT || type == AmapSceneSource.DRIVE
+                || type == AmapSceneSource.DRIVE_GLASS || isTaxi(type);
+    }
+
+    static boolean isTaxi(int type) {
+        return type == AmapSceneSource.TAXI || type == AmapSceneSource.TAXI_V2;
+    }
+
+    static AmapSceneData end(int type) {
+        return new AmapSceneData(type, true, "", "", -1, -1, -1);
+    }
+
+    static AmapSceneData fromText(int type, String title, String body) {
+        return fromText(type, title, body, -1, -1, -1);
+    }
+
+    private static AmapSceneData fromText(int type, String title, String body, int meters,
+                                          int seconds, int percent) {
+        AmapSceneData event = new AmapSceneData(type, false, title, body, meters, seconds, percent);
+        String all = event.title + " " + event.body;
+        if (all.trim().isEmpty()) {
+            return null;
+        }
+        if (isTaxi(type) && has(all, "行程已结束", "订单已取消", "订单已完成", "行程已完成", "取消叫车")) {
+            return end(type);
+        }
+        return event;
+    }
+
+    static AmapSceneData fromNotification(String title, String body, boolean routeChannel) {
+        String all = title + " " + body;
+        if (has(all, "司机已接单", "接驾中", "等待接驾", "司机正在", "司机已到达",
+                "司机距", "司机距离", "正在派单", "正在叫车", "正在为您叫车", "乘车中",
+                "乘客已上车", "已上车前往", "订单已取消", "订单已完成", "行程已结束")
+                || (FluidTemplateRouter.hasRidePlate(all) && has(all, "司机", "接驾", "上车", "打车"))) {
+            return fromText(AmapSceneSource.TAXI, title, body);
+        }
+        if ((has(all, "下一站", "即将到站", "已到站", "到站提醒", "换乘", "站后下车")
+                && (routeChannel || FluidTemplateRouter.looksLikePublicTransit(AmapRouteSource.AMAP_PACKAGE, all)))
+                || (has(all, "公交导航", "地铁导航") && has(all, "站", "开往"))) {
+            return fromText(AmapSceneSource.TRANSIT, title, body);
+        }
+        if (routeChannel && FluidTemplateRouter.distanceMeters(all, "") >= 0
+                && !FluidTemplateRouter.turnLabel(all).isEmpty()) {
+            return fromText(AmapSceneSource.DRIVE, title, body);
+        }
+        return null;
+    }
+
+    static AmapSceneData fromDrivingCue(String text) {
+        String cue = AmapFluidBridge.clean(text);
+        if (FluidTemplateRouter.turnLabel(cue).isEmpty()
+                || FluidTemplateRouter.distanceMeters(cue, "") < 0) {
+            return null;
+        }
+        return fromText(AmapSceneSource.DRIVE, cue, "");
+    }
+
+    static AmapSceneData fromPayload(int type, String payload) {
+        if (!supports(type) || payload == null || payload.length() > AmapSceneSource.MAX_PAYLOAD) {
+            return null;
+        }
+        try {
+            JSONObject root = new JSONObject(payload);
+            JSONObject source = child(root, "message");
+            source = child(source, "data");
+            if (type == AmapSceneSource.DRIVE_GLASS
+                    && root.optInt("eventType", source.optInt("eventType", -1)) == 2) {
+                return end(type);
+            }
+            if (isTaxi(type)) {
+                JSONObject params = child(source, "param");
+                String title = first(params, "title", "shortTitle", "ticker");
+                String body = first(params, "content");
+                return fromText(type, title, body, -1, -1, params.optInt("progress", -1));
+            }
+            if (type == AmapSceneSource.TRANSIT) {
+                JSONObject info = source.optJSONObject("infos");
+                if (info != null && info.has("startSecond") && info.has("endSecond")) {
+                    return end(type);
+                }
+                JSONObject details = info == null ? source : info;
+                String line = first(details, "lineName", "routeName");
+                if (line.isEmpty()) {
+                    line = first(source, "lineName", "routeName");
+                }
+                String title = first(details, "title", "mainTitle");
+                if (title.isEmpty()) {
+                    title = first(source, "title", "mainTitle");
+                }
+                String body = first(details, "msg", "content", "subTitle");
+                if (body.isEmpty()) {
+                    body = first(source, "msg", "content", "subTitle");
+                }
+                String next = first(details, "nextStation", "nextStopName");
+                String current = first(details, "curStation", "currentStation", "curStopName");
+                String exit = first(details, "endStation", "alightStation", "getOffStation", "lastStopName");
+                String transfer = first(details, "transferLine", "nextLineName");
+                int stops = details.optInt("remainStations", details.optInt("leftStationCount",
+                        details.optInt("remainStopNum", -1)));
+                String eta = first(details, "etaText", "eta");
+                int remainingSeconds = details.optInt("route_remain_time", details.optInt("remainTime", -1));
+                if (eta.isEmpty() && remainingSeconds >= 0) {
+                    eta = (remainingSeconds + 59L) / 60L + " 分钟";
+                }
+                String cardTitle = join(line, title);
+                if (cardTitle.isEmpty()) {
+                    cardTitle = current.isEmpty() ? "公交地铁导航" : current;
+                }
+                return fromText(type, cardTitle, join(body,
+                        next.isEmpty() ? "" : "下一站 " + next, current.isEmpty() ? "" : "当前站 " + current,
+                        exit.isEmpty() ? "" : "下车站 " + exit, transfer.isEmpty() ? "" : "换乘 " + transfer,
+                        stops < 0 ? "" : "剩 " + stops + " 站", eta));
+            }
+            int remain = source.optInt("route_remain_dist", source.optInt("route_remain_length", -1));
+            int total = source.optInt("route_total_dist", source.optInt("route_total_length", -1));
+            int seconds = source.optInt("route_remain_time", -1);
+            if (type == AmapSceneSource.DRIVE_GLASS) {
+                remain = source.optInt("routeRemainDist", source.optInt("routeRemainDis", remain));
+                seconds = source.optInt("routeRemainTime", seconds);
+            }
+            String action = first(source, "nextAction", "operation", "mainTitle", "first_desc");
+            String road = first(source, "nextTarget", "nextRoadName", "subTitle", "second_desc");
+            String distance = first(source, "distance");
+            if (!distance.isEmpty()) {
+                distance += first(source, "unit", "distanceUnit");
+            }
+            return fromText(type, join(distance, action), road, remain, seconds,
+                    AmapRouteSource.routeProgress(total, remain));
+        } catch (JSONException ignored) {
+            return null;
+        }
+    }
+
+    private static JSONObject child(JSONObject source, String key) throws JSONException {
+        JSONObject object = source.optJSONObject(key);
+        if (object != null) {
+            return object;
+        }
+        Object raw = source.opt(key);
+        return raw instanceof String && ((String) raw).trim().startsWith("{")
+                ? new JSONObject((String) raw) : source;
+    }
+
+    private static String first(JSONObject object, String... keys) {
+        for (String key : keys) {
+            Object value = object.opt(key);
+            if (value instanceof String || value instanceof Number) {
+                String text = AmapFluidBridge.clean(value.toString());
+                if (!text.isEmpty()) {
+                    return text;
+                }
+            }
+        }
+        return "";
+    }
+
+    private static boolean has(String text, String... phrases) {
+        for (String phrase : phrases) {
+            if (text.contains(phrase)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String join(String... parts) {
+        StringBuilder text = new StringBuilder();
+        for (String part : parts) {
+            if (!part.isEmpty()) {
+                if (text.length() > 0) {
+                    text.append(" · ");
+                }
+                text.append(part);
+            }
+        }
+        return text.toString();
+    }
+}

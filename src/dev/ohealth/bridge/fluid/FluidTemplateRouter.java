@@ -70,12 +70,22 @@ final class FluidTemplateRouter {
     private static final Pattern TRANSIT_LINE_PATTERN = Pattern.compile(
             "(\\d{1,4}路|\\d{1,2}号线|快线\\d+号?|BRT\\d*|地铁[\\u4e00-\\u9fa50-9]{1,6}线)");
 
+    private static final Pattern TRANSFER_LINE_PATTERN = Pattern.compile(
+            "(?:换乘|转乘|改乘)[：:\\s]*([A-Za-z]?\\d{1,4}路|(?:地铁)?\\d{1,2}号线|S\\d+号线|快线\\d+号?|BRT\\d*|地铁[\\u4e00-\\u9fa50-9]{1,6}线)");
+
+    private static final Pattern TRANSFER_STATION_PATTERN = Pattern.compile(
+            "(?:在|至|到)\\s*([\\u4e00-\\u9fa5A-Za-z0-9]{2,10}?)(?:站)?\\s*(?:换乘|转乘)");
+
     private static final Pattern STOPS_LEFT_PATTERN = Pattern.compile(
             "(?:还有|距离下车|距下车|距离目的地|距目的地|距|剩余|剩|还差|再坐)\\s*(\\d{1,2}|两|一)\\s*站"
                     + "|(\\d{1,2}|两|一)\\s*站(?:后下车|后换乘|下车|换乘|到达|到站)");
 
     private static final Pattern NEXT_STATION_PATTERN = Pattern.compile(
             "(?:下一站|即将到达|到达|当前站)[：:\\s]*([\\u4e00-\\u9fa5A-Za-z0-9]{2,10})");
+    private static final Pattern AMAP_CURRENT_STATION = Pattern.compile(
+            "当前站[：:\\s]*([\\u4e00-\\u9fa5A-Za-z0-9]{2,10})");
+    private static final Pattern AMAP_EXIT_STATION = Pattern.compile(
+            "下车站[：:\\s]*([\\u4e00-\\u9fa5A-Za-z0-9]{2,10})");
 
     private static final Pattern DIRECTION_PATTERN = Pattern.compile(
             "(开往[\\u4e00-\\u9fa5A-Za-z0-9]{2,10}(?:方向)?)");
@@ -139,17 +149,18 @@ final class FluidTemplateRouter {
 
         // 4) 打车 / 骑行（2 段进度条；地图 App 自身的骑行导航走导航模板，不抢走）
         if (isRideHailingApp(pkg) || (!isMapApp(pkg) && looksLikeRideHailing(all))
+                || (BaiduTransitHook.BAIDU_MAP_PKG.equals(pkg) && isBaiduTaxiNotification(safeTitle, safeBody))
                 || (isMapApp(pkg) && PLATE_PATTERN.matcher(all).find())) {
             return buildRideHailing(pkg, safeTitle, safeBody, appIcon, focus);
         }
 
-        // 5) 外卖 / 快递（3 段进度条）
-        if (isDeliveryOrExpressApp(pkg) || looksLikeDeliveryOrExpress(all)) {
+        // 5) 外卖 / 快递（3 段进度条；显式识别淘宝闪购/饿了么等 foodDelivery 焦点通知）
+        if ((focus != null && focus.isFoodDelivery())
+                || isDeliveryOrExpressApp(pkg) || looksLikeDeliveryOrExpress(all)) {
             return buildDeliveryOrExpress(pkg, safeTitle, safeBody, appIcon, focus);
         }
 
-        // 6) 地图导航（百度地图 / 高德地图）：只响应导航/GPS信号/开始导航相关通知，
-        //    其余广告、营销、打卡、限行、更新推送等一律忽略（返回 null）。
+        // 未收到结构化导航时，保留地图通知的转向提示。
         if (isMapApp(pkg)) {
             if (!isNavigationRelevant(all, focus)) {
                 return null;
@@ -303,7 +314,7 @@ final class FluidTemplateRouter {
     // 场景 3：公交 / 地铁出行与到站提醒
     // ------------------------------------------------------------------
 
-    private static FluidTemplateSpec buildPublicTransit(String pkg, String title, String body,
+    static FluidTemplateSpec buildPublicTransit(String pkg, String title, String body,
                                                         byte[] appIcon) {
         final String all = title + " " + body;
         final String line = extractFirstGroup(TRANSIT_LINE_PATTERN, all, "");
@@ -311,13 +322,25 @@ final class FluidTemplateRouter {
         final String stopsStr = stopsNum >= 0 ? String.valueOf(stopsNum) : "";
         final String etaMin = extractFirstGroup(ETA_MIN_PATTERN, all, "");
         final String nextStation = extractFirstGroup(NEXT_STATION_PATTERN, all, "");
+        final boolean amapTransit = AmapRouteSource.AMAP_PACKAGE.equals(pkg);
+        final String currentStation = amapTransit ? extractFirstGroup(AMAP_CURRENT_STATION, all, "") : "";
+        final String exitStation = amapTransit ? extractFirstGroup(AMAP_EXIT_STATION, all, "") : "";
         final String direction = extractFirstGroup(DIRECTION_PATTERN, all, "");
         final boolean isSubway = all.contains("地铁") || all.contains("号线") || all.contains("轻轨");
         final int lineColor = isSubway ? 0xFF18C964 : 0xFF009DFF;
         final byte[] transitIcon = appIcon != null ? appIcon
                 : drawBadgePng(isSubway ? "铁" : "公", lineColor, 120);
 
-        // 3a) 已到站 / 即将到站 → center:public-transit-arrive
+        final String transferLine = extractFirstGroup(TRANSFER_LINE_PATTERN, all, "");
+        final String transferStation = extractFirstGroup(TRANSFER_STATION_PATTERN, all, "");
+        final boolean hasTransfer = all.contains("换乘") || all.contains("转乘") || !transferLine.isEmpty();
+        final boolean transferIsSubway = transferLine.contains("地铁") || transferLine.contains("号线")
+                || transferLine.contains("轻轨");
+        final int transferLineColor = !transferLine.isEmpty()
+                ? (transferIsSubway ? 0xFF18C964 : 0xFF009DFF)
+                : 0xFFFF9800;
+
+        // 3a) 已到站 / 即将到站（含到站换乘）→ center:public-transit-arrive
         final boolean isArrivedNow = all.contains("已到站") || all.contains("已到达")
                 || all.contains("请下车") || all.contains("本站下车") || stopsNum == 0;
         final boolean isArrivingSoon = all.contains("即将到站") || all.contains("准备下车")
@@ -325,29 +348,53 @@ final class FluidTemplateRouter {
         if (isArrivedNow || isArrivingSoon) {
             final FluidTemplateSpec spec = new FluidTemplateSpec(
                     "transit-arrive", "center:public-transit-arrive");
-            final String statusText = isArrivedNow ? "已到站" : "即将到站";
-            final String mainTitle = !nextStation.isEmpty() ? nextStation
-                    : (!line.isEmpty() ? line : (title.isEmpty() ? statusText : title));
+            final String statusText;
+            if (hasTransfer && !transferLine.isEmpty()) {
+                statusText = (isArrivedNow ? "下车换乘 " : "即将换乘 ") + transferLine;
+            } else if (hasTransfer) {
+                statusText = isArrivedNow ? "已到换乘站 · 请换乘" : "即将到达换乘站";
+            } else {
+                statusText = isArrivedNow ? "已到站" : "即将到站";
+            }
+            final String mainTitle = !transferStation.isEmpty() ? transferStation
+                    : (!nextStation.isEmpty() ? nextStation
+                    : (!line.isEmpty() ? line : (title.isEmpty() ? statusText : title)));
 
-            if (!line.isEmpty()) {
+            if (hasTransfer) {
+                spec.addSpanText("B1", "换乘 " + mainTitle, Arrays.asList(
+                        new FluidTemplateSpec.SpanItem(" 换乘 ", 0xFFFFFFFF, 0xFFFF9800),
+                        new FluidTemplateSpec.SpanItem(" " + mainTitle, 0xFFFFFFFF, 0)
+                ));
+                spec.addText("C2", statusText, 0xFFFFD166, 0);
+            } else if (!line.isEmpty()) {
                 spec.addSpanText("B1", line + " " + mainTitle, Arrays.asList(
                         new FluidTemplateSpec.SpanItem(" " + line + " ", 0xFFFFFFFF, lineColor),
                         new FluidTemplateSpec.SpanItem(" " + mainTitle, 0xFFFFFFFF, 0)
                 ));
+                spec.addText("C2", statusText, 0xFF66E0A3, 0);
             } else {
                 spec.addText("B1", mainTitle);
+                spec.addText("C2", statusText, 0xFF66E0A3, 0);
             }
-            spec.addText("C2", statusText, 0xFF66E0A3, 0);
             spec.addText("C1", body.isEmpty() ? statusText : body, 0xCCFFFFFF, 0);
-            spec.indicatorText = !line.isEmpty() ? line : statusText;
-            spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
-            if (!spec.indicatorText.equals(statusText)) {
-                spec.addText("B0", statusText, 0xFF66E0A3, 0);
+            // 桌面指示窗不显示车次/地铁线路名
+            spec.indicatorText = isArrivedNow ? "已到站" : "即将到站";
+            spec.addText("B", spec.indicatorText, hasTransfer ? 0xFFFFD166 : 0xFF66E0A3, 0);
+            if (hasTransfer) {
+                spec.addText("B0", "去换乘", 0xFFFFD166, 0);
+                spec.indicatorRightText = "去换乘";
+                spec.indicatorRightColor = 0xFFFFD166;
+            } else if (!nextStation.isEmpty()) {
+                final String rightSt = shortSummary(nextStation, 6);
+                spec.addText("B0", rightSt, 0xFFFFFFFF, 0);
+                spec.indicatorRightText = rightSt;
+                spec.indicatorRightColor = 0xFFFFFFFF;
             }
 
             spec.addImage("D1", transitIcon, false);
             spec.addImage("A1", transitIcon, false);
-            spec.setGradient(isSubway ? 0xFF083B22 : 0xFF072D4A, 0xFF05131E);
+            spec.setGradient(hasTransfer ? 0xFF472B08 : (isSubway ? 0xFF083B22 : 0xFF072D4A),
+                    hasTransfer ? 0xFF1A1105 : 0xFF05131E);
             spec.legacyB1 = mainTitle;
             spec.legacyC1 = statusText;
             spec.defaultC = mainTitle;
@@ -356,8 +403,10 @@ final class FluidTemplateRouter {
             return spec;
         }
 
-        // 3b) 实时车辆到站（候车中：还有 N 站 / N 分钟）→ center:realtime_vehicle_arrival
-        if (!stopsStr.isEmpty() || (!etaMin.isEmpty() && !all.contains("下一站"))) {
+        // 3b) 实时车辆到站（候车中：还有 N 站 / N 分钟；非换乘乘车态）→ center:realtime_vehicle_arrival
+        if (!hasTransfer && !(amapTransit && (all.contains("下一站")
+                || !currentStation.isEmpty() || !exitStation.isEmpty()))
+                && (!stopsStr.isEmpty() || (!etaMin.isEmpty() && !all.contains("下一站")))) {
             final FluidTemplateSpec spec = new FluidTemplateSpec(
                     "realtime-vehicle", "center:realtime_vehicle_arrival");
             final String routeLabel = line.isEmpty() ? (title.isEmpty() ? "实时公交" : title) : line;
@@ -376,11 +425,19 @@ final class FluidTemplateRouter {
             spec.addText("G5", "实时", 0xFFFFFFFF, lineColor);
             spec.addText("C1", etaLabel + " " + dirText, 0xCCFFFFFF, 0);
 
-            final String etaShort = !stopsStr.isEmpty() ? (stopsStr + "站") : (etaMin + "分");
-            spec.indicatorText = !line.isEmpty() ? line : etaShort;
-            spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
-            if (!spec.indicatorText.equals(etaShort)) {
-                spec.addText("B0", etaShort, 0xFF66E0A3, 0);
+            // 桌面指示窗不显示车次/地铁线路名，只保留「剩余几站 + 剩余时间」
+            if (!stopsStr.isEmpty()) {
+                spec.indicatorText = "剩" + stopsStr + "站";
+                spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
+                if (!etaMin.isEmpty()) {
+                    final String etaShort = etaMin + "分";
+                    spec.addText("B0", etaShort, 0xFF66E0A3, 0);
+                    spec.indicatorRightText = etaShort;
+                    spec.indicatorRightColor = 0xFF66E0A3;
+                }
+            } else if (!etaMin.isEmpty()) {
+                spec.indicatorText = etaMin + "分";
+                spec.addText("B", spec.indicatorText, 0xFF66E0A3, 0);
             }
 
             spec.addImage("D1", transitIcon, false);
@@ -394,13 +451,14 @@ final class FluidTemplateRouter {
             return spec;
         }
 
-        // 3c) 乘车中多站进度 → center:public-transit1 + TransitProcessSpec
+        // 3c) 乘车中多站进度（含公交/地铁换乘双色节点）→ center:public-transit1 + TransitProcessSpec
         final FluidTemplateSpec spec = new FluidTemplateSpec(
                 "public-transit", "center:public-transit1");
-        final String curNode = !line.isEmpty() ? line : "当前";
+        final String curNode = !currentStation.isEmpty() ? currentStation : (!line.isEmpty() ? line : "当前");
         final String midNode = !nextStation.isEmpty() ? nextStation : "下一站";
-        final boolean transfer = all.contains("换乘");
-        final String endNode = transfer ? "换乘站" : "下车站";
+        final String endNode = !transferStation.isEmpty()
+                ? shortSummary(transferStation, 6)
+                : (!exitStation.isEmpty() ? shortSummary(exitStation, 6) : (hasTransfer ? "换乘站" : "下车站"));
 
         if (!line.isEmpty()) {
             spec.addSpanText("B1", line + " " + midNode, Arrays.asList(
@@ -410,21 +468,43 @@ final class FluidTemplateRouter {
         } else {
             spec.addText("B1", title.isEmpty() ? midNode : title);
         }
-        spec.addText("C1", body.isEmpty() ? midNode : body, 0xCCFFFFFF, 0);
-        spec.addText("C2", body.isEmpty() ? midNode : body, 0xCCFFFFFF, 0);
+        final String subBody;
+        if (hasTransfer && !transferLine.isEmpty()) {
+            subBody = body.isEmpty() ? ("换乘 " + transferLine)
+                    : (body.contains(transferLine) ? body : (body + " · 换乘" + transferLine));
+        } else {
+            subBody = body.isEmpty() ? midNode : body;
+        }
+        spec.addText("C1", subBody, 0xCCFFFFFF, 0);
+        spec.addText("C2", subBody, 0xCCFFFFFF, 0);
 
         spec.transitProcess = new FluidTemplateSpec.TransitProcessSpec(
                 new String[]{curNode, midNode, endNode},
-                new int[]{lineColor, lineColor, lineColor},
-                new boolean[]{false, false, transfer},
+                new int[]{lineColor, lineColor, hasTransfer ? transferLineColor : lineColor},
+                new boolean[]{false, false, hasTransfer},
                 new int[]{0, 1, 2},
                 1,
                 true,
-                transfer
+                hasTransfer
         );
 
-        spec.indicatorText = shortSummary(midNode, 6);
-        spec.addText("B", spec.indicatorText, 0xFF66C7FF, 0);
+        // 桌面指示窗不显示车次/地铁线路名，只保留「剩余几站 + 剩余时间」
+        if (!stopsStr.isEmpty()) {
+            spec.indicatorText = "剩" + stopsStr + "站";
+            spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
+            if (!etaMin.isEmpty()) {
+                final String etaShort = etaMin + "分";
+                spec.addText("B0", etaShort, 0xFF66E0A3, 0);
+                spec.indicatorRightText = etaShort;
+                spec.indicatorRightColor = 0xFF66E0A3;
+            }
+        } else if (!etaMin.isEmpty()) {
+            spec.indicatorText = etaMin + "分";
+            spec.addText("B", spec.indicatorText, 0xFF66E0A3, 0);
+        } else {
+            spec.indicatorText = shortSummary(midNode, 6);
+            spec.addText("B", spec.indicatorText, 0xFF66C7FF, 0);
+        }
         spec.addImage("D1", transitIcon, false);
         spec.addImage("A1", transitIcon, false);
         spec.setGradient(isSubway ? 0xFF083B22 : 0xFF072D4A, 0xFF05131E);
@@ -444,34 +524,44 @@ final class FluidTemplateRouter {
                                                             byte[] appIcon,
                                                             HyperOsFocusParser.FocusData focus) {
         final String all = title + " " + body;
-        final boolean isExpress = "com.heytap.health:express".equals(pkg)
+        final boolean isFoodDeliveryFocus = focus != null && focus.isFoodDelivery();
+        final boolean isExpress = !isFoodDeliveryFocus && ("com.heytap.health:express".equals(pkg)
                 || "com.taobao.taobao".equals(pkg)
                 || all.contains("快递") || all.contains("揽收") || all.contains("驿站")
-                || all.contains("签收") || all.contains("运单") || all.contains("快件");
+                || all.contains("签收") || all.contains("运单") || all.contains("快件"));
 
         final String[] nodes = isExpress
                 ? new String[]{"揽收", "运输", "派送"}
                 : new String[]{"接单", "取货", "送达"};
 
+        final String focusTitle = (focus != null && !focus.title.isEmpty()) ? focus.title.trim() : "";
+        final String focusIsland = focus != null ? focus.islandText.trim() : "";
+        final String statusAll = focusTitle + " " + focusIsland + " " + all;
+
         final int step;
         final int percent;
         final String stageTag;
-        if (all.contains("已送达") || all.contains("已签收") || all.contains("已放至")
-                || all.contains("已存入") || all.contains("代收点")) {
+        if (statusAll.contains("已送达") || statusAll.contains("已签收") || statusAll.contains("已放至")
+                || statusAll.contains("已存入") || statusAll.contains("代收点")) {
             step = 3;
             percent = 100;
-            stageTag = isExpress ? "已送达" : "已送达";
-        } else if (all.contains("即将送达") || all.contains("距您") || all.contains("正在派送")
-                || all.contains("派送中") || all.contains("派件")) {
+            stageTag = "已送达";
+        } else if (statusAll.contains("即将送达") || statusAll.contains("距您") || statusAll.contains("正在派送")
+                || statusAll.contains("派送中") || statusAll.contains("派件")) {
             step = 3;
             percent = 85;
             stageTag = isExpress ? "派送中" : "即将送达";
-        } else if (all.contains("配送中") || all.contains("已取餐") || all.contains("已取货")
-                || all.contains("骑手已") || all.contains("运输中") || all.contains("已发出")
-                || all.contains("正在配送") || all.contains("赶往")) {
+        } else if (statusAll.contains("配送中") || statusAll.contains("已取餐") || statusAll.contains("已取货")
+                || statusAll.contains("正在配送") || statusAll.contains("运输中") || statusAll.contains("已发出")) {
             step = 2;
-            percent = 55;
+            percent = 65;
             stageTag = isExpress ? "运输中" : "配送中";
+        } else if (statusAll.contains("取货中") || statusAll.contains("取餐中") || statusAll.contains("骑手到店")
+                || statusAll.contains("已到店") || statusAll.contains("骑手已") || statusAll.contains("已接单")
+                || statusAll.contains("赶往")) {
+            step = 2;
+            percent = 45;
+            stageTag = isExpress ? "已发出" : (statusAll.contains("到店") ? "骑手到店" : "取货中");
         } else {
             step = 1;
             percent = 22;
@@ -487,9 +577,11 @@ final class FluidTemplateRouter {
             gradStart = 0xFF3D3206;
             gradEnd = 0xFF171304;
         } else if ("me.ele".equals(pkg)) {
-            accentColor = 0xFF009DFF;
-            gradStart = 0xFF072D4A;
-            gradEnd = 0xFF041320;
+            // 淘宝闪购复用 me.ele 包名但携带橙色主题 #FF6200；饿了么原生为蓝色 #009DFF
+            final boolean isTaobaoFlash = focus != null && focus.progressColor == 0xFFFF6200;
+            accentColor = isTaobaoFlash ? 0xFFFF6200 : 0xFF009DFF;
+            gradStart = isTaobaoFlash ? 0xFF451E05 : 0xFF072D4A;
+            gradEnd = isTaobaoFlash ? 0xFF1A0B03 : 0xFF041320;
         } else if ("com.jingdong.app.mall".equals(pkg)) {
             accentColor = 0xFFFF3B30;
             gradStart = 0xFF421010;
@@ -511,10 +603,23 @@ final class FluidTemplateRouter {
         final FluidTemplateSpec spec = new FluidTemplateSpec(
                 isExpress ? "express-3step" : "delivery-3step", "center:common");
 
-        final String etaMin = extractFirstGroup(ETA_MIN_PATTERN, all, "");
+        final String etaMin = extractFirstGroup(ETA_MIN_PATTERN, statusAll, "");
         final String dist = distanceText(title, body);
-        final String mainText = title.isEmpty() ? stageTag : title;
-        final String subText = body.isEmpty() ? mainText : body;
+        // 优先跟随 miui.focus.param 的 title（如「预计5分钟后接单」「骑手已到店」「取货中」「配送中」）
+        final String mainText = !focusTitle.isEmpty() ? focusTitle
+                : (title.isEmpty() ? stageTag : title);
+        final String focusContent = (focus != null && !focus.content.isEmpty()) ? focus.content.trim() : "";
+        final String focusSub = (focus != null && !focus.subContent.isEmpty()) ? focus.subContent.trim() : "";
+        final String subText;
+        if (!focusContent.isEmpty() && !focusSub.isEmpty() && !focusContent.contains(focusSub)) {
+            subText = focusContent + " · " + focusSub;
+        } else if (!focusContent.isEmpty()) {
+            subText = focusContent;
+        } else if (!focusSub.isEmpty()) {
+            subText = focusSub;
+        } else {
+            subText = body.isEmpty() ? mainText : body;
+        }
 
         // 进度条卡片 B1 保持干净标题（阶段由下方 3 段进度条与节点文案展示，避免胶囊挤占标题宽度）
         spec.addText("B1", mainText, 0xFFFFFFFF, 0);
@@ -534,25 +639,45 @@ final class FluidTemplateRouter {
         spec.process = new FluidTemplateSpec.ProcessSpec(
                 3, effStep, effPercent, 0x33FFFFFF, effColor, d12, nodes);
 
-        final String focusIsland = focus != null ? focus.islandText : "";
+        // 桌面指示窗左侧 B：短标题直接跟随 focus.title（如「骑手已到店」「取货中」）；
+        // 若 focus.title 较长（如「预计5分钟后接单」）且有超级岛短态（如「待接单」），则用超级岛短态 + 右侧时间（如「待接单 5分」）。
+        final String leftLabel;
+        if (!focusTitle.isEmpty() && focusTitle.length() <= 6) {
+            leftLabel = focusTitle;
+        } else if (!focusIsland.isEmpty()) {
+            leftLabel = shortSummary(focusIsland, 6);
+        } else if (!focusTitle.isEmpty()) {
+            leftLabel = shortSummary(focusTitle, 6);
+        } else {
+            leftLabel = !title.isEmpty() ? shortSummary(title, 6) : stageTag;
+        }
         final String rightMetric = !etaMin.isEmpty() ? (etaMin + "分")
-                : (!dist.isEmpty() ? dist : (!focusIsland.isEmpty() ? shortSummary(focusIsland, 6) : ""));
-        spec.indicatorText = !rightMetric.isEmpty() ? rightMetric : stageTag;
-        spec.addText("B", stageTag, 0xFFFFFFFF, 0);
-        if (!rightMetric.isEmpty() && !rightMetric.equals(stageTag)) {
+                : (!dist.isEmpty() ? dist
+                : (!focusIsland.isEmpty() && !focusIsland.equals(leftLabel) ? shortSummary(focusIsland, 6) : ""));
+        spec.indicatorText = leftLabel;
+        spec.addText("B", leftLabel, 0xFFFFFFFF, 0);
+        if (!rightMetric.isEmpty() && !rightMetric.equals(leftLabel) && !leftLabel.contains(rightMetric)) {
             spec.addText("B0", rightMetric, effColor, 0);
+            spec.indicatorRightText = rightMetric;
+            spec.indicatorRightColor = effColor;
         }
 
-        final byte[] icon = (focus != null && focus.mainIconPng != null) ? focus.mainIconPng
-                : (appIcon != null ? appIcon : drawBadgePng(isExpress ? "递" : "餐", effColor, 120));
+        // 外卖/淘宝闪购的大卡主图（D1）与桌面指示窗简略/展开图标（A1/A）优先使用应用 Logo；
+        // 进度条滑块 D12 仍保留超级岛下发的骑手/等待图标。
+        final byte[] icon = (appIcon != null) ? appIcon
+                : ((focus != null && focus.mainIconPng != null) ? focus.mainIconPng
+                : drawBadgePng(isExpress ? "递" : "餐", effColor, 120));
         spec.addImage("D1", icon, false);
+        spec.addImage("A", icon, false);
         spec.addImage("A1", icon, false);
 
         spec.setGradient(gradStart, gradEnd);
         spec.legacyB1 = mainText;
         spec.legacyC1 = subText;
         spec.defaultC = mainText;
-        spec.stateFingerprint = 3000 + step;
+        // 外卖/快递每次状态（焦点标题/正文/进度阶段）更新都变化指纹，触发手表震动提醒
+        spec.stateFingerprint = (3000 + effStep) * 31
+                + (mainText + "|" + subText + "|" + rightMetric).hashCode();
         return spec;
     }
 
@@ -560,7 +685,7 @@ final class FluidTemplateRouter {
     // 场景 5：打车 / 骑行（2 段进度条 center:common + ProcessInfo）
     // ------------------------------------------------------------------
 
-    private static FluidTemplateSpec buildRideHailing(String pkg, String title, String body,
+    static FluidTemplateSpec buildRideHailing(String pkg, String title, String body,
                                                       byte[] appIcon,
                                                       HyperOsFocusParser.FocusData focus) {
         final String all = title + " " + body;
@@ -725,8 +850,8 @@ final class FluidTemplateRouter {
                     ? focus.progressIconPng
                     : drawProgressDotPng(progColor, all.contains("骑行") ? "骑" : (all.contains("步行") ? "步" : "导"));
             spec.process = new FluidTemplateSpec.ProcessSpec(
-                    2,
-                    focus.progress >= 95 ? 2 : 1,
+                    1,
+                    1,
                     focus.progress,
                     0x33FFFFFF,
                     progColor,
@@ -886,7 +1011,7 @@ final class FluidTemplateRouter {
                 || text.contains("起飞") || text.contains("发车"));
     }
 
-    private static boolean looksLikePublicTransit(String pkg, String text) {
+    static boolean looksLikePublicTransit(String pkg, String text) {
         if (TRANSIT_LINE_PATTERN.matcher(text).find()) {
             return true;
         }
@@ -895,6 +1020,23 @@ final class FluidTemplateRouter {
                 || text.contains("还有") && text.contains("站")
                 || text.contains("即将到站") || text.contains("已到站")
                 || text.contains("下一站"));
+    }
+
+    static boolean isBaiduTaxiNotification(String title, String body) {
+        final String all = (title == null ? "" : title) + " " + (body == null ? "" : body);
+        if (PLATE_PATTERN.matcher(all).find()) {
+            return true;
+        }
+        return all.contains("打车") || all.contains("网约车")
+                || all.contains("快车") || all.contains("专车")
+                || all.contains("出租车") || all.contains("顺风车")
+                || all.contains("接驾") || all.contains("上车点")
+                || all.contains("司机") || all.contains("已接单")
+                || all.contains("派单") || all.contains("拼车");
+    }
+
+    static boolean hasRidePlate(String text) {
+        return PLATE_PATTERN.matcher(text).find();
     }
 
     private static boolean looksLikeRideHailing(String text) {
@@ -1075,7 +1217,7 @@ final class FluidTemplateRouter {
      *   <li>{@code <= 20m}（20m 档）→ 3</li>
      * </ul>
      */
-    private static int navDistanceBucket(int meters) {
+    static int navDistanceBucket(int meters) {
         if (meters < 0 || meters > 200) {
             return 0;
         }
@@ -1287,11 +1429,84 @@ final class FluidTemplateRouter {
 
     /** 绘制 48×48 的进度条滑块图标（D12）。 */
     private static byte[] drawProgressDotPng(int accentColor, String glyph) {
+        if ("骑".equals(glyph)) {
+            return drawNavModeIconPng("bike");
+        }
+        if ("步".equals(glyph)) {
+            return drawNavModeIconPng("walk");
+        }
+        if ("驾".equals(glyph) || "导".equals(glyph)) {
+            return drawNavModeIconPng("car");
+        }
         return drawBadgePng(glyph, accentColor, 48);
     }
 
+    /**
+     * 绘制手表原生风格的 48×48 透明底白色轮廓出行图标（用于 {@code D12} 2 段进度条上方）：
+     * {@code "bike"}（骑行）/ {@code "walk"}（步行）/ {@code "car"}（驾车）。
+     */
+    static byte[] drawNavModeIconPng(String mode) {
+        try {
+            final int size = 48;
+            final Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            final Canvas canvas = new Canvas(bmp);
+            canvas.drawColor(0x00000000);
+
+            final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+            stroke.setColor(0xFFFFFFFF);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(3.2f);
+            stroke.setStrokeCap(Paint.Cap.ROUND);
+            stroke.setStrokeJoin(Paint.Join.ROUND);
+
+            final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fill.setColor(0xFFFFFFFF);
+            fill.setStyle(Paint.Style.FILL);
+
+            if ("bike".equals(mode)) {
+                // 骑行剪影：前/后轮 + 车架 + 骑行者头部与躯干
+                canvas.drawCircle(13f, 34f, 7.5f, stroke);
+                canvas.drawCircle(35f, 34f, 7.5f, stroke);
+                canvas.drawLine(13f, 34f, 23f, 22f, stroke);
+                canvas.drawLine(23f, 22f, 32f, 22f, stroke);
+                canvas.drawLine(32f, 22f, 35f, 34f, stroke);
+                canvas.drawLine(23f, 22f, 25f, 33f, stroke);
+                canvas.drawLine(30f, 16f, 34f, 16f, stroke);
+                canvas.drawLine(32f, 16f, 32f, 22f, stroke);
+                canvas.drawCircle(27f, 11f, 3.6f, fill);
+            } else if ("walk".equals(mode)) {
+                // 步行剪影：头部 + 躯干 + 摆臂 + 迈步双腿
+                canvas.drawCircle(25f, 9.5f, 4.2f, fill);
+                canvas.drawLine(24f, 15f, 22f, 27f, stroke);
+                canvas.drawLine(24f, 18f, 15f, 24f, stroke);
+                canvas.drawLine(24f, 18f, 32f, 23f, stroke);
+                canvas.drawLine(22f, 27f, 15f, 40f, stroke);
+                canvas.drawLine(22f, 27f, 31f, 39f, stroke);
+            } else {
+                // 驾车剪影：车身 + 车顶 + 双轮
+                final Path car = new Path();
+                car.moveTo(8f, 28f);
+                car.lineTo(10f, 22f);
+                car.lineTo(15f, 14f);
+                car.lineTo(33f, 14f);
+                car.lineTo(38f, 22f);
+                car.lineTo(40f, 28f);
+                car.lineTo(40f, 34f);
+                car.lineTo(8f, 34f);
+                car.close();
+                canvas.drawPath(car, stroke);
+                canvas.drawLine(11f, 23f, 37f, 23f, stroke);
+                canvas.drawCircle(15f, 35.5f, 3.6f, fill);
+                canvas.drawCircle(33f, 35.5f, 3.6f, fill);
+            }
+            return toPng(bmp);
+        } catch (Throwable t) {
+            return drawBadgePng("导", 0xFF009DFF, 48);
+        }
+    }
+
     /** 绘制圆形底 + 居中单字的场景徽章 PNG。 */
-    private static byte[] drawBadgePng(String glyph, int bgColor, int size) {
+    static byte[] drawBadgePng(String glyph, int bgColor, int size) {
         try {
             final Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             final Canvas canvas = new Canvas(bmp);

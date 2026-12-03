@@ -18,6 +18,7 @@ import dev.ohealth.bridge.dnd.DndBridge;
 import dev.ohealth.bridge.dnd.DndSync;
 import dev.ohealth.bridge.fluid.AmapFluidBridge;
 import dev.ohealth.bridge.fluid.AmapRouteSource;
+import dev.ohealth.bridge.fluid.BaiduTransitHook;
 import dev.ohealth.bridge.util.Diag;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -33,7 +34,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.46";
+    public static final String MODULE_VERSION = "2.70";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -62,6 +63,18 @@ public class HookEntry extends XposedModule {
 
     private void installAll(String pkg, ClassLoader cl, String phase) {
         try {
+            if (BaiduTransitHook.BAIDU_MAP_PKG.equals(pkg) && sProcessName != null
+                    && (pkg.equals(sProcessName) || sProcessName.startsWith(pkg + ":"))) {
+                synchronized (HookEntry.class) {
+                    if (sInstalled || !"ready".equals(phase)) {
+                        return;
+                    }
+                    sInstalled = true;
+                }
+                Xp.setAppClassLoader(cl);
+                BaiduTransitHook.install();
+                return;
+            }
             if (AmapRouteSource.AMAP_PACKAGE.equals(pkg)
                     && AmapRouteSource.AMAP_PACKAGE.equals(sProcessName)) {
                 synchronized (HookEntry.class) {
@@ -115,9 +128,8 @@ public class HookEntry extends XposedModule {
                 AlarmSettingsPage.install();
             }
             if ((TARGET_PKG + ":transport").equals(sProcessName)) {
-                Diag.record("amap_fluid_enabled", String.valueOf(Config.get().amapFluidSync));
-                Diag.record("focus_fluid_enabled", String.valueOf(Config.get().focusFluidSync));
-                AmapFluidBridge.install(Config.get().amapFluidSync, Config.get().focusFluidSync);
+                Diag.record("fluid_sync_enabled", String.valueOf(Config.get().fluidSync));
+                AmapFluidBridge.install(Config.get().fluidSync);
             }
             installInitHooks();
             Diag.record("module_state", "installed_all_hooks");

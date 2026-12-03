@@ -38,7 +38,7 @@ final class FluidCardPayload {
         //    仅由场景按需显式指定（如导航转向箭头），收起后的简略视窗继续通过 A1 展示应用 logo）
         final ArrayList<Bundle> imageItems = new ArrayList<>(spec.images.size() + 1);
         for (FluidTemplateSpec.ImageItem img : spec.images) {
-            imageItems.add(imageItem(img.level, img.bytes, img.square, null));
+            imageItems.add(imageItem(img.level, img.bytes, img.square, md5Hex(img.bytes)));
         }
         if (spec.process != null && spec.process.d12Bytes != null && spec.process.d12Bytes.length > 0) {
             final String d12Md5 = md5Hex(spec.process.d12Bytes);
@@ -115,6 +115,16 @@ final class FluidCardPayload {
         }
         if (!spec.indicatorText.isEmpty()) {
             fluidData.putString("B", spec.indicatorText);
+        }
+        if (!spec.indicatorRightText.isEmpty()) {
+            fluidData.putString("B0", spec.indicatorRightText);
+            if (spec.indicatorRightColor != 0) {
+                fluidData.putInt("B0_COLOR", spec.indicatorRightColor);
+            }
+        }
+        if (spec.countDownTargetMs > 0L) {
+            fluidData.putLong("KEY_COUNT_TIME", spec.countDownTargetMs);
+            fluidData.putBoolean("KEY_COUNT_TIME_START", spec.countDownStart);
         }
 
         final Bundle extras = new Bundle();

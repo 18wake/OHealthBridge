@@ -72,11 +72,19 @@ cd OHealthBridge && bash build.sh
 
 Watch X3 的兼容卡片将到终点的剩余距离和时间放在第二行，原有补充路名可能省略。
 
+v2.48 同时支持高德导航数据中的 `route_remain_dist` 和 `route_remain_length`，并兼容带通知标签的发布方式。高德的 OPPO 驾车和步骑格式化入口会各记录一次是否实际生成过结构化载荷。日志只记录是否命中。手表卡片仍通过 OPPO 健康的外部卡片入口发送。
+
 ## 多应用流体云（试验）
 
 在 OPPO 健康 6.11.10 上，进入 OHealthBridge 打开「多应用流体云（试验）」并保存，再重新打开 OPPO 健康。可将受支持应用的实时通知转为手表流体云卡片，覆盖百度地图、公交地铁、打车、外卖快递、取餐取件及铁路航班行程。卡片内容取决于手机通知提供的信息，显示样式取决于手表固件。高德导航仍可通过单独的「高德导航同步（试验）」开关管理。
 
 多应用流体云的焦点通知解析和卡片模板集成自 **酷安@无尽世界的尽头** 的 [OHealth Fluid Unlock](https://github.com/edgeofendlessworld/ohealth-fluid-unlock/tree/f6381b5b3de891f909288c31cefa3282e9b9a9d5)，原项目的 [MIT 许可证](META-INF/OHealthFluidUnlock-LICENSE.txt) 随源码和 APK 保留。
+
+### 百度地图换乘和实时引导
+
+v2.47 同步了上游 [feat/baidu-transit 的 d646450](https://github.com/edgeofendlessworld/ohealth-fluid-unlock/commit/d646450)。公交地铁卡片支持换乘线路、剩余站数与预计时间。普通通知仍由 OPPO 健康的「同步手机通知」处理，百度地图的常驻导航通知可作为流体云的备用数据源。
+
+在 Android 14 及以上系统，可以在 LSPosed 为 OHealthBridge 勾选「百度地图」，然后重新打开百度地图和 OPPO 健康。结构化引导使用百度地图 22.2.20 的已知接口。百度地图实际输出逐站、步行、骑行、驾车或红绿灯数据时，模块可据此更新手表卡片。结构化引导的真机显示仍待验证。
 
 ## 已知限制
 

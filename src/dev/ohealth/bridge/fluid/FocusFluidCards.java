@@ -57,13 +57,20 @@ final class FocusFluidCards {
         String id = cardId(sbn);
         SharedPreferences prefs = prefs(context);
         Notification n = sbn.getNotification();
+        String pkg = sbn.getPackageName();
+        boolean baidu = BaiduTransitHook.BAIDU_MAP_PKG.equals(pkg);
+        if (removed && baidu && n != null && (n.flags & Notification.FLAG_ONGOING_EVENT) != 0
+                && n.extras != null && !FluidTemplateRouter.isBaiduTaxiNotification(
+                        AmapFluidBridge.clean(n.extras.getCharSequence(Notification.EXTRA_TITLE)),
+                        AmapFluidBridge.clean(n.extras.getCharSequence(Notification.EXTRA_TEXT)))) {
+            BaiduTransitBridge.onBaiduOngoingNotificationRemoved(context.getClassLoader());
+        }
         if (removed || n == null || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0
                 || n.visibility == Notification.VISIBILITY_SECRET) {
             withdraw(prefs, id);
             return;
         }
 
-        String pkg = sbn.getPackageName();
         boolean proxy = PROXY.equals(pkg);
         if (!proxy && !supports(pkg)) {
             withdraw(prefs, id);
@@ -71,8 +78,8 @@ final class FocusFluidCards {
         }
         HyperOsFocusParser.FocusData focus = HyperOsFocusParser.parse(sbn, context);
         boolean fromFocus = focus != null;
-        boolean ongoing = (n.flags & Notification.FLAG_ONGOING_EVENT) != 0;
-        if ((focus == null && (proxy || !ongoing)) || (focus != null && focus.cancelled)) {
+        boolean ongoingBaidu = baidu && (n.flags & Notification.FLAG_ONGOING_EVENT) != 0;
+        if ((focus == null && !ongoingBaidu) || (focus != null && focus.cancelled)) {
             withdraw(prefs, id);
             return;
         }
@@ -81,6 +88,11 @@ final class FocusFluidCards {
         }
 
         String[] body = FluidNotificationContent.text(n, focus);
+        if (baidu && BaiduTransitBridge.isActive()
+                && !FluidTemplateRouter.isBaiduTaxiNotification(body[0], body[1])) {
+            withdraw(prefs, id);
+            return;
+        }
         if (body[0].isEmpty() && body[1].isEmpty()) {
             withdraw(prefs, id);
             return;
@@ -115,6 +127,16 @@ final class FocusFluidCards {
         cards.put(id, new Card(target, connection, fingerprint, spec));
         prefs.edit().putString(id, target).apply();
         record("sent " + spec.sceneName);
+    }
+
+    void removeBaiduNavigationCards(Context context) throws ReflectiveOperationException {
+        SharedPreferences prefs = prefs(context);
+        for (Map.Entry<String, Card> entry : new HashMap<>(cards).entrySet()) {
+            Card card = entry.getValue();
+            if (BaiduTransitHook.BAIDU_MAP_PKG.equals(card.pkg) && !"taxi-2step".equals(card.scene)) {
+                withdraw(prefs, entry.getKey());
+            }
+        }
     }
 
     void replay(Context context, StatusBarNotification[] active, String connection)
@@ -258,6 +280,7 @@ final class FocusFluidCards {
         final String connection;
         final int fingerprint;
         final int stage;
+        final String scene;
         final int navAngle;
         final int navMeters;
         final int navBucket;
@@ -268,6 +291,7 @@ final class FocusFluidCards {
             this.connection = connection;
             this.fingerprint = fingerprint;
             this.stage = spec.stateFingerprint;
+            this.scene = spec.sceneName;
             this.navAngle = spec.navAngle;
             this.navMeters = spec.navMeters;
             this.navBucket = spec.navBucket;

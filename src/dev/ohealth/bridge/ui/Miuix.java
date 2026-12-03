@@ -9,8 +9,8 @@ import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.Button;
 import android.widget.EditText;
@@ -26,15 +26,15 @@ public final class Miuix {
     /* ---------------- 主题色 ---------------- */
 
     public static int accent(Context c) {
-        return dark(c) ? 0xFF5B9DFF : 0xFF3484FF;
+        return dark(c) ? 0xFFF0F0EE : 0xFF1C1C1C;
     }
 
     public static int pageBg(Context c) {
-        return dark(c) ? 0xFF0B0B0D : 0xFFF3F4F6;
+        return dark(c) ? 0xFF101010 : 0xFFFAFAF8;
     }
 
     public static int cardBg(Context c) {
-        return dark(c) ? 0xFF1B1B1E : 0xFFFFFFFF;
+        return dark(c) ? 0xFF1D1D1D : 0xFFFFFFFF;
     }
 
     public static int textMain(Context c) {
@@ -46,7 +46,7 @@ public final class Miuix {
     }
 
     public static int divider(Context c) {
-        return dark(c) ? 0xFF2B2B2F : 0xFFF0F0F2;
+        return dark(c) ? 0xFF333333 : 0xFFF0F0ED;
     }
 
     public static int trackOff(Context c) {
@@ -142,6 +142,7 @@ public final class Miuix {
             }
         });
         sw.setCheckedImmediate(checked);
+        sw.setContentDescription(title);
         row.addView(sw);
         row.setTag(sw);
         row.setOnClickListener(new View.OnClickListener() {
@@ -194,7 +195,7 @@ public final class Miuix {
         bg.setColor(accent(c));
         bg.setCornerRadius(dp(c, 14));
         b.setBackground(bg);
-        b.setTextColor(0xFFFFFFFF);
+        b.setTextColor(dark(c) ? 0xFF171717 : 0xFFFFFFFF);
         return b;
     }
 
@@ -253,6 +254,7 @@ public final class Miuix {
         private Listener listener;
         private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint thumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private boolean darkSurface;
 
         public Switch(Context c) {
             super(c);
@@ -267,8 +269,21 @@ public final class Miuix {
             listener = l;
         }
 
+        public void setDarkSurface(boolean value) {
+            darkSurface = value;
+            invalidate();
+        }
+
         public boolean isChecked() {
             return checked;
+        }
+
+        @Override
+        public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(info);
+            info.setClassName(android.widget.Switch.class.getName());
+            info.setCheckable(true);
+            info.setChecked(checked);
         }
 
         public void setCheckedImmediate(boolean value) {
@@ -320,10 +335,13 @@ public final class Miuix {
             if (w <= 0 || h <= 0) {
                 return;
             }
-            int a = accent(c);
-            int off = trackOff(c);
+            int a = darkSurface ? 0xFFF4F4F1 : accent(c);
+            int off = darkSurface ? 0xFF555555 : trackOff(c);
             int color = lerp(off, a, pos);
             trackPaint.setColor(color);
+            thumbPaint.setColor(darkSurface
+                    ? lerp(0xFFFFFFFF, 0xFF1C1C1C, pos)
+                    : (dark(c) ? lerp(0xFFFFFFFF, 0xFF1C1C1C, pos) : 0xFFFFFFFF));
             float r = h / 2f;
             canvas.drawRoundRect(0, 0, w, h, r, r, trackPaint);
 
@@ -344,20 +362,10 @@ public final class Miuix {
         }
 
         @Override
-        public boolean onTouchEvent(MotionEvent event) {
-            if (event.getAction() == MotionEvent.ACTION_UP) {
-                float x = event.getX();
-                boolean tapRight = x > getWidth() / 2f;
-                // 点哪边就切到哪边(MIUI 交互)
-                if (tapRight != checked) {
-                    setChecked(tapRight, true);
-                } else {
-                    setChecked(!checked, true);
-                }
-                performClick();
-                return true;
-            }
-            return super.onTouchEvent(event);
+        public boolean performClick() {
+            toggle();
+            super.performClick();
+            return true;
         }
     }
 
