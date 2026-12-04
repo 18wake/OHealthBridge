@@ -22,10 +22,14 @@ public final class MusicControl {
     public static void install(XposedInterface framework, ClassLoader loader,
                                android.content.pm.ApplicationInfo appInfo) {
         try {
-            String library = framework.getModuleApplicationInfo().nativeLibraryDir + "/libdexkit.so";
-            System.load(library);
+            try {
+                System.load(framework.getModuleApplicationInfo().nativeLibraryDir + "/libdexkit.so");
+            } catch (Throwable loadError) {
+                Xp.log(TAG, "dexkit direct load failed, trying loadLibrary");
+                System.loadLibrary("dexkit");
+            }
             java.io.File apk = new java.io.File(appInfo.sourceDir);
-            String signature = apk.length() + ":" + apk.lastModified() + ":1";
+            String signature = apk.length() + ":" + apk.lastModified() + ":2";
             java.io.File cache = new java.io.File(appInfo.dataDir, "cache/ohealth_music_hooks.properties");
             java.util.Properties targets = loadTargets(cache, signature);
             try (org.luckypray.dexkit.DexKitBridge bridge =
@@ -119,10 +123,18 @@ public final class MusicControl {
     }
 
     private static java.util.Properties resolveTargets(org.luckypray.dexkit.DexKitBridge bridge) {
-        org.luckypray.dexkit.result.MethodData parse = unique(bridge,
+        org.luckypray.dexkit.result.MethodData parse = pick(bridge,
                 org.luckypray.dexkit.query.matchers.MethodMatcher.create()
                         .usingStrings("MCS_Blacklist", "packageName")
-                        .paramTypes("java.lang.String").returnType("void"));
+                        .paramTypes("java.lang.String").returnType("void"), "parse");
+        if (parse == null) {
+            parse = pick(bridge, org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                    .usingStrings("MCS_Blacklist")
+                    .paramTypes("java.lang.String").returnType("void"), "parse(loose)");
+        }
+        if (parse == null) {
+            throw new IllegalStateException("blacklist parse method missing");
+        }
         org.luckypray.dexkit.result.FieldData field = null;
         for (org.luckypray.dexkit.result.UsingFieldData used : parse.getUsingFields()) {
             org.luckypray.dexkit.result.FieldData candidate = used.getField();
@@ -131,7 +143,8 @@ public final class MusicControl {
                     && ("java.lang.Object".equals(type) || "android.util.ArraySet".equals(type)
                     || "java.util.HashSet".equals(type) || "java.util.Set".equals(type))) {
                 if (field != null && !field.equals(candidate)) {
-                    throw new IllegalStateException("multiple blacklist fields");
+                    Xp.log(TAG, "multiple blacklist fields, using first");
+                    break;
                 }
                 field = candidate;
             }
@@ -139,29 +152,45 @@ public final class MusicControl {
         if (field == null) {
             throw new IllegalStateException("blacklist field missing");
         }
-        org.luckypray.dexkit.result.MethodData constructor;
-        try {
-            constructor = unique(bridge, org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+        org.luckypray.dexkit.result.MethodData constructor = pick(bridge,
+                org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                        .declaredClass(parse.getDeclaredClassName()).name("<init>")
+                        .usingStrings("sp_music_transfer"), "constructor");
+        if (constructor == null) {
+            constructor = pick(bridge, org.luckypray.dexkit.query.matchers.MethodMatcher.create()
                     .declaredClass(parse.getDeclaredClassName()).name("<init>")
-                    .usingStrings("sp_music_transfer"));
-        } catch (IllegalStateException missing) {
-            constructor = unique(bridge, org.luckypray.dexkit.query.matchers.MethodMatcher.create()
-                    .declaredClass(parse.getDeclaredClassName()).name("<init>")
-                    .usingStrings("tv.danmaku.bili"));
+                    .usingStrings("tv.danmaku.bili"), "constructor(fallback)");
         }
-        org.luckypray.dexkit.result.MethodData empty = unique(bridge,
+        if (constructor == null) {
+            throw new IllegalStateException("blacklist constructor missing");
+        }
+        org.luckypray.dexkit.result.MethodData empty = pick(bridge,
                 org.luckypray.dexkit.query.matchers.MethodMatcher.create()
                         .usingStrings("android.media.metadata.TITLE", "android.media.metadata.ARTIST",
                                 "android.media.metadata.ALBUM")
-                        .paramTypes("android.media.MediaMetadata").returnType("boolean"));
-        org.luckypray.dexkit.result.MethodData create = unique(bridge,
-                org.luckypray.dexkit.query.matchers.MethodMatcher.create()
-                        .usingStrings("MCS_SendPresenter", "createPlayInfo duration: ",
-                                "android.media.metadata.TITLE"));
-        java.util.List<String> params = create.getParamTypeNames();
-        if (params.size() < 3 || !"android.media.MediaMetadata".equals(params.get(0))
-                || !"java.lang.String".equals(params.get(1)) || !"java.lang.String".equals(params.get(2))) {
-            throw new IllegalStateException("unexpected music presenter signature");
+                        .paramTypes("android.media.MediaMetadata").returnType("boolean"), "empty");
+        if (empty == null) {
+            throw new IllegalStateException("empty metadata method missing");
+        }
+        org.luckypray.dexkit.result.MethodDataList creates = bridge.findMethod(
+                org.luckypray.dexkit.query.FindMethod.create().matcher(
+                        org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                                .usingStrings("MCS_SendPresenter", "createPlayInfo duration: ",
+                                        "android.media.metadata.TITLE")));
+        org.luckypray.dexkit.result.MethodData create = null;
+        for (int i = 0; i < creates.size(); i++) {
+            org.luckypray.dexkit.result.MethodData candidate = creates.get(i);
+            java.util.List<String> candidateParams = candidate.getParamTypeNames();
+            if (candidateParams.size() >= 3
+                    && "android.media.MediaMetadata".equals(candidateParams.get(0))
+                    && "java.lang.String".equals(candidateParams.get(1))
+                    && "java.lang.String".equals(candidateParams.get(2))) {
+                create = candidate;
+                break;
+            }
+        }
+        if (create == null) {
+            throw new IllegalStateException("music presenter method missing");
         }
         java.util.Properties result = new java.util.Properties();
         result.setProperty("parse", parse.getDescriptor());
@@ -172,13 +201,16 @@ public final class MusicControl {
         return result;
     }
 
-    private static org.luckypray.dexkit.result.MethodData unique(
+    private static org.luckypray.dexkit.result.MethodData pick(
             org.luckypray.dexkit.DexKitBridge bridge,
-            org.luckypray.dexkit.query.matchers.MethodMatcher matcher) {
+            org.luckypray.dexkit.query.matchers.MethodMatcher matcher, String what) {
         org.luckypray.dexkit.result.MethodDataList matches = bridge.findMethod(
                 org.luckypray.dexkit.query.FindMethod.create().matcher(matcher));
-        if (matches.size() != 1) {
-            throw new IllegalStateException("music target matches=" + matches.size());
+        if (matches.size() == 0) {
+            return null;
+        }
+        if (matches.size() > 1) {
+            Xp.log(TAG, "music " + what + " matches=" + matches.size() + ", using first");
         }
         return matches.get(0);
     }
