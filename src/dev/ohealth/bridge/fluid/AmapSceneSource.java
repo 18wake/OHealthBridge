@@ -5,6 +5,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 
+import java.lang.ref.WeakReference;
+
 import dev.ohealth.bridge.Config;
 import dev.ohealth.bridge.Xp;
 import io.github.libxposed.api.XposedInterface;
@@ -19,6 +21,9 @@ final class AmapSceneSource {
     static final int DRIVE_GLASS = 113;
     static final int TAXI = 201;
     static final int TAXI_V2 = 202;
+    private static WeakReference<Object> transitPage = new WeakReference<>(null);
+    private static WeakReference<Object> transitNavigationPage = new WeakReference<>(null);
+    private static boolean transitNavigationEnded;
 
     private AmapSceneSource() {
     }
@@ -28,6 +33,7 @@ final class AmapSceneSource {
             return;
         }
         AmapLocalGuidance.install();
+        boolean transitEnd = hookTransitPageDestroy();
         try {
             Class<?> wearable = Xp.findClass("com.amap.bundle.wearable.ajx.NativesModuleWearable");
             Class<?> callback = Xp.findClass("com.autonavi.minimap.ajx3.core.JsFunctionCallback");
@@ -37,9 +43,24 @@ final class AmapSceneSource {
             boolean lock = hook(wearable, "sendLockScreenMessage", int.class, int.class, String.class);
             boolean end = hook(wearable, "bizEnd", int.class);
             Xp.log(TAG, "hooks message=" + update + " begin=" + begin + " notify=" + notify
-                    + " lock=" + lock + " end=" + end);
+                    + " lock=" + lock + " end=" + end + " transit_destroy=" + transitEnd);
         } catch (ClassNotFoundException ignored) {
             Xp.log(TAG, "wearable_dispatch_unavailable");
+        }
+    }
+
+    private static boolean hookTransitPageDestroy() {
+        try {
+            Class<?> context = Xp.findClass("com.autonavi.minimap.ajx3.context.AjxContext");
+            return Xp.hookMethod(context, "destroy", new Class<?>[0], new Xp.MethodHook() {
+                @Override
+                protected Object after(XposedInterface.Chain chain, Object result) {
+                    endTransitPage(chain.getThisObject(), "page_destroyed");
+                    return result;
+                }
+            });
+        } catch (ClassNotFoundException ignored) {
+            return false;
         }
     }
 
@@ -68,7 +89,9 @@ final class AmapSceneSource {
                             trip = AmapSceneData.fromPayload(type, (String) chain.getArg(1));
                             break;
                     }
-                    if (trip != null) {
+                    if (trip != null && type == TRANSIT) {
+                        sendTransit(trip, Xp.callMethod(chain.getThisObject(), "getContext"));
+                    } else if (trip != null) {
                         send(trip);
                     }
                 } catch (ReflectiveOperationException | RuntimeException e) {
@@ -77,6 +100,48 @@ final class AmapSceneSource {
                 return PROCEED;
             }
         });
+    }
+
+    static synchronized void onTransitNavigationLabel(Object page, Object text) {
+        if ("结束导航".equals(text)) {
+            if (page != transitNavigationPage.get() || transitNavigationEnded) {
+                transitNavigationPage = new WeakReference<>(page);
+                transitNavigationEnded = false;
+                Xp.log(TAG, "transit_navigation_started");
+            }
+        } else if ("开始导航".equals(text) && page == transitNavigationPage.get() && !transitNavigationEnded) {
+            transitNavigationEnded = true;
+            Xp.log(TAG, "transit_navigation_stopped");
+            endTransitPage(page, "navigation_stopped");
+        }
+    }
+
+    private static synchronized void endTransitPage(Object page, String reason) {
+        if (page != transitPage.get()) {
+            return;
+        }
+        transitPage.clear();
+        try {
+            send(AmapSceneData.end(TRANSIT));
+            Xp.log(TAG, "transit_page_end reason=" + reason);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Xp.log(TAG, "transit_page_end_failed " + e.getClass().getSimpleName());
+        }
+    }
+
+    private static synchronized void sendTransit(AmapSceneData trip, Object page)
+            throws ReflectiveOperationException {
+        if (!trip.end && page != null && ((page == transitNavigationPage.get() && transitNavigationEnded)
+                || Boolean.TRUE.equals(Xp.callMethod(page, "hasDestroy")))) {
+            return;
+        }
+        send(trip);
+        if (trip.end) {
+            transitPage.clear();
+        } else if (page != null && page != transitPage.get()) {
+            transitPage = new WeakReference<>(page);
+            Xp.log(TAG, "transit_page_bound");
+        }
     }
 
     static void send(AmapSceneData trip) throws ReflectiveOperationException {

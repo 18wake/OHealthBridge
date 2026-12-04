@@ -140,6 +140,9 @@ final class AmapLocalGuidance {
                         drivingPage = true;
                         requestEngineObserver();
                     }
+                    if (path instanceof String && ((String) path).startsWith("path://amap_bundle_busnavi/")) {
+                        AmapSceneSource.onTransitNavigationLabel(context, chain.getArg(0));
+                    }
                     return PROCEED;
                 }
             });

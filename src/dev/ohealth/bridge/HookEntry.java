@@ -233,6 +233,13 @@ public class HookEntry extends XposedModule {
      * 幂等。此时才允许加载 DND 相关类并安装 Hook。
      */
     private void onAppReady() {
+        if (isMainProcess()) {
+            try {
+                dev.ohealth.bridge.battery.BatteryReminder.install(Targets.appContext());
+            } catch (Throwable t) {
+                Xp.log(TAG, "battery reminder install failed", t);
+            }
+        }
         if (Config.get().dndSync) {
             DndSync.ensureObserver(Targets.appContext());
             if (isMainProcess()) {
