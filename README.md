@@ -96,7 +96,7 @@ v2.47 同步了上游 [feat/baidu-transit 的 d646450](https://github.com/edgeof
 
 小米相机的手表远程取景和控制功能集成自 **酷安@无尽世界的尽头** 的 [MiCamOppoWatchBridge](https://github.com/edgeofendlessworld/MiCamOppoWatchBridge)，基于提交 `4c065796056533bc1a51aadac067ca1cc8ce34fc` 适配。使用时需在 LSPosed 作用域中同时勾选「OPPO 健康」与「相机」，并重启对应应用。已在小米 17 Pro Max 上验证取景、拍照、重新打开与退出。
 
-该上游仓库未附开源许可证，其代码保留作者来源，是否可以再分发需向作者确认；本项目的 MIT 许可证不覆盖这部分上游代码。
+该上游仓库未附开源许可证，其代码保留作者来源；已获作者同意随本项目再分发，本项目的 MIT 许可证不覆盖这部分上游代码。
 
 ## 手机充满电提醒
 
