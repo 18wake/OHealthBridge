@@ -21,6 +21,12 @@ OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 Hy
   - 手表上关闭 / 贪睡 → 手机闹钟同步停止 / 贪睡
   - 默认按 `notification.category == alarm` 识别，兼容所有闹钟应用；也可切换为包名白名单
 - **品牌自适应**：OPPO 系手机自动闲置（原生即可用），其他品牌自动启用
+- **手表相机（远程取景与控制）**
+  - 在手表上查看小米相机取景、拍照，并可重新打开或退出
+  - 需在 LSPosed 作用域同时勾选「OPPO 健康」与「相机」
+- **手机充满电提醒**
+  - 手机充满且保持充电时，向手表发送「手机电量已充满」
+  - 拔电后自动复位，发送失败定时重试
 
 ## 安装
 
@@ -76,17 +82,34 @@ v2.48 同时支持高德导航数据中的 `route_remain_dist` 和 `route_remain
 
 ## 多应用流体云（试验）
 
-在 OPPO 健康 6.11.10 上，进入 OHealthBridge 打开「多应用流体云（试验）」并保存，再重新打开 OPPO 健康。可将受支持应用的实时通知转为手表流体云卡片，覆盖百度地图、公交地铁、打车、外卖快递、取餐取件及铁路航班行程。卡片内容取决于手机通知提供的信息，显示样式取决于手表固件。高德导航仍可通过单独的「高德导航同步（试验）」开关管理。
+在 OPPO 健康 6.11.10 上，进入 OHealthBridge 打开「多应用流体云（试验）」并保存，再重新打开 OPPO 健康。可将受支持应用的实时通知转为手表流体云卡片，覆盖百度地图、公交地铁、打车、外卖快递、取餐取件及铁路航班行程。卡片内容取决于手机通知提供的信息，显示样式取决于手表固件。高德导航仍可通过单独的「高德导航同步（试验）」开关管理。公交地铁与打车卡片在导航结束或页面销毁时会自动从手表撤下。
 
 多应用流体云的焦点通知解析和卡片模板集成自 **酷安@无尽世界的尽头** 的 [OHealth Fluid Unlock](https://github.com/edgeofendlessworld/ohealth-fluid-unlock/tree/f6381b5b3de891f909288c31cefa3282e9b9a9d5)，原项目的 [MIT 许可证](META-INF/OHealthFluidUnlock-LICENSE.txt) 随源码和 APK 保留。
-
-小米相机的手表远程取景和控制功能集成自 **酷安@无尽世界的尽头** 的 [MiCamOppoWatchBridge](https://github.com/edgeofendlessworld/MiCamOppoWatchBridge)，基于提交 `4c065796056533bc1a51aadac067ca1cc8ce34fc` 适配。使用时需在 LSPosed 作用域中同时勾选「OPPO 健康」与「相机」，并重启对应应用。该上游仓库未附开源许可证，其代码保留作者来源，是否可以再分发需向作者确认；本项目的 MIT 许可证不覆盖这部分上游代码。
 
 ### 百度地图换乘和实时引导
 
 v2.47 同步了上游 [feat/baidu-transit 的 d646450](https://github.com/edgeofendlessworld/ohealth-fluid-unlock/commit/d646450)。公交地铁卡片支持换乘线路、剩余站数与预计时间。普通通知仍由 OPPO 健康的「同步手机通知」处理，百度地图的常驻导航通知可作为流体云的备用数据源。
 
 在 Android 14 及以上系统，可以在 LSPosed 为 OHealthBridge 勾选「百度地图」，然后重新打开百度地图和 OPPO 健康。结构化引导使用百度地图 22.2.20 的已知接口。百度地图实际输出逐站、步行、骑行、驾车或红绿灯数据时，模块可据此更新手表卡片。结构化引导的真机显示仍待验证。
+
+## 手表相机（远程取景与控制）
+
+小米相机的手表远程取景和控制功能集成自 **酷安@无尽世界的尽头** 的 [MiCamOppoWatchBridge](https://github.com/edgeofendlessworld/MiCamOppoWatchBridge)，基于提交 `4c065796056533bc1a51aadac067ca1cc8ce34fc` 适配。使用时需在 LSPosed 作用域中同时勾选「OPPO 健康」与「相机」，并重启对应应用。已在小米 17 Pro Max 上验证取景、拍照、重新打开与退出。
+
+该上游仓库未附开源许可证，其代码保留作者来源，是否可以再分发需向作者确认；本项目的 MIT 许可证不覆盖这部分上游代码。
+
+## 手机充满电提醒
+
+手机充满电且保持充电时，模块通过 OPPO 健康的通知协议向手表发送「手机电量已充满」提醒。拔掉充电器后自动复位，下次充满会再次提醒；发送失败时每 15 秒重试。已在小米 17 Pro Max 上实测通过。
+
+## 贡献者
+
+本项目在以下上游作品的基础上合入功能，感谢作者：
+
+- [@edgeofendlessworld](https://github.com/edgeofendlessworld)（酷安@无尽世界的尽头）—— [OHealth Fluid Unlock](https://github.com/edgeofendlessworld/ohealth-fluid-unlock)（多应用流体云、百度地图换乘）、[MiCamOppoWatchBridge](https://github.com/edgeofendlessworld/MiCamOppoWatchBridge)（手表相机）、[OppoHealthNoMusicBlacklist](https://github.com/edgeofendlessworld/OppoHealthNoMusicBlacklist)（音乐控制兼容）
+- [@Endlessworld](https://github.com/Endlessworld) —— OHealth Fluid Unlock 贡献者
+
+第三方依赖：[DexKit](https://github.com/LuckyPray/DexKit)（LGPL-3.0）、[FlatBuffers](https://github.com/google/flatbuffers)（Apache-2.0）。
 
 ## 音乐控制兼容
 
