@@ -9,10 +9,11 @@ SDK="$TOOLS/android-sdk"
 BT="$SDK/build-tools/34.0.0"
 AJAR="$SDK/platforms/android-34/android.jar"
 BUILD="$ROOT/build"
-OUT_APK="$ROOT/OHealthBridge-v2.85.apk"
+OUT_APK="$ROOT/OHealthBridge-v2.92.apk"
 KOTLIN_LIB="${KOTLIN_LIB:-}"
 if [ -z "$KOTLIN_LIB" ]; then
-    KOTLIN_LIB="$(find "$USERPROFILE/.gradle/wrapper/dists" -name 'kotlin-compiler-embeddable-1.9.23.jar' -print -quit | xargs -r dirname)"
+    PROFILE_DIR="$(cygpath -u "$USERPROFILE" 2>/dev/null || echo "$USERPROFILE")"
+    KOTLIN_LIB="$(find "$PROFILE_DIR/.gradle/wrapper/dists" -name 'kotlin-compiler-embeddable-1.9.23.jar' -print -quit | xargs -r dirname)"
 fi
 STDLIB="$KOTLIN_LIB/kotlin-stdlib-1.9.23.jar"
 [ -f "$STDLIB" ] || { echo "Set KOTLIN_LIB to the Gradle 8.9 lib directory (Kotlin 1.9.23)." >&2; exit 1; }
@@ -33,6 +34,16 @@ echo "== 0. check toolchain =="
 
 rm -rf "$BUILD"
 mkdir -p "$BUILD/obj" "$BUILD/apistub" "$BUILD/dex" "$BUILD/unsigned" "$BUILD/meta/META-INF/xposed" "$BUILD/aidl"
+
+DEPS="$BUILD/music-deps"
+mkdir -p "$DEPS"
+curl -fsSL 'https://repo.maven.apache.org/maven2/org/luckypray/dexkit/2.0.2/dexkit-2.0.2.aar' -o "$DEPS/dexkit.aar"
+curl -fsSL 'https://repo.maven.apache.org/maven2/com/google/flatbuffers/flatbuffers-java/23.5.26/flatbuffers-java-23.5.26.jar' -o "$DEPS/flatbuffers.jar"
+echo "430140012bd24a5747dc419485aae01e7e00fa9d18b37343058c0f643e762715  $DEPS/dexkit.aar" | sha256sum -c -
+echo "8d10cac2ea9878896077ba437d76fdb1b9a07f55a863c560bb8a024b04103f8b  $DEPS/flatbuffers.jar" | sha256sum -c -
+(cd "$DEPS" && unzip -oq dexkit.aar classes.jar 'jni/*')
+DEXKIT="$DEPS/classes.jar"
+FLATBUFFERS="$DEPS/flatbuffers.jar"
 
 echo "== 1. compile libxposed API stub (compile-only, never dexed) =="
 find "$ROOT/apistub" -name '*.java' | while read -r f; do to_win "$f"; done > "$BUILD/api_sources.txt"
@@ -56,13 +67,13 @@ echo "== 4. compile module sources (Java 8, bootclasspath=android.jar) =="
 find "$ROOT/src" -name '*.java' | while read -r f; do to_win "$f"; done > "$BUILD/module_sources.txt"
 "$JAVAC" -encoding UTF-8 -source 8 -target 8 \
     -bootclasspath "$(to_win "$AJAR")" \
-    -classpath "$(to_win "$BUILD/apistub");$(to_win "$BUILD/obj");$(to_win "$STDLIB")" \
+    -classpath "$(to_win "$BUILD/apistub");$(to_win "$BUILD/obj");$(to_win "$STDLIB");$(to_win "$DEXKIT");$(to_win "$FLATBUFFERS")" \
     -d "$(to_win "$BUILD/obj")" \
     -nowarn @"$(to_win "$BUILD/module_sources.txt")"
 
 echo "== 3. dex (module classes only, API stubs excluded) ="
 (cd "$BUILD/obj" && find . -name '*.class' | while read -r f; do to_win "$PWD/$f"; done) > "$BUILD/dex_inputs.txt"
-D8 --release --lib "$AJAR" --classpath "$(to_win "$BUILD/apistub")" --output "$BUILD/dex" @"$(to_win "$BUILD/dex_inputs.txt")" "$(to_win "$STDLIB")"
+D8 --release --lib "$AJAR" --classpath "$(to_win "$BUILD/apistub")" --output "$BUILD/dex" @"$(to_win "$BUILD/dex_inputs.txt")" "$(to_win "$STDLIB")" "$(to_win "$DEXKIT")" "$(to_win "$FLATBUFFERS")"
 
 echo "== 4. package resources/manifest =="
 "$AAPT" package -f \
@@ -77,9 +88,15 @@ echo "== 5. add classes.dex =="
 echo "== 6. add META-INF/xposed files =="
 cp "$ROOT/META-INF/xposed/java_init.list" "$ROOT/META-INF/xposed/module.prop" "$ROOT/META-INF/xposed/scope.list" \
    "$BUILD/meta/META-INF/xposed/"
-cp "$ROOT/META-INF/OHealthFluidUnlock-LICENSE.txt" "$BUILD/meta/META-INF/"
+cp "$ROOT/META-INF/OHealthFluidUnlock-LICENSE.txt" "$ROOT/META-INF/DexKit-LICENSE.txt" "$ROOT/META-INF/FlatBuffers-LICENSE.txt" "$BUILD/meta/META-INF/"
 (cd "$BUILD/meta" && "$AAPT" add "$(to_win "$BUILD/unsigned/base.apk")" \
-    META-INF/xposed/java_init.list META-INF/xposed/module.prop META-INF/xposed/scope.list META-INF/OHealthFluidUnlock-LICENSE.txt)
+    META-INF/xposed/java_init.list META-INF/xposed/module.prop META-INF/xposed/scope.list META-INF/OHealthFluidUnlock-LICENSE.txt META-INF/DexKit-LICENSE.txt META-INF/FlatBuffers-LICENSE.txt)
+
+for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+    mkdir -p "$BUILD/native/lib/$abi"
+    cp "$DEPS/jni/$abi/libdexkit.so" "$BUILD/native/lib/$abi/"
+    (cd "$BUILD/native" && "$AAPT" add "$(to_win "$BUILD/unsigned/base.apk")" "lib/$abi/libdexkit.so")
+done
 
 echo "== 7. zipalign =="
 "$ZIPALIGN" -f 4 "$BUILD/unsigned/base.apk" "$BUILD/unsigned/aligned.apk"

@@ -88,6 +88,10 @@ v2.47 同步了上游 [feat/baidu-transit 的 d646450](https://github.com/edgeof
 
 在 Android 14 及以上系统，可以在 LSPosed 为 OHealthBridge 勾选「百度地图」，然后重新打开百度地图和 OPPO 健康。结构化引导使用百度地图 22.2.20 的已知接口。百度地图实际输出逐站、步行、骑行、驾车或红绿灯数据时，模块可据此更新手表卡片。结构化引导的真机显示仍待验证。
 
+## 音乐控制兼容
+
+音乐控制兼容功能参考 [OppoHealthNoMusicBlacklist](https://github.com/edgeofendlessworld/OppoHealthNoMusicBlacklist)，解除音乐应用黑名单，并为缺少标题的媒体补充应用名称。模块使用 [DexKit 2.0.2](https://github.com/LuckyPray/DexKit) 动态定位 OPPO 健康中的处理方法，在目标 APK 更新后重新扫描。DexKit 采用 [LGPL-3.0](META-INF/DexKit-LICENSE.txt)，其依赖 FlatBuffers 采用 [Apache-2.0](META-INF/FlatBuffers-LICENSE.txt)。
+
 ## 已知限制
 
 - “手表 → 手机”方向的勿扰写入依赖勿扰访问授权（Root 授予）或 Root 兜底；“手机 → 手表”方向无需任何权限

@@ -34,7 +34,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.85";
+    public static final String MODULE_VERSION = "2.92";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -54,7 +54,7 @@ public class HookEntry extends XposedModule {
     @Override
     public void onPackageReady(PackageReadyParam param) {
         installCamera(param.getPackageName(), param.getClassLoader());
-        installAll(param.getPackageName(), param.getClassLoader(), "ready");
+        installAll(param.getPackageName(), param.getClassLoader(), param.getApplicationInfo(), "ready");
     }
 
     private void installCamera(String pkg, ClassLoader cl) {
@@ -74,10 +74,10 @@ public class HookEntry extends XposedModule {
     /** 兼容两种生命周期: 部分框架只回调 onPackageLoaded */
     @Override
     public void onPackageLoaded(io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam param) {
-        installAll(param.getPackageName(), param.getDefaultClassLoader(), "loaded");
+        installAll(param.getPackageName(), param.getDefaultClassLoader(), param.getApplicationInfo(), "loaded");
     }
 
-    private void installAll(String pkg, ClassLoader cl, String phase) {
+    private void installAll(String pkg, ClassLoader cl, android.content.pm.ApplicationInfo appInfo, String phase) {
         try {
             if (BaiduTransitHook.BAIDU_MAP_PKG.equals(pkg) && sProcessName != null
                     && (pkg.equals(sProcessName) || sProcessName.startsWith(pkg + ":"))) {
@@ -132,6 +132,7 @@ public class HookEntry extends XposedModule {
             }
 
             hookAppAnchor();
+            dev.ohealth.bridge.music.MusicControl.install(this, cl, appInfo);
             installUiGateHooks();
             // v2.14: DND 类一律延迟到 Application.onCreate 之后安装, 早期绝不触碰
             // DoNotDisturbManager / DoNotDisturbRepository (见 hookAppAnchor / onAppReady)
