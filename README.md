@@ -1,8 +1,8 @@
 # OHealthBridge
 
-**让 OPPO / 一加 / realme 手表在非 OPPO 手机上，也能与手机同步勿扰状态和闹钟。**
+**让 OPPO / 一加 手表在非 OPPO 手机上，也能与手机同步勿扰状态和闹钟。**
 
-OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 HyperOS、荣耀 MagicOS、三星 One UI 或原生 Android 后，手表收不到手机的勿扰变化，手机闹钟也不会在手表上响。本模块通过 LSPosed 在运行时补齐这些能力——不修改 OPPO 健康，不重打包，不侵入系统。
+OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 HyperOS、荣耀 MagicOS、三星 One UI 或原生 Android 后（目前仅在小米手机上，搭配 OPPO Watch X3实测通过），手表收不到手机的勿扰变化，手机闹钟也不会在手表上响。本模块通过 LSPosed 在运行时补齐这些能力——不修改 OPPO 健康。
 
 | | |
 |---|---|
@@ -68,17 +68,7 @@ cd OHealthBridge && bash build.sh
 
 产物为自签名 APK，仅供自用；正式分发请自行更换签名证书。
 
-## 高德导航流体云（试验）
 
-已在小米 17 Pro Max、OPPO 健康 6.11.10 和 OPPO Watch X3 上通过高德骑行模拟导航验证。表盘顶部显示高德 App 图标，展开后显示白色转向箭头、下一步转向提示和到终点的剩余距离、时间。
-
-1. 在 OHealthBridge 打开「高德导航同步（试验）」并保存，确认 OPPO 健康已获通知使用权。
-2. 如需显示到终点的剩余距离和时间，在 LSPosed 的模块作用域勾选「高德地图」。这两项数据取自高德导航，未勾选时仍可转发超级岛的转向提示。
-3. 彻底关闭并重新打开 OPPO 健康和高德地图。连接手表，在高德开始导航，待手机出现超级岛后，点开手表的流体云查看卡片。
-
-Watch X3 的兼容卡片将到终点的剩余距离和时间放在第二行，原有补充路名可能省略。
-
-v2.48 同时支持高德导航数据中的 `route_remain_dist` 和 `route_remain_length`，并兼容带通知标签的发布方式。高德的 OPPO 驾车和步骑格式化入口会各记录一次是否实际生成过结构化载荷。日志只记录是否命中。手表卡片仍通过 OPPO 健康的外部卡片入口发送。
 
 ## 多应用流体云（试验）
 
@@ -86,11 +76,7 @@ v2.48 同时支持高德导航数据中的 `route_remain_dist` 和 `route_remain
 
 多应用流体云的焦点通知解析和卡片模板集成自 **酷安@无尽世界的尽头** 的 [OHealth Fluid Unlock](https://github.com/edgeofendlessworld/ohealth-fluid-unlock/tree/f6381b5b3de891f909288c31cefa3282e9b9a9d5)，原项目的 [MIT 许可证](META-INF/OHealthFluidUnlock-LICENSE.txt) 随源码和 APK 保留。
 
-### 百度地图换乘和实时引导
 
-v2.47 同步了上游 [feat/baidu-transit 的 d646450](https://github.com/edgeofendlessworld/ohealth-fluid-unlock/commit/d646450)。公交地铁卡片支持换乘线路、剩余站数与预计时间。普通通知仍由 OPPO 健康的「同步手机通知」处理，百度地图的常驻导航通知可作为流体云的备用数据源。
-
-在 Android 14 及以上系统，可以在 LSPosed 为 OHealthBridge 勾选「百度地图」，然后重新打开百度地图和 OPPO 健康。结构化引导使用百度地图 22.2.20 的已知接口。百度地图实际输出逐站、步行、骑行、驾车或红绿灯数据时，模块可据此更新手表卡片。结构化引导的真机显示仍待验证。
 
 ## 手表相机（远程取景与控制）
 
@@ -106,7 +92,7 @@ v2.47 同步了上游 [feat/baidu-transit 的 d646450](https://github.com/edgeof
 
 本项目在以下上游作品的基础上合入功能，感谢作者：
 
-- [@edgeofendlessworld](https://github.com/edgeofendlessworld)（酷安@无尽世界的尽头）—— [OHealth Fluid Unlock](https://github.com/edgeofendlessworld/ohealth-fluid-unlock)（多应用流体云、百度地图换乘）、[MiCamOppoWatchBridge](https://github.com/edgeofendlessworld/MiCamOppoWatchBridge)（手表相机）、[OppoHealthNoMusicBlacklist](https://github.com/edgeofendlessworld/OppoHealthNoMusicBlacklist)（音乐控制兼容）
+- [@edgeofendlessworld](https://github.com/edgeofendlessworld)（酷安@无尽世界的尽头）—— [OHealth Fluid Unlock](https://github.com/edgeofendlessworld/ohealth-fluid-unlock)（多应用流体云的补全）、[MiCamOppoWatchBridge](https://github.com/edgeofendlessworld/MiCamOppoWatchBridge)（手表相机）、[OppoHealthNoMusicBlacklist](https://github.com/edgeofendlessworld/OppoHealthNoMusicBlacklist)（音乐控制兼容）
 - [@Endlessworld](https://github.com/Endlessworld) —— OHealth Fluid Unlock 贡献者
 
 第三方依赖：[DexKit](https://github.com/LuckyPray/DexKit)（LGPL-3.0）、[FlatBuffers](https://github.com/google/flatbuffers)（Apache-2.0）。
