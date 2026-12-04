@@ -1,6 +1,10 @@
 package dev.ohealth.bridge.dnd;
 
 import android.content.Context;
+import android.content.BroadcastReceiver;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.bluetooth.BluetoothDevice;
 import android.database.ContentObserver;
 import android.net.Uri;
 import android.os.Handler;
@@ -57,6 +61,8 @@ public final class DndSync {
     private static volatile boolean sObserverRegistered = false;
     private static volatile boolean sSupportSent = false;
     private static long sSupportAt = 0L;
+    private static boolean sConnectionReceiverRegistered;
+    private static int sSupportAttempts;
     /** v2.14: App 全局 Context 就绪前, 一律不反射任何 OHealth DND 类 */
     private static volatile boolean sReady = false;
     private static int sLastSentState = -1;
@@ -77,8 +83,57 @@ public final class DndSync {
         sReady = true;
     }
 
+    /** 设备连接后重新声明联动能力，启动时等待传输通道就绪。 */
+    public static synchronized void startSupportMonitoring(Context context) {
+        if (context == null || sConnectionReceiverRegistered) {
+            return;
+        }
+        try {
+            Context app = context.getApplicationContext();
+            if (app == null) {
+                app = context;
+            }
+            app.registerReceiver(new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context receiverContext, Intent intent) {
+                    if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(intent.getAction())) {
+                        synchronized (DndSync.class) {
+                            sSupportSent = false;
+                            sSupportAttempts = 0;
+                        }
+                        HANDLER.removeCallbacks(SUPPORT_TASK);
+                        HANDLER.postDelayed(SUPPORT_TASK, 1500L);
+                    }
+                }
+            }, new IntentFilter(BluetoothDevice.ACTION_ACL_CONNECTED));
+            sConnectionReceiverRegistered = true;
+            sSupportAttempts = 0;
+            HANDLER.post(SUPPORT_TASK);
+        } catch (RuntimeException e) {
+            Diag.record("dnd_connection_monitor", "FAILED: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private static final Runnable SUPPORT_TASK = new Runnable() {
+        @Override
+        public void run() {
+            if (!sReady) {
+                HANDLER.postDelayed(this, 1000L);
+                return;
+            }
+            if (Targets.isCurrentConnected()) {
+                sendSupportIfNeeded();
+            }
+            synchronized (DndSync.class) {
+                if (!sSupportSent && ++sSupportAttempts < 60) {
+                    HANDLER.postDelayed(this, 5000L);
+                }
+            }
+        }
+    };
+
     /** Application.attachBaseContext 锚点: 每个进程都自己注册 zen_mode 监听 (含 :transport) */
-    public static void ensureObserver(final Context c) {
+    public static synchronized void ensureObserver(final Context c) {
         if (sObserverRegistered || c == null) {
             return;
         }
@@ -86,8 +141,9 @@ public final class DndSync {
         HANDLER.post(new Runnable() {
             @Override
             public void run() {
+                ContentObserver obs = null;
                 try {
-                    ContentObserver obs = new ContentObserver(HANDLER) {
+                    obs = new ContentObserver(HANDLER) {
                         @Override
                         public void onChange(boolean selfChange, Uri uri) {
                             if (uri != null && !uri.toString().contains("zen_mode")) {
@@ -102,9 +158,19 @@ public final class DndSync {
                     c.getContentResolver().registerContentObserver(
                             Uri.withAppendedPath(Settings.Global.CONTENT_URI, "zen_mode"),
                             true, obs);
+                    DndBridge.readStateFilter();
                     Diag.record("dnd_observer", "zen_mode registered(both) pid="
                             + android.os.Process.myPid() + " @" + System.currentTimeMillis());
                 } catch (Throwable t) {
+                    if (obs != null) {
+                        try {
+                            c.getContentResolver().unregisterContentObserver(obs);
+                        } catch (RuntimeException ignored) {
+                        }
+                    }
+                    synchronized (DndSync.class) {
+                        sObserverRegistered = false;
+                    }
                     Xp.log(TAG, "register zen_mode observer failed", t);
                     Diag.record("dnd_observer", "FAILED: " + t);
                 }
@@ -268,7 +334,7 @@ public final class DndSync {
     }
 
     /** cmd110: 告诉手表"手机支持勿扰联动", 取 DMMessageApi.sendMessage 的 boolean 回执 */
-    public static void sendSupportIfNeeded() {
+    public static synchronized void sendSupportIfNeeded() {
         if (!sReady) {
             return;
         }
@@ -276,19 +342,19 @@ public final class DndSync {
         if (sSupportSent && now - sSupportAt < 60000L) {
             return;
         }
-        sSupportSent = true;
-        sSupportAt = now;
         try {
             Object b = Xp.newInstance(Xp.findClass(SUPPORT_BUILDER));
             b = Xp.callMethod(b, "setSupport", Integer.valueOf(1));
             Object proto = Xp.callMethod(b, "build");
             byte[] bytes = (byte[]) Xp.callMethod(proto, "toByteArray");
             Object evt = newMessageEvent(1, 110, bytes);
-            Object dp = Xp.getStaticObjectField(Xp.findClass(DMHEYTAP), "devicePrimary");
-            Object api = Xp.getObjectField(dp, "messageApi");
-            Method sm = Xp.findClass(MESSAGE_API).getMethod("sendMessage", Xp.findClass(MESSAGE_EVENT));
-            Object r = sm.invoke(api, evt);
-            Diag.record("dnd_support", "cmd110 support=1 result=" + r + " pid="
+            boolean sent = Targets.sendMessageToWatch(evt);
+            if (!sent) {
+                throw new IllegalStateException("device transport unavailable");
+            }
+            sSupportSent = true;
+            sSupportAt = now;
+            Diag.record("dnd_support", "cmd110 support=1 result=true pid="
                     + android.os.Process.myPid() + " @" + now);
         } catch (Throwable t) {
             if (Targets.isNewGen()) {
@@ -304,6 +370,8 @@ public final class DndSync {
                 Method m = Xp.findMethodExact(c.getClass(),
                         "sendPhoneDNDSupportToDevice", boolean.class);
                 m.invoke(c, Boolean.TRUE);
+                sSupportSent = true;
+                sSupportAt = now;
                 Diag.record("dnd_support", "cmd110 via App method (direct failed: " + t + ")");
             } catch (Throwable t2) {
                 Diag.record("dnd_support", "FAILED: " + t2);

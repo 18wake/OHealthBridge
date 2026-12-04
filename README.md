@@ -80,6 +80,8 @@ v2.48 同时支持高德导航数据中的 `route_remain_dist` 和 `route_remain
 
 多应用流体云的焦点通知解析和卡片模板集成自 **酷安@无尽世界的尽头** 的 [OHealth Fluid Unlock](https://github.com/edgeofendlessworld/ohealth-fluid-unlock/tree/f6381b5b3de891f909288c31cefa3282e9b9a9d5)，原项目的 [MIT 许可证](META-INF/OHealthFluidUnlock-LICENSE.txt) 随源码和 APK 保留。
 
+小米相机的手表远程取景和控制功能集成自 **酷安@无尽世界的尽头** 的 [MiCamOppoWatchBridge](https://github.com/edgeofendlessworld/MiCamOppoWatchBridge)，基于提交 `4c065796056533bc1a51aadac067ca1cc8ce34fc` 适配。使用时需在 LSPosed 作用域中同时勾选「OPPO 健康」与「相机」，并重启对应应用。该上游仓库未附开源许可证，其代码保留作者来源，是否可以再分发需向作者确认；本项目的 MIT 许可证不覆盖这部分上游代码。
+
 ### 百度地图换乘和实时引导
 
 v2.47 同步了上游 [feat/baidu-transit 的 d646450](https://github.com/edgeofendlessworld/ohealth-fluid-unlock/commit/d646450)。公交地铁卡片支持换乘线路、剩余站数与预计时间。普通通知仍由 OPPO 健康的「同步手机通知」处理，百度地图的常驻导航通知可作为流体云的备用数据源。

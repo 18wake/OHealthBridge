@@ -204,7 +204,8 @@ public final class AmapFluidBridge {
                     AmapSceneData event = new AmapSceneData(type, intent.getBooleanExtra("end", false),
                             intent.getStringExtra("title"), intent.getStringExtra("body"),
                             intent.getIntExtra("meters", -1), intent.getIntExtra("seconds", -1),
-                            intent.getIntExtra("percent", -1), intent.getByteArrayExtra("arrow"));
+                            intent.getIntExtra("percent", -1), intent.getByteArrayExtra("arrow"),
+                            intent.getStringExtra("transit_nodes"), intent.getIntExtra("transit_index", -1));
                     queueFocus(new Runnable() {
                         @Override
                         public void run() {
@@ -278,7 +279,9 @@ public final class AmapFluidBridge {
         long sentTripTime = SystemClock.elapsedRealtime();
         if (previous != null && connection.equals(previous.connection)
                 && trip.title.equals(previous.trip.title) && trip.body.equals(previous.trip.body)
-                && trip.percent == previous.trip.percent) {
+                && trip.percent == previous.trip.percent
+                && trip.transitNodes.equals(previous.trip.transitNodes)
+                && trip.transitIndex == previous.trip.transitIndex) {
             if (notificationKey != null) {
                 previous.notificationKey = notificationKey;
             }
@@ -298,7 +301,8 @@ public final class AmapFluidBridge {
                 spec.process = null;
             }
         } else {
-            spec = FluidTemplateRouter.buildPublicTransit(AMAP, trip.title, trip.body, logo);
+            spec = FluidTemplateRouter.buildPublicTransit(AMAP, trip.title, trip.body, logo,
+                    trip.transitNodes, trip.transitIndex);
         }
         post.invoke(null, FluidCardPayload.build(AMAP, trip.title, trip.body, spec, id, previous == null ? 1 : 0));
         String sourceKey = notificationKey == null && previous != null ? previous.notificationKey : notificationKey;

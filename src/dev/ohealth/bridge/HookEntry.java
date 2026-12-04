@@ -34,13 +34,14 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.70";
+    public static final String MODULE_VERSION = "2.85";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
     private static volatile String sProcessName;
     private static volatile boolean sDndScheduled = false;
     private static volatile boolean sDndInstalled = false;
+    private static boolean sCameraInstalled = false;
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
@@ -52,7 +53,22 @@ public class HookEntry extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
+        installCamera(param.getPackageName(), param.getClassLoader());
         installAll(param.getPackageName(), param.getClassLoader(), "ready");
+    }
+
+    private void installCamera(String pkg, ClassLoader cl) {
+        if (!TARGET_PKG.equals(pkg) && !"com.android.camera".equals(pkg)) return;
+        if (TARGET_PKG.equals(pkg) && !Config.get().enabled) return;
+        synchronized (HookEntry.class) {
+            if (sCameraInstalled) return;
+            sCameraInstalled = true;
+        }
+        try {
+            com.mioppo.watchcam.CameraEntry.install(this, pkg, cl, sProcessName);
+        } catch (Throwable t) {
+            Xp.log(TAG, "camera hook installation failed: " + t);
+        }
     }
 
     /** 兼容两种生命周期: 部分框架只回调 onPackageLoaded */
@@ -150,6 +166,9 @@ public class HookEntry extends XposedModule {
                             Context c = (Context) chain.getArg(0);
                             if (c != null) {
                                 Context app = c.getApplicationContext();
+                                if (app == null) {
+                                    app = c;
+                                }
                                 Diag.setTargetContext(app);
                                 notifyInjected(app);
                                 if (Config.get().dndSync) {
@@ -168,6 +187,13 @@ public class HookEntry extends XposedModule {
                     @Override
                     protected Object after(XposedInterface.Chain chain, Object result) {
                         try {
+                            Object application = chain.getThisObject();
+                            if (application instanceof Context && Config.get().dndSync) {
+                                DndSync.ensureObserver((Context) application);
+                                if (isMainProcess()) {
+                                    DndSync.startSupportMonitoring((Context) application);
+                                }
+                            }
                             onAppReady();
                         } catch (Throwable t) {
                             Xp.log(TAG, "onAppReady from onCreate failed", t);
@@ -206,6 +232,12 @@ public class HookEntry extends XposedModule {
      * 幂等。此时才允许加载 DND 相关类并安装 Hook。
      */
     private void onAppReady() {
+        if (Config.get().dndSync) {
+            DndSync.ensureObserver(Targets.appContext());
+            if (isMainProcess()) {
+                DndSync.startSupportMonitoring(Targets.appContext());
+            }
+        }
         synchronized (HookEntry.class) {
             if (sDndInstalled) {
                 return;
@@ -219,8 +251,9 @@ public class HookEntry extends XposedModule {
         }
         // 手表 DND 事件(cmd109)在 :transport 进程的 DNDMsgProcessor 里接收, 必须全进程安装
         installWatchDndHooks();
-        // 默认只在主进程安装 DND 类 Hook; 用 dnd_all_processes=true 可放开
-        if (!isMainProcess() && !Config.get().dndAllProcesses) {
+        // 手表连接握手和勿扰能力检查也可能运行在传输进程。
+        boolean transport = (TARGET_PKG + ":transport").equals(sProcessName);
+        if (!isMainProcess() && !transport && !Config.get().dndAllProcesses) {
             Diag.record("hook_dnd", "skip_non_main process=" + sProcessName);
             return;
         }
@@ -802,6 +835,13 @@ public class HookEntry extends XposedModule {
 
                 @Override
                 protected Object after(XposedInterface.Chain chain, Object result) {
+                    Object activity = chain.getThisObject();
+                    if (activity instanceof Context && Config.get().dndSync) {
+                        DndSync.ensureObserver((Context) activity);
+                        if (isMainProcess()) {
+                            DndSync.startSupportMonitoring((Context) activity);
+                        }
+                    }
                     onAppReady();
                     if (done) {
                         return result;

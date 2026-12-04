@@ -12,6 +12,8 @@ final class AmapSceneData {
     final int seconds;
     final int percent;
     final byte[] arrow;
+    final String transitNodes;
+    final int transitIndex;
 
     AmapSceneData(int type, boolean end, String title, String body, int meters, int seconds, int percent) {
         this(type, end, title, body, meters, seconds, percent, null);
@@ -19,6 +21,11 @@ final class AmapSceneData {
 
     AmapSceneData(int type, boolean end, String title, String body, int meters, int seconds,
                   int percent, byte[] arrow) {
+        this(type, end, title, body, meters, seconds, percent, arrow, "", -1);
+    }
+
+    AmapSceneData(int type, boolean end, String title, String body, int meters, int seconds,
+                  int percent, byte[] arrow, String transitNodes, int transitIndex) {
         this.type = type;
         this.end = end;
         this.title = AmapFluidBridge.clean(title);
@@ -27,6 +34,8 @@ final class AmapSceneData {
         this.seconds = seconds;
         this.percent = percent;
         this.arrow = arrow == null || arrow.length == 0 ? null : arrow;
+        this.transitNodes = transitNodes == null ? "" : transitNodes;
+        this.transitIndex = transitIndex;
     }
 
     static boolean supports(int type) {
@@ -107,6 +116,61 @@ final class AmapSceneData {
                 return fromText(type, title, body, -1, -1, params.optInt("progress", -1));
             }
             if (type == AmapSceneSource.TRANSIT) {
+                JSONObject card = root.optJSONObject("cardData");
+                if (card != null) {
+                    String line = first(card, "mainText");
+                    String instruction = first(card, "title");
+                    String station = first(card, "subText");
+                    String remaining = first(card, "remainMessage");
+                    if (line.isEmpty() || instruction.isEmpty()) {
+                        return null; // planData-only updates are not a complete navigation state.
+                    }
+                    String direction = "";
+                    org.json.JSONArray subtitles = card.optJSONArray("subTitleItems");
+                    if (subtitles != null) {
+                        for (int i = 0; i < subtitles.length(); i++) {
+                            JSONObject item = subtitles.optJSONObject(i);
+                            if (item != null) {
+                                String text = first(item, "text");
+                                if (text.contains("方向")) {
+                                    direction = text.replace("(", "").replace(")", "")
+                                            .replace("（", "").replace("）", "");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    String directionText = direction.isEmpty() ? "" : "开往" + direction;
+                    String detail = join(directionText, remaining);
+                    StringBuilder plan = new StringBuilder();
+                    org.json.JSONArray stages = card.optJSONArray("planData");
+                    if (stages != null) {
+                        for (int i = 0; i < stages.length() && i < 5; i++) {
+                            JSONObject stage = stages.optJSONObject(i);
+                            if (stage == null) {
+                                continue;
+                            }
+                            String stageText = first(stage, "text");
+                            String suffix = first(stage, "subText");
+                            if (stageText.isEmpty() && "bus_foot_a".equals(first(stage, "icon"))) {
+                                stageText = "步行" + suffix + "分";
+                            } else if (stageText.isEmpty()) {
+                                stageText = suffix;
+                            }
+                            if (!stageText.isEmpty()) {
+                                if (plan.length() > 0) {
+                                    plan.append('|');
+                                }
+                                plan.append(stageText);
+                            }
+                        }
+                    }
+                    JSONObject location = card.optJSONObject("location");
+                    int stageIndex = location == null ? -1 : location.optInt("index", -1);
+                    int seconds = card.optInt("pathRemainTime", -1);
+                    return new AmapSceneData(type, false, join(line, station), detail,
+                            -1, seconds, -1, null, plan.toString(), stageIndex);
+                }
                 JSONObject info = source.optJSONObject("infos");
                 if (info != null && info.has("startSecond") && info.has("endSecond")) {
                     return end(type);
@@ -134,6 +198,11 @@ final class AmapSceneData {
                 int remainingSeconds = details.optInt("route_remain_time", details.optInt("remainTime", -1));
                 if (eta.isEmpty() && remainingSeconds >= 0) {
                     eta = (remainingSeconds + 59L) / 60L + " 分钟";
+                }
+                if (line.isEmpty() && title.isEmpty() && body.isEmpty() && next.isEmpty()
+                        && current.isEmpty() && exit.isEmpty() && transfer.isEmpty()
+                        && stops < 0 && eta.isEmpty()) {
+                    return null;
                 }
                 String cardTitle = join(line, title);
                 if (cardTitle.isEmpty()) {

@@ -1,0 +1,231 @@
+package com.mioppo.watchcam.bridge
+
+import android.content.Context
+import android.content.Intent
+import android.os.ParcelFileDescriptor
+import com.mioppo.watchcam.BridgeLog
+import com.mioppo.watchcam.hooks.XiaomiCameraHook
+import com.mioppo.watchcam.proto.WatchAgentProtocol
+import java.io.InputStream
+import java.lang.reflect.Proxy
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Coordinates an active OPPO Watch <-> Xiaomi Camera preview session inside OPPO Health's process.
+ */
+class OppoWatchCameraSession(
+    private val context: Context,
+    private val hostClassLoader: ClassLoader,
+    private val sendControlBytes: (channelId: Int, data: ByteArray) -> Unit,
+    private val openOafStream: (inputStream: ParcelFileDescriptor.AutoCloseInputStream) -> Unit
+) {
+    companion object {
+        private const val TAG = "MiOppoBridge-Session"
+    }
+
+    private var encoder: WatchH264Encoder? = null
+    private var rcsClient: XiaomiCameraRcsClient? = null
+    private var pipeOut: ParcelFileDescriptor.AutoCloseOutputStream? = null
+    private var pipeIn: ParcelFileDescriptor.AutoCloseInputStream? = null
+    private var lastConnectConfig: WatchAgentProtocol.WatchConnectPreview? = null
+    private val sessionGen = AtomicInteger(0)
+
+    @Volatile
+    private var currentZoom: Float = 1.0f
+    @Volatile
+    private var cameraReady: Boolean = false
+
+    fun onWatchControlPacket(channelId: Int, packet: ByteArray) {
+        val cmdId = WatchAgentProtocol.parseControlCmdId(packet)
+        val payload = WatchAgentProtocol.parseControlPayload(packet)
+        BridgeLog.i(TAG, "recv ch=$channelId cmd=$cmdId len=${payload.size}")
+
+        when (cmdId) {
+            WatchAgentProtocol.CMD_WATCH_CONNECT_PREVIEW -> {
+                val cfg = WatchAgentProtocol.decodeWatchConnectPreview(payload)
+                BridgeLog.i(
+                    TAG,
+                    "WatchConnectPreview ${cfg.previewWidth}x${cfg.previewHeight} " +
+                        "fps=${cfg.frameRate} br=${cfg.bitRate} devType=${cfg.deviceType}"
+                )
+                startPreviewBridge(cfg)
+            }
+            WatchAgentProtocol.CMD_WATCH_CAPTURE -> {
+                val countDown = WatchAgentProtocol.decodeSingleIntField(payload, 1)
+                BridgeLog.i(TAG, "WatchCapture countDown=$countDown")
+                if (countDown > 0) rcsClient?.setTimerDuration(countDown)
+                rcsClient?.triggerShutter()
+            }
+            WatchAgentProtocol.CMD_WATCH_ZOOM -> {
+                val zoomCmd = WatchAgentProtocol.decodeSingleIntField(payload, 1)
+                BridgeLog.i(TAG, "WatchZoom cmd=$zoomCmd")
+                rcsClient?.adjustZoom(zoomCmd > 0)
+            }
+            WatchAgentProtocol.CMD_WATCH_COUNTDOWN -> {
+                val seconds = WatchAgentProtocol.decodeSingleIntField(payload, 1)
+                BridgeLog.i(TAG, "WatchCountDown seconds=$seconds")
+                rcsClient?.setTimerDuration(seconds)
+            }
+            WatchAgentProtocol.CMD_WATCH_RESTORE_PREVIEW -> {
+                BridgeLog.i(TAG, "WatchRestorePreview (active=${encoder != null})")
+                val lastCfg = lastConnectConfig
+                if (encoder == null && lastCfg != null) {
+                    startPreviewBridge(lastCfg)
+                } else {
+                    sendCameraReady(cameraReady)
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    private fun startPreviewBridge(cfg: WatchAgentProtocol.WatchConnectPreview) {
+        stop(closePhoneCamera = false)
+        lastConnectConfig = cfg
+        val gen = sessionGen.incrementAndGet()
+
+        val alignedW = ((cfg.previewWidth / 16) * 16).coerceAtLeast(160)
+        val alignedH = ((cfg.previewHeight / 16) * 16).coerceAtLeast(160)
+        val connectResp = WatchAgentProtocol.encodeCameraConnectPreview(
+            codecWidth = alignedW,
+            codecHeight = alignedH,
+            orientation = 0,
+            defaultZoomValue = currentZoom,
+            supportFullScreen = true
+        )
+        sendControlBytes(
+            WatchAgentProtocol.CHANNEL_CONTROL,
+            WatchAgentProtocol.wrapControlPacket(WatchAgentProtocol.CMD_CAMERA_CONNECT_PREVIEW, connectResp)
+        )
+
+        try {
+            val pipe = ParcelFileDescriptor.createPipe()
+            pipeIn = ParcelFileDescriptor.AutoCloseInputStream(pipe[0])
+            pipeOut = ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+            openOafStream(pipeIn!!)
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "Failed to create OAF stream pipe: ${t.message}", t)
+        }
+
+        val useExtended = cfg.deviceType >= 2 || cfg.supportPreviewExitOptimize
+        val enc = WatchH264Encoder(
+            width = alignedW,
+            height = alignedH,
+            bitRate = cfg.bitRate,
+            fps = cfg.frameRate,
+            iFrameInterval = cfg.frameInterval,
+            useExtendedHeader = useExtended,
+            streamOutputProvider = { pipeOut },
+            zoomProvider = { currentZoom },
+            onStreamBroken = {
+                if (sessionGen.get() == gen) {
+                    BridgeLog.i(TAG, "Encoder stream broken/stalled (gen=$gen), closing phone camera & session")
+                    stop(closePhoneCamera = true)
+                }
+            }
+        )
+        val inputSurface = enc.start()
+        if (inputSurface == null) {
+            BridgeLog.e(TAG, "H264 encoder surface is null, aborting preview bridge")
+            stop()
+            return
+        }
+        encoder = enc
+
+        val client = XiaomiCameraRcsClient(context, object : XiaomiCameraRcsClient.Listener {
+            override fun onCameraReady() {
+                if (sessionGen.get() == gen) sendCameraReady(true)
+            }
+            override fun onCameraDisconnected() {
+                if (sessionGen.get() == gen) {
+                    sendCameraReady(false)
+                    Thread({
+                        if (sessionGen.get() == gen) stop(closePhoneCamera = false)
+                    }, "MiOppoCameraClosed").start()
+                }
+            }
+            override fun onZoomRatioChanged(zoomRatio: Float) { currentZoom = zoomRatio }
+            override fun onCameraFacingChanged(facing: Int) = Unit
+            override fun onRecordingStateChanged(state: Int) = Unit
+        })
+        rcsClient = client
+        client.connectAndStartStreaming(inputSurface, alignedW, alignedH, cfg.frameRate)
+    }
+
+    private fun sendCameraReady(ready: Boolean) {
+        cameraReady = ready
+        val body = WatchAgentProtocol.encodeCameraConfigState(ready)
+        sendControlBytes(
+            WatchAgentProtocol.CHANNEL_CONTROL,
+            WatchAgentProtocol.wrapControlPacket(WatchAgentProtocol.CMD_CAMERA_CONFIG_STATE, body)
+        )
+    }
+
+    @Synchronized
+    fun stop(closePhoneCamera: Boolean = false) {
+        sessionGen.incrementAndGet()
+        cameraReady = false
+        val hadRcs = rcsClient != null
+        rcsClient?.stopAndDisconnect()
+        rcsClient = null
+        encoder?.stop()
+        encoder = null
+        try { pipeOut?.close() } catch (_: Throwable) {}
+        try { pipeIn?.close() } catch (_: Throwable) {}
+        pipeOut = null
+        pipeIn = null
+        if (closePhoneCamera && hadRcs) {
+            try {
+                val closeIntent = Intent(XiaomiCameraHook.ACTION_CLOSE_CAMERA).apply {
+                    setPackage(XiaomiCameraRcsClient.PACKAGE_MI_CAMERA)
+                }
+                context.sendBroadcast(closeIntent)
+                BridgeLog.i(TAG, "Sent ACTION_CLOSE_CAMERA to close Xiaomi Camera")
+            } catch (t: Throwable) {
+                BridgeLog.e(TAG, "Failed to send ACTION_CLOSE_CAMERA: ${t.message}")
+            }
+        }
+        BridgeLog.i(TAG, "Session stopped (closePhoneCamera=$closePhoneCamera)")
+    }
+
+    fun invokeOafStreamTransfer(
+        baseJobAgent: Any,
+        peerAgent: Any,
+        inputStream: ParcelFileDescriptor.AutoCloseInputStream
+    ) {
+        try {
+            val initClass = hostClassLoader.loadClass("com.heytap.accessory.stream.StreamInitializer")
+            initClass.getMethod("initialize", Context::class.java).invoke(null, context.applicationContext)
+
+            val activeGen = sessionGen.get()
+            val listenerClass = hostClassLoader.loadClass("com.heytap.accessory.stream.StreamTransfer\$EventListener")
+            val listenerProxy = Proxy.newProxyInstance(hostClassLoader, arrayOf(listenerClass)) { _, method, args ->
+                BridgeLog.i(TAG, "StreamTransfer.${method.name}(${args?.joinToString()})")
+                if ((method.name == "onTransferCompleted" || method.name == "onCancelAllCompleted") &&
+                    sessionGen.get() == activeGen
+                ) {
+                    BridgeLog.i(TAG, "OAF stream ended (gen=$activeGen), tearing down RCS & closing phone camera")
+                    stop(closePhoneCamera = true)
+                }
+                null
+            }
+
+            val baseJobAgentClass = hostClassLoader.loadClass("com.heytap.accessory.BaseJobAgent")
+            val stClass = hostClassLoader.loadClass("com.heytap.accessory.stream.StreamTransfer")
+            val st = stClass.getConstructor(baseJobAgentClass, listenerClass)
+                .newInstance(baseJobAgent, listenerProxy)
+
+            val peerAgentClass = hostClassLoader.loadClass("com.heytap.accessory.bean.PeerAgent")
+            val sendMethod = stClass.getMethod(
+                "send",
+                peerAgentClass,
+                InputStream::class.java,
+                Int::class.javaPrimitiveType
+            )
+            val transId = sendMethod.invoke(st, peerAgent, inputStream, WatchAgentProtocol.STREAM_CHUNK_SIZE)
+            BridgeLog.i(TAG, "StreamTransfer.send started transId=$transId")
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "invokeOafStreamTransfer failed: ${t.message}", t)
+        }
+    }
+}

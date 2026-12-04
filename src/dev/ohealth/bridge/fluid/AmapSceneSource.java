@@ -89,7 +89,9 @@ final class AmapSceneSource {
                 .putExtra("type", trip.type).putExtra("end", trip.end)
                 .putExtra("title", trip.title).putExtra("body", trip.body)
                 .putExtra("meters", trip.meters).putExtra("seconds", trip.seconds)
-                .putExtra("percent", trip.percent);
+                .putExtra("percent", trip.percent)
+                .putExtra("transit_nodes", trip.transitNodes)
+                .putExtra("transit_index", trip.transitIndex);
         if (trip.arrow != null) {
             event.putExtra("arrow", trip.arrow);
         }

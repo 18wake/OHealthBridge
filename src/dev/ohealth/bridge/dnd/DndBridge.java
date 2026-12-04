@@ -3,6 +3,12 @@ package dev.ohealth.bridge.dnd;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.SystemClock;
+
+import java.io.File;
+import java.io.RandomAccessFile;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 
 import dev.ohealth.bridge.Config;
 import dev.ohealth.bridge.Xp;
@@ -103,25 +109,57 @@ public final class DndBridge {
     }
 
     /** 跨进程回显抑制: 主进程与 :transport 的 static 状态互不可见, 需落 prefs 共享 */
-    public static void markEcho(String key, long until) {
+    public static synchronized void markEcho(String key, long until) {
         try {
             Context c = ctx();
             if (c != null) {
-                c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                        .putLong(key, until).commit();
+                long offset = echoOffset(key);
+                if (offset < 0) {
+                    return;
+                }
+                File file = new File(c.getFilesDir(), "ohealth_dnd_echo.lock");
+                try (RandomAccessFile data = new RandomAccessFile(file, "rw");
+                     FileChannel channel = data.getChannel();
+                     FileLock lock = channel.lock()) {
+                    data.seek(offset);
+                    data.writeLong(until);
+                }
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Xp.log(TAG, "markEcho failed", t);
         }
     }
 
-    public static boolean inEcho(String key, long now) {
+    public static synchronized boolean inEcho(String key, long now) {
         try {
             Context c = ctx();
-            return c != null && now < c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .getLong(key, 0L);
+            long offset = echoOffset(key);
+            if (c == null || offset < 0) {
+                return false;
+            }
+            File file = new File(c.getFilesDir(), "ohealth_dnd_echo.lock");
+            try (RandomAccessFile data = new RandomAccessFile(file, "rw");
+                 FileChannel channel = data.getChannel();
+                 FileLock lock = channel.lock()) {
+                if (data.length() < offset + 8) {
+                    return false;
+                }
+                data.seek(offset);
+                return now < data.readLong();
+            }
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    private static long echoOffset(String key) {
+        if ("dnd_phone_echo_until".equals(key)) {
+            return 0L;
+        }
+        if ("dnd_watch_echo_until".equals(key)) {
+            return 8L;
+        }
+        return -1L;
     }
 
     /** 上次状态变更时间(秒), 供手表协议 statusChangedTime 使用 */
@@ -131,20 +169,32 @@ public final class DndBridge {
 
     /**
      * 跨进程去重: 主进程与 :transport 都会收到 zen_mode 变化, 同一状态只发一次。
-     * 写 shared_prefs 并同步 commit, 按时间桶签名。
+     * 使用文件锁协调各进程，避免 SharedPreferences 的进程内缓存造成重复发送。
      */
-    public static boolean claimSend(int state, long windowMs) {
+    public static synchronized boolean claimSend(int state, long windowMs) {
         try {
             Context c = ctx();
             if (c == null) {
                 return true;
             }
-            SharedPreferences p = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            String sig = state + "|" + (System.currentTimeMillis() / windowMs);
-            if (sig.equals(p.getString("dnd_sent_sig", ""))) {
-                return false;
+            File file = new File(c.getFilesDir(), "ohealth_dnd_send.lock");
+            try (RandomAccessFile data = new RandomAccessFile(file, "rw");
+                 FileChannel channel = data.getChannel();
+                 FileLock lock = channel.lock()) {
+                long now = SystemClock.elapsedRealtime();
+                if (data.length() >= 12) {
+                    int previousState = data.readInt();
+                    long previousAt = data.readLong();
+                    if (previousState == state && now >= previousAt && now - previousAt < windowMs) {
+                        return false;
+                    }
+                }
+                data.seek(0);
+                data.writeInt(state);
+                data.writeLong(now);
+                data.setLength(12);
+                return true;
             }
-            return p.edit().putString("dnd_sent_sig", sig).commit();
         } catch (Throwable t) {
             return true;
         }

@@ -1,29 +1,60 @@
 $ErrorActionPreference = 'Continue'
-$ROOT = Join-Path $PWD 'OHealthBridge'
-$T = Join-Path $PWD 'analysis\tools'
+$ROOT = $PSScriptRoot
+$T = Join-Path (Split-Path $ROOT) 'analysis\tools'
 $BT = Join-Path $T 'android-sdk\build-tools\34.0.0'
 $AJ = Join-Path $T 'android-sdk\platforms\android-34\android.jar'
 $BUILD = Join-Path $ROOT 'build'
-$OUT = Join-Path $ROOT 'OHealthBridge-v2.70.apk'
+$OUT = Join-Path $ROOT 'OHealthBridge-v2.85.apk'
+$KotlinLib = $env:KOTLIN_LIB
+if (-not $KotlinLib) {
+    $compiler = Get-ChildItem "$env:USERPROFILE\.gradle\wrapper\dists" -Filter 'kotlin-compiler-embeddable-1.9.23.jar' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($compiler) { $KotlinLib = $compiler.DirectoryName }
+}
+if (-not (Test-Path "$KotlinLib\kotlin-stdlib-1.9.23.jar")) { throw 'Set KOTLIN_LIB to the Gradle 8.9 lib directory (Kotlin 1.9.23).' }
+$stdlib = "$KotlinLib\kotlin-stdlib-1.9.23.jar"
+@('apistub','obj','dex','unsigned','aidl') | ForEach-Object {
+    $directory = Join-Path $BUILD $_
+    if (Test-Path $directory) { Remove-Item -LiteralPath $directory -Recurse -Force }
+    New-Item -ItemType Directory -Force $directory | Out-Null
+}
 
 # 1. api stub (jar 形式提供, 规避沙箱目录枚举限制)
 $apiSources = Get-ChildItem -Recurse (Join-Path $ROOT 'apistub') -Filter *.java | ForEach-Object { $_.FullName }
 [System.IO.File]::WriteAllLines("$BUILD\api_sources.txt", $apiSources)
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath $AJ -d "$BUILD\apistub" "@$BUILD\api_sources.txt" > "$BUILD\log1.txt" 2>&1
 Write-Output "1 apistub=$LASTEXITCODE"
+if ($LASTEXITCODE -ne 0) { Get-Content "$BUILD\log1.txt"; exit 1 }
 jar cf "$BUILD\apistub.jar" -C "$BUILD\apistub" .
 
-# 2. module
+# 2. Generate and compile Xiaomi camera Binder interfaces.
+$aidlDir = Join-Path $ROOT 'camera\aidl'
+Get-ChildItem -Recurse $aidlDir -Filter *.aidl | ForEach-Object {
+    & "$BT\aidl.exe" "-p$T\android-sdk\platforms\android-34\framework.aidl" "-I$aidlDir" "-o$BUILD\aidl" $_.FullName
+    if ($LASTEXITCODE -ne 0) { throw 'AIDL generation failed' }
+}
+$aidlSources = Get-ChildItem -Recurse "$BUILD\aidl" -Filter *.java | ForEach-Object { $_.FullName }
+[System.IO.File]::WriteAllLines("$BUILD\aidl_sources.txt", $aidlSources)
+javac -encoding UTF-8 -source 8 -target 8 -bootclasspath $AJ -d "$BUILD\obj" "@$BUILD\aidl_sources.txt"
+if ($LASTEXITCODE -ne 0) { throw 'AIDL compilation failed' }
+
+# 3. Compile upstream camera bridge Kotlin; the libxposed stub is compile-only.
+$kotlinSources = Get-ChildItem -Recurse "$ROOT\camera\src" -Filter *.kt | ForEach-Object { $_.FullName }
+[System.IO.File]::WriteAllLines("$BUILD\kotlin_sources.txt", $kotlinSources)
+java -cp "$KotlinLib\*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 1.8 -classpath "$AJ;$BUILD\apistub.jar;$BUILD\obj;$stdlib" -d "$BUILD\obj" "@$BUILD\kotlin_sources.txt"
+if ($LASTEXITCODE -ne 0) { throw 'Kotlin compilation failed' }
+
+# 4. module
 $modSources = Get-ChildItem -Recurse (Join-Path $ROOT 'src') -Filter *.java | ForEach-Object { $_.FullName }
 [System.IO.File]::WriteAllLines("$BUILD\module_sources.txt", $modSources)
-javac -encoding UTF-8 -source 8 -target 8 -bootclasspath $AJ -classpath "$BUILD\apistub.jar" -d "$BUILD\obj" -nowarn "@$BUILD\module_sources.txt" > "$BUILD\log2.txt" 2>&1
+javac -encoding UTF-8 -source 8 -target 8 -bootclasspath $AJ -classpath "$BUILD\apistub.jar;$BUILD\obj;$stdlib" -d "$BUILD\obj" -nowarn "@$BUILD\module_sources.txt" > "$BUILD\log2.txt" 2>&1
 Write-Output "2 module=$LASTEXITCODE"
 if ($LASTEXITCODE -ne 0) { Get-Content "$BUILD\log2.txt"; exit 1 }
 
 # 3. dex
 [System.IO.File]::WriteAllLines("$BUILD\dex_inputs.txt", (Get-ChildItem -Recurse "$BUILD\obj" -Filter *.class | ForEach-Object { $_.FullName }))
-java -cp "$BT\lib\d8.jar" com.android.tools.r8.D8 --release --lib $AJ --output "$BUILD\dex" "@$BUILD\dex_inputs.txt" > "$BUILD\log3.txt" 2>&1
+java -cp "$BT\lib\d8.jar" com.android.tools.r8.D8 --release --lib $AJ --classpath "$BUILD\apistub.jar" --output "$BUILD\dex" "@$BUILD\dex_inputs.txt" "$stdlib" > "$BUILD\log3.txt" 2>&1
 Write-Output "3 dex=$LASTEXITCODE"
+if ($LASTEXITCODE -ne 0) { Get-Content "$BUILD\log3.txt"; exit 1 }
 
 # 4. package
 & "$BT\aapt.exe" package -f -M "$ROOT\AndroidManifest.xml" -S "$ROOT\res" -I $AJ -F "$BUILD\unsigned\base.apk" > "$BUILD\log4.txt" 2>&1

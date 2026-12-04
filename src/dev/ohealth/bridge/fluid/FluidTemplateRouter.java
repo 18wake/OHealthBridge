@@ -315,7 +315,13 @@ final class FluidTemplateRouter {
     // ------------------------------------------------------------------
 
     static FluidTemplateSpec buildPublicTransit(String pkg, String title, String body,
-                                                        byte[] appIcon) {
+                                                byte[] appIcon) {
+        return buildPublicTransit(pkg, title, body, appIcon, "", -1);
+    }
+
+    static FluidTemplateSpec buildPublicTransit(String pkg, String title, String body,
+                                                byte[] appIcon, String transitNodes,
+                                                int transitIndex) {
         final String all = title + " " + body;
         final String line = extractFirstGroup(TRANSIT_LINE_PATTERN, all, "");
         final int stopsNum = extractStopsLeft(all);
@@ -330,6 +336,60 @@ final class FluidTemplateRouter {
         final int lineColor = isSubway ? 0xFF18C964 : 0xFF009DFF;
         final byte[] transitIcon = appIcon != null ? appIcon
                 : drawBadgePng(isSubway ? "铁" : "公", lineColor, 120);
+
+        // 高德在步行前往上车站时给出的是全程剩余时间。使用公交流程模板，
+        // 让「步行 → 线路 → 步行」保持可见，并把页面长句压成方向与到站摘要。
+        if (amapTransit && !line.isEmpty()
+                && (all.contains("步行至") || all.contains("上车站")
+                || (transitIndex <= 0 && transitNodes.startsWith("步行")))) {
+            final FluidTemplateSpec spec = new FluidTemplateSpec(
+                    "public-transit", "center:public-transit1");
+            String station = title.replace(line, "").replace("·", "").trim();
+            if (station.isEmpty()) {
+                station = "上车站";
+            }
+            final String summary = body.isEmpty()
+                    ? (direction.isEmpty() ? "步行前往上车站" : direction) : body;
+
+            spec.addSpanText("B1", line + " " + station, Arrays.asList(
+                    new FluidTemplateSpec.SpanItem(" " + line + " ", 0xFFFFFFFF, lineColor),
+                    new FluidTemplateSpec.SpanItem(" " + station, 0xFFFFFFFF, 0)
+            ));
+            spec.addText("C1", summary, 0xCCFFFFFF, 0);
+            spec.addText("C2", summary, 0xCCFFFFFF, 0);
+
+            final String[] parsedNodes = transitNodesSplit(transitNodes);
+            final String[] nodes;
+            final int[] colors;
+            final boolean[] transfers;
+            final int[] types;
+            if (parsedNodes.length >= 2) {
+                final int count = Math.min(parsedNodes.length, 3);
+                nodes = new String[count];
+                colors = new int[count];
+                transfers = new boolean[count];
+                types = new int[count];
+                for (int i = 0; i < count; i++) {
+                    nodes[i] = shortSummary(parsedNodes[i], 6);
+                    colors[i] = lineColor;
+                    types[i] = i == 0 ? 0 : (i == count - 1 ? 2 : 1);
+                }
+            } else {
+                nodes = new String[]{shortSummary(station, 6), line, "目的地"};
+                colors = new int[]{lineColor, lineColor, lineColor};
+                transfers = new boolean[]{false, false, false};
+                types = new int[]{0, 1, 2};
+                spec.transitProcess = new FluidTemplateSpec.TransitProcessSpec(
+                        nodes, colors, transfers, types, 0, false, false);
+                return finishBoardingSpec(spec, line, station, summary, etaMin, transitIcon,
+                        isSubway, nodes, 0, lineColor);
+            }
+            final int current = transitIndex < 0 ? 0 : Math.min(transitIndex, nodes.length - 1);
+            spec.transitProcess = new FluidTemplateSpec.TransitProcessSpec(
+                    nodes, colors, transfers, types, current, false, false);
+            return finishBoardingSpec(spec, line, station, summary, etaMin, transitIcon,
+                    isSubway, nodes, current, lineColor);
+        }
 
         final String transferLine = extractFirstGroup(TRANSFER_LINE_PATTERN, all, "");
         final String transferStation = extractFirstGroup(TRANSFER_STATION_PATTERN, all, "");
@@ -398,6 +458,7 @@ final class FluidTemplateRouter {
             spec.legacyB1 = mainTitle;
             spec.legacyC1 = statusText;
             spec.defaultC = mainTitle;
+            applyGenericTransitFlow(spec, transitNodes, transitIndex, lineColor);
             // 统一公交震动档位：剩余2站=8102、剩余1站=8101、到站=8200
             spec.stateFingerprint = (!isArrivedNow && stopsNum == 1) ? 8101 : 8200;
             return spec;
@@ -446,6 +507,7 @@ final class FluidTemplateRouter {
             spec.legacyB1 = routeLabel + " " + etaLabel;
             spec.legacyC1 = dirText;
             spec.defaultC = spec.legacyB1;
+            applyGenericTransitFlow(spec, transitNodes, transitIndex, lineColor);
             // 仅在剩余 2 站（8102）、剩余 1 站（8101）或到站（8200）时震动，>2 站保持 8100 静默
             spec.stateFingerprint = transitVibFingerprint(stopsNum);
             return spec;
@@ -511,6 +573,7 @@ final class FluidTemplateRouter {
         spec.legacyB1 = title.isEmpty() ? (curNode + " → " + midNode) : title;
         spec.legacyC1 = body;
         spec.defaultC = spec.legacyB1;
+        applyGenericTransitFlow(spec, transitNodes, transitIndex, lineColor);
         // 公交/地铁乘车中同样仅在剩余 2 站、1 站、到站时触发震动
         spec.stateFingerprint = transitVibFingerprint(stopsNum);
         return spec;
@@ -1188,6 +1251,63 @@ final class FluidTemplateRouter {
             return 1;
         }
         return safeInt(token, -1);
+    }
+
+    private static void applyGenericTransitFlow(FluidTemplateSpec spec,
+                                                String transitNodes, int transitIndex,
+                                                int lineColor) {
+        final String[] nodes = transitNodesSplit(transitNodes);
+        if (nodes.length < 2) {
+            return;
+        }
+        // 已进入实时公交/乘车分支时至少推进到线路阶段，避免退回普通卡片。
+        final int requested = transitIndex < 0 ? 1 : transitIndex;
+        final int current = Math.max(0, Math.min(requested, nodes.length - 1));
+        final int percent = nodes.length <= 1 ? 0
+                : Math.round(current * 100f / (nodes.length - 1));
+        spec.process = new FluidTemplateSpec.ProcessSpec(
+                nodes.length, current + 1, percent,
+                0x33FFFFFF, lineColor, null, nodes);
+    }
+
+    private static String[] transitNodesSplit(String value) {
+        if (value == null || value.trim().isEmpty()) {
+            return new String[0];
+        }
+        return value.split("\\|");
+    }
+
+    private static FluidTemplateSpec finishBoardingSpec(FluidTemplateSpec spec,
+                                                        String line, String station,
+                                                        String summary, String etaMin,
+                                                        byte[] icon, boolean subway,
+                                                        String[] nodes, int current,
+                                                        int lineColor) {
+        final int safeCurrent = Math.max(0, Math.min(current, nodes.length - 1));
+        final int percent = nodes.length <= 1 ? 0
+                : Math.round(safeCurrent * 100f / (nodes.length - 1));
+        // OPPO 健康 6.11.10 当前转换器实际读取通用 ProcessInfo；
+        // key_process_transit_* 不在该版本中，会导致「有模板、无流程条」。
+        spec.process = new FluidTemplateSpec.ProcessSpec(
+                nodes.length, safeCurrent + 1, percent,
+                0x33FFFFFF, lineColor, null, nodes);
+        if (!etaMin.isEmpty()) {
+            spec.indicatorText = etaMin + "分钟";
+            spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
+            spec.indicatorRightText = "到站";
+            spec.indicatorRightColor = 0xFF66E0A3;
+            spec.addText("B0", "到站", 0xFF66E0A3, 0);
+        } else {
+            spec.indicatorText = "前往上车站";
+            spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
+        }
+        spec.addImage("D1", icon, false);
+        spec.addImage("A1", icon, false);
+        spec.setGradient(subway ? 0xFF083B22 : 0xFF072D4A, 0xFF05131E);
+        spec.legacyB1 = line + " " + station;
+        spec.legacyC1 = summary;
+        spec.defaultC = line;
+        return spec;
     }
 
     /**

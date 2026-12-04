@@ -364,7 +364,7 @@ final class AmapLocalGuidance {
     private static AmapSceneData withArrow(AmapSceneData trip) {
         byte[] png = cueArrowId(trip) == arrowId && arrowId >= 0 ? arrowPng : null;
         return new AmapSceneData(trip.type, trip.end, trip.title, trip.body, routeMeters,
-                routeSeconds, routePercent, png);
+                routeSeconds, routePercent, png, trip.transitNodes, trip.transitIndex);
     }
 
     private static void publish(AmapSceneData trip, AtomicBoolean seen, String source) {
