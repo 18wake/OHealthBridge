@@ -28,6 +28,8 @@ object OafDexResolver {
 
     private const val TAG = "MiOppoBridge-DexKit"
     private const val CACHE_FILE_NAME = "mioppo_oaf_dexkit_v1.properties"
+    /** Bump whenever the matcher strings or the cached field set change. */
+    private const val CACHE_SCHEMA = 2
     private const val MODULE_PKG = "dev.ohealth.bridge"
 
     private const val DEFAULT_ENDPOINT_INFO = "com.heytap.accessory.sdp.endpoint.d"
@@ -218,7 +220,8 @@ object OafDexResolver {
         if (apkPath.isNullOrEmpty()) return fallback
 
         val apkFile = File(apkPath)
-        val fingerprint = "${apkFile.absolutePath}|${apkFile.lastModified()}|${apkFile.length()}"
+        val fingerprint =
+            "${apkFile.absolutePath}|${apkFile.lastModified()}|${apkFile.length()}|$CACHE_SCHEMA"
         val cacheFile = cacheDir?.let { File(it, CACHE_FILE_NAME) }
 
         if (cacheFile != null && cacheFile.isFile) {
@@ -283,7 +286,19 @@ object OafDexResolver {
                         "endpoint=$endpointInfo, sdp=$sdpManager, proto=$capexProto, " +
                         "full=$capexFullParams, update=$capexUpdateParams"
                 )
-                if (cacheFile != null) {
+                // Only persist a fully resolved result. If any matcher missed, the value
+                // above is a hard-coded default (likely stale obfuscation names); caching it
+                // would pin the fallback forever instead of retrying on the next start.
+                val misses = listOf(
+                    endpointInfo to DEFAULT_ENDPOINT_INFO,
+                    sdpManager to DEFAULT_SDP_MANAGER,
+                    capexProto to DEFAULT_CAPEX_PROTO,
+                    capexFullParams to DEFAULT_CAPEX_FULL_PARAMS,
+                    capexUpdateParams to DEFAULT_CAPEX_UPDATE_PARAMS
+                ).count { (found, def) -> found == def }
+                if (misses > 0) {
+                    BridgeLog.i(TAG, "DexKit matched ${5 - misses}/5 OAF targets, not caching (defaults kept in memory)")
+                } else if (cacheFile != null) {
                     saveToCache(cacheFile, fingerprint, resolved)
                 }
                 resolved
@@ -298,26 +313,39 @@ object OafDexResolver {
         return try {
             val props = Properties()
             FileInputStream(cacheFile).use { props.load(it) }
-            if (props.getProperty("fingerprint") != expectedFingerprint) return null
-            val endpointInfo = props.getProperty("endpointInfoClass") ?: return null
-            val sdpManager = props.getProperty("sdpManagerClass") ?: return null
-            val capexProto = props.getProperty("capexProtoClass") ?: return null
-            val capexFull = props.getProperty("capexFullParamsClass") ?: return null
-            val capexUpdate = props.getProperty("capexUpdateParamsClass") ?: return null
+            val cached = props.getProperty("fingerprint")
+            if (cached != expectedFingerprint) {
+                BridgeLog.i(TAG, "DexKit cache stale ($cached != $expectedFingerprint), rescanning")
+                return null
+            }
+            val keys = arrayOf(
+                "endpointInfoClass", "sdpManagerClass", "capexProtoClass",
+                "capexFullParamsClass", "capexUpdateParamsClass"
+            )
+            for (key in keys) {
+                if (props.getProperty(key).isNullOrEmpty()) {
+                    BridgeLog.i(TAG, "DexKit cache incomplete (missing $key), rescanning")
+                    return null
+                }
+            }
             OafResolvedTargets(
-                endpointInfoClass = endpointInfo,
-                sdpManagerClass = sdpManager,
-                capexProtoClass = capexProto,
-                capexFullParamsClass = capexFull,
-                capexUpdateParamsClass = capexUpdate,
+                endpointInfoClass = props.getProperty("endpointInfoClass"),
+                sdpManagerClass = props.getProperty("sdpManagerClass"),
+                capexProtoClass = props.getProperty("capexProtoClass"),
+                capexFullParamsClass = props.getProperty("capexFullParamsClass"),
+                capexUpdateParamsClass = props.getProperty("capexUpdateParamsClass"),
                 fromCache = true
             )
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "DexKit cache read failed (${cacheFile.absolutePath}): ${t.message}")
             null
         }
     }
 
     private fun saveToCache(cacheFile: File, fingerprint: String, targets: OafResolvedTargets) {
+        // Write to a per-pid temp file first so a crash mid-write cannot leave a torn
+        // properties file behind; renaming is atomic on the same filesystem.
+        val tmp = File(cacheFile.parentFile, cacheFile.name + "." + android.os.Process.myPid() + ".tmp")
         try {
             cacheFile.parentFile?.mkdirs()
             val props = Properties().apply {
@@ -328,8 +356,17 @@ object OafDexResolver {
                 setProperty("capexFullParamsClass", targets.capexFullParamsClass)
                 setProperty("capexUpdateParamsClass", targets.capexUpdateParamsClass)
             }
-            FileOutputStream(cacheFile).use { props.store(it, "MiOppoWatchBridge OAF DexKit cache") }
-        } catch (_: Throwable) {
+            FileOutputStream(tmp).use { props.store(it, "MiOppoWatchBridge OAF DexKit cache") }
+            if (tmp.renameTo(cacheFile)) {
+                BridgeLog.i(TAG, "DexKit cache saved: ${cacheFile.absolutePath}")
+            } else {
+                BridgeLog.e(TAG, "DexKit cache rename failed, writing in place: ${cacheFile.absolutePath}")
+                tmp.copyTo(cacheFile, overwrite = true)
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "DexKit cache write failed (${cacheFile.absolutePath}): ${t.message}")
+        } finally {
+            tmp.delete()
         }
     }
 }
