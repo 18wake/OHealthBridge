@@ -70,7 +70,7 @@ public class HookEntry extends XposedModule {
                     new Xp.MethodHook() {
                         @Override protected Object after(XposedInterface.Chain chain, Object result) {
                             Context context = (Context) chain.getArg(0);
-                            if (context != null && dev.ohealth.bridge.ui.CameraSettings.isEnabled(context)) {
+                            if (dev.ohealth.bridge.ui.CameraSettings.isEnabled(context, pkg)) {
                                 installCameraHooks(pkg, cl, appInfo);
                             }
                             return result;
@@ -113,7 +113,7 @@ public class HookEntry extends XposedModule {
                     sInstalled = true;
                 }
                 Xp.setAppClassLoader(cl);
-                installMapWhenEnabled(new Runnable() {
+                installMapWhenEnabled(pkg, new Runnable() {
                     @Override public void run() { BaiduTransitHook.install(); }
                 });
                 return;
@@ -127,7 +127,7 @@ public class HookEntry extends XposedModule {
                     sInstalled = true;
                 }
                 Xp.setAppClassLoader(cl);
-                installMapWhenEnabled(new Runnable() {
+                installMapWhenEnabled(pkg, new Runnable() {
                     @Override public void run() { AmapRouteSource.install(HookEntry.this); }
                 });
                 return;
@@ -187,12 +187,12 @@ public class HookEntry extends XposedModule {
         }
     }
 
-    private void installMapWhenEnabled(Runnable install) {
+    private void installMapWhenEnabled(final String pkg, Runnable install) {
         Xp.hookMethod(Application.class, "attachBaseContext", new Class<?>[]{Context.class},
                 new Xp.MethodHook() {
                     @Override protected Object after(XposedInterface.Chain chain, Object result) {
                         Context context = (Context) chain.getArg(0);
-                        if (context != null && dev.ohealth.bridge.ui.CameraSettings.isFluidEnabled(context)) {
+                        if (dev.ohealth.bridge.ui.CameraSettings.isFluidEnabled(context, pkg)) {
                             install.run();
                         }
                         return result;

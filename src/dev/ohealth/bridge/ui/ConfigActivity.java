@@ -656,18 +656,21 @@ public class ConfigActivity extends Activity {
                 }
                 SharedPreferences cameraPrefs = getSharedPreferences(CameraSettings.PREFS, MODE_PRIVATE);
                 boolean cameraEnabled = enabled && camera;
+                boolean fluidEnabled = enabled && fluidSync;
                 boolean cameraChanged = cameraPrefs.getBoolean("enabled", true) != cameraEnabled;
-                boolean fluidChanged = cameraPrefs.getBoolean("fluid_enabled", true) != (enabled && fluidSync);
+                boolean fluidChanged = cameraPrefs.getBoolean("fluid_enabled", true) != fluidEnabled;
                 if (!cameraPrefs.edit().putBoolean("enabled", cameraEnabled)
-                        .putBoolean("fluid_enabled", enabled && fluidSync).commit()) {
-                    post("跨进程开关保存失败，请重试");
+                        .putBoolean("fluid_enabled", fluidEnabled).commit()) {
+                    post("本地开关保存失败，请重试");
                     return;
                 }
-                Boolean savedCamera = CameraSettings.read(ConfigActivity.this, "enabled");
-                Boolean savedFluid = CameraSettings.read(ConfigActivity.this, "fluid_enabled");
-                if (!Boolean.valueOf(cameraEnabled).equals(savedCamera)
-                        || !Boolean.valueOf(enabled && fluidSync).equals(savedFluid)) {
-                    post("跨进程开关写入后校验失败，请重试");
+                // ① 官方通道: 经 libxposed framework service 写 remote preferences
+                boolean viaRemote = CameraSettings.writeRemote(cameraEnabled, fluidEnabled);
+                // ② 兜底通道: 框架无 service 时用 root 把配置放进各目标 App 私有目录
+                String fileError = viaRemote ? null
+                        : CameraSettings.writeTargetFiles(cameraEnabled, fluidEnabled);
+                if (fileError != null) {
+                    post("跨进程开关写入失败：\n" + fileError);
                     return;
                 }
                 boolean cameraStopped = !cameraChanged
@@ -686,9 +689,11 @@ public class ConfigActivity extends Activity {
                         .putString("clock_pkgs", pkgs).apply();
                 // ② 重启健康 App(慢命令单独执行, 不影响写文件结果判定)
                 SuShell.Result r2 = SuShell.exec("am force-stop " + HEALTH_PKG, 20L);
-                post(!cameraStopped || !mapsStopped ? "配置已写入，请手动重启相机、地图和 OPPO 健康"
-                        : r2.success ? "配置已写入，重新打开 OPPO 健康后生效"
-                        : "配置已写入。重启健康失败，请手动重新打开 OPPO 健康");
+                String channel = viaRemote ? "（经框架服务同步）" : "（经 root 写入各目标 App）";
+                post(!cameraStopped || !mapsStopped
+                        ? "配置已写入" + channel + "，请手动重启相机、地图和 OPPO 健康"
+                        : r2.success ? "配置已写入" + channel + "，重新打开 OPPO 健康后生效"
+                        : "配置已写入" + channel + "。重启健康失败，请手动重新打开 OPPO 健康");
             }
         });
     }

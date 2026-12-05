@@ -39,11 +39,18 @@ DEPS="$BUILD/music-deps"
 mkdir -p "$DEPS"
 curl -fsSL 'https://repo.maven.apache.org/maven2/org/luckypray/dexkit/2.0.2/dexkit-2.0.2.aar' -o "$DEPS/dexkit.aar"
 curl -fsSL 'https://repo.maven.apache.org/maven2/com/google/flatbuffers/flatbuffers-java/23.5.26/flatbuffers-java-23.5.26.jar' -o "$DEPS/flatbuffers.jar"
+# libxposed API 102 官方 service(模块 App 侧写 remote preferences)及其 Binder interface
+curl -fsSL 'https://repo.maven.apache.org/maven2/io/github/libxposed/service/102.0.0/service-102.0.0.aar' -o "$DEPS/service.aar"
+curl -fsSL 'https://repo.maven.apache.org/maven2/io/github/libxposed/interface/102.0.0/interface-102.0.0.aar' -o "$DEPS/interface.aar"
 echo "430140012bd24a5747dc419485aae01e7e00fa9d18b37343058c0f643e762715  $DEPS/dexkit.aar" | sha256sum -c -
 echo "8d10cac2ea9878896077ba437d76fdb1b9a07f55a863c560bb8a024b04103f8b  $DEPS/flatbuffers.jar" | sha256sum -c -
 (cd "$DEPS" && unzip -oq dexkit.aar classes.jar 'jni/*')
+(cd "$DEPS" && unzip -oq service.aar classes.jar && mv classes.jar service.jar)
+(cd "$DEPS" && unzip -oq interface.aar classes.jar && mv classes.jar interface.jar)
 DEXKIT="$DEPS/classes.jar"
 FLATBUFFERS="$DEPS/flatbuffers.jar"
+XSERVICE="$DEPS/service.jar"
+XIFACE="$DEPS/interface.jar"
 
 echo "== 1. compile libxposed API stub (compile-only, never dexed) =="
 find "$ROOT/apistub" -name '*.java' | while read -r f; do to_win "$f"; done > "$BUILD/api_sources.txt"
@@ -60,20 +67,20 @@ find "$BUILD/aidl" -name '*.java' | while read -r f; do to_win "$f"; done > "$BU
 echo "== 3. compile camera bridge Kotlin =="
 find "$ROOT/camera/src" -name '*.kt' | while read -r f; do to_win "$f"; done > "$BUILD/kotlin_sources.txt"
 java -cp "$(to_win "$KOTLIN_LIB")/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 1.8 \
-    -classpath "$(to_win "$AJAR");$(to_win "$BUILD/apistub");$(to_win "$BUILD/obj");$(to_win "$STDLIB")" \
+    -classpath "$(to_win "$AJAR");$(to_win "$BUILD/apistub");$(to_win "$BUILD/obj");$(to_win "$STDLIB");$(to_win "$XSERVICE");$(to_win "$XIFACE")" \
     -d "$(to_win "$BUILD/obj")" @"$(to_win "$BUILD/kotlin_sources.txt")"
 
 echo "== 4. compile module sources (Java 8, bootclasspath=android.jar) =="
 find "$ROOT/src" -name '*.java' | while read -r f; do to_win "$f"; done > "$BUILD/module_sources.txt"
 "$JAVAC" -encoding UTF-8 -source 8 -target 8 \
     -bootclasspath "$(to_win "$AJAR")" \
-    -classpath "$(to_win "$BUILD/apistub");$(to_win "$BUILD/obj");$(to_win "$STDLIB");$(to_win "$DEXKIT");$(to_win "$FLATBUFFERS")" \
+    -classpath "$(to_win "$BUILD/apistub");$(to_win "$BUILD/obj");$(to_win "$STDLIB");$(to_win "$DEXKIT");$(to_win "$FLATBUFFERS");$(to_win "$XSERVICE");$(to_win "$XIFACE")" \
     -d "$(to_win "$BUILD/obj")" \
     -nowarn @"$(to_win "$BUILD/module_sources.txt")"
 
 echo "== 3. dex (module classes only, API stubs excluded) ="
 (cd "$BUILD/obj" && find . -name '*.class' | while read -r f; do to_win "$PWD/$f"; done) > "$BUILD/dex_inputs.txt"
-D8 --release --lib "$AJAR" --classpath "$(to_win "$BUILD/apistub")" --output "$BUILD/dex" @"$(to_win "$BUILD/dex_inputs.txt")" "$(to_win "$STDLIB")" "$(to_win "$DEXKIT")" "$(to_win "$FLATBUFFERS")"
+D8 --release --lib "$AJAR" --classpath "$(to_win "$BUILD/apistub")" --output "$BUILD/dex" @"$(to_win "$BUILD/dex_inputs.txt")" "$(to_win "$STDLIB")" "$(to_win "$DEXKIT")" "$(to_win "$FLATBUFFERS")" "$(to_win "$XSERVICE")" "$(to_win "$XIFACE")"
 
 echo "== 4. package resources/manifest =="
 "$AAPT" package -f \

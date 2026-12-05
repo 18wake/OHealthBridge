@@ -59,6 +59,23 @@ public final class Xp {
     }
 
     /**
+     * 框架托管的跨进程只读配置(libxposed API 101/102 官方通道)。
+     * 任一失败返回 null, 调用方走本地文件/默认值兜底。
+     */
+    public static android.content.SharedPreferences remotePrefs(String group) {
+        XposedInterface xp = sXp;
+        if (xp == null) {
+            return null;
+        }
+        try {
+            return xp.getRemotePreferences(group);
+        } catch (Throwable t) {
+            // 框架为 embedded 实现, 或未提供 PROP_CAP_REMOTE
+            return null;
+        }
+    }
+
+    /**
      * 只加载/链接, 绝不触发 &lt;clinit&gt;。
      *
      * v2.14 闪退修复: initialize=true 时, 在 onPackageLoaded 早期加载

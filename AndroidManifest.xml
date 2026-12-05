@@ -7,12 +7,15 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28" />
 
     <application
+        android:name="dev.ohealth.bridge.App"
         android:label="@string/app_name"
         android:allowBackup="false">
 
+        <!-- libxposed framework service 入口：框架通过该 provider 把 IXposedService
+             的 binder 交给模块 App，模块据此写 remote preferences。 -->
         <provider
-            android:name="dev.ohealth.bridge.ui.CameraSettingsProvider"
-            android:authorities="dev.ohealth.bridge.camera.settings"
+            android:name="io.github.libxposed.service.XposedProvider"
+            android:authorities="dev.ohealth.bridge.XposedService"
             android:exported="true" />
 
         <activity
