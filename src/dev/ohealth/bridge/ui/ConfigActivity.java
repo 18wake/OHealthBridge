@@ -189,11 +189,38 @@ public class ConfigActivity extends Activity {
         final boolean[] vFocus = {uiPrefs.getBoolean(Config.FLUID_SYNC_KEY,
                 uiPrefs.getBoolean(Config.AMAP_FLUID_KEY, Config.defaultAmapFluidSync())
                         || uiPrefs.getBoolean(Config.FOCUS_FLUID_KEY, false))};
-        cardFn.addView(homeSwitchRow("◌", "多应用流体云", "同步应用的实时信息到手表",
+        final boolean[] vCamera = {uiPrefs.getBoolean(Config.CAMERA_KEY, true)};
+        final boolean[] vBattery = {uiPrefs.getBoolean(Config.BATTERY_KEY, true)};
+        final boolean[] vMusic = {uiPrefs.getBoolean(Config.MUSIC_KEY, true)};
+        cardFn.addView(homeSwitchRow("◌", "多应用流体云", "同步高德、百度及其他应用的实时信息",
                 vFocus[0], new Miuix.SwitchRowListener() {
                     public void onChanged(boolean checked) {
                         vFocus[0] = checked;
                         uiPrefs.edit().putBoolean(Config.FLUID_SYNC_KEY, checked).apply();
+                    }
+                }));
+        Miuix.addDivider(this, cardFn);
+        cardFn.addView(homeSwitchRow("◎", "手表相机", "在手表上取景和控制手机相机",
+                vCamera[0], new Miuix.SwitchRowListener() {
+                    public void onChanged(boolean checked) {
+                        vCamera[0] = checked;
+                        uiPrefs.edit().putBoolean(Config.CAMERA_KEY, checked).apply();
+                    }
+                }));
+        Miuix.addDivider(this, cardFn);
+        cardFn.addView(homeSwitchRow("▣", "手机充满电提醒", "充满电时在手表上提醒",
+                vBattery[0], new Miuix.SwitchRowListener() {
+                    public void onChanged(boolean checked) {
+                        vBattery[0] = checked;
+                        uiPrefs.edit().putBoolean(Config.BATTERY_KEY, checked).apply();
+                    }
+                }));
+        Miuix.addDivider(this, cardFn);
+        cardFn.addView(homeSwitchRow("♫", "音乐控制兼容", "允许手表控制更多音乐应用",
+                vMusic[0], new Miuix.SwitchRowListener() {
+                    public void onChanged(boolean checked) {
+                        vMusic[0] = checked;
+                        uiPrefs.edit().putBoolean(Config.MUSIC_KEY, checked).apply();
                     }
                 }));
 
@@ -416,7 +443,8 @@ public class ConfigActivity extends Activity {
             @Override
             public void onClick(View v) {
                 saveConfigToHealth(vEnabled[0], vDnd[0], alarmSwitch.isChecked(),
-                        vAny[0], vRoot[0], editPkgs.getText().toString().trim(), vFocus[0]);
+                        vAny[0], vRoot[0], editPkgs.getText().toString().trim(), vFocus[0],
+                        vCamera[0], vBattery[0], vMusic[0]);
             }
         });
         if (savedInstanceState != null && savedInstanceState.getBoolean("settingsPage", false)) {
@@ -519,7 +547,8 @@ public class ConfigActivity extends Activity {
     }
 
     private void saveConfigToHealth(boolean enabled, boolean dnd, boolean alarm,
-                                    boolean anyPkg, boolean root, String pkgs, boolean fluidSync) {
+                                    boolean anyPkg, boolean root, String pkgs, boolean fluidSync,
+                                    boolean camera, boolean battery, boolean music) {
         boolean updateAlarm = alarmEdited;
         int revision = alarmEditRevision;
         // 本地镜像
@@ -529,6 +558,9 @@ public class ConfigActivity extends Activity {
                 .putBoolean(Config.FLUID_SYNC_KEY, fluidSync)
                 .putBoolean(Config.AMAP_FLUID_KEY, fluidSync)
                 .putBoolean(Config.FOCUS_FLUID_KEY, fluidSync)
+                .putBoolean(Config.CAMERA_KEY, camera)
+                .putBoolean(Config.BATTERY_KEY, battery)
+                .putBoolean(Config.MUSIC_KEY, music)
                 .putBoolean("any_package", anyPkg)
                 .putBoolean("root_fallback", root)
                 .putString("clock_pkgs", pkgs)
@@ -543,6 +575,9 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"").append(Config.FLUID_SYNC_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.AMAP_FLUID_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.FOCUS_FLUID_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.CAMERA_KEY).append("\" value=\"").append(camera).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.BATTERY_KEY).append("\" value=\"").append(battery).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.MUSIC_KEY).append("\" value=\"").append(music).append("\" />\n");
         x.append("    <boolean name=\"any_package\" value=\"").append(anyPkg).append("\" />\n");
         x.append("    <boolean name=\"root_fallback\" value=\"").append(root).append("\" />\n");
         x.append("    <string name=\"brand_mode\">auto</string>\n");
@@ -556,14 +591,17 @@ public class ConfigActivity extends Activity {
             public void run() {
                 // ① 写入文件 + 修权限(heredoc 结束符必须独立成行)
                 String script =
-                        "mkdir -p /data/data/" + HEALTH_PKG + "/shared_prefs\n"
-                                + "cat > '" + HEALTH_CFG_XML + "' << 'OHEOF'\n"
+                        "set -e\n"
+                                + "mkdir -p /data/data/" + HEALTH_PKG + "/shared_prefs\n"
+                                + "pending=$(mktemp '" + HEALTH_CFG_XML + ".XXXXXX')\n"
+                                + "trap 'rm -f \"$pending\"' EXIT\n"
+                                + "cat > \"$pending\" << 'OHEOF'\n"
                                 + xml
                                 + "OHEOF\n"
-                                + "chown $(stat -c %u:%g /data/data/" + HEALTH_PKG + ") '"
-                                + HEALTH_CFG_XML + "'\n"
-                                + "chmod 660 '" + HEALTH_CFG_XML + "'\n"
-                                + "restorecon '" + HEALTH_CFG_XML + "' 2>/dev/null; true";
+                                + "chown $(stat -c %u:%g /data/data/" + HEALTH_PKG + ") \"$pending\"\n"
+                                + "chmod 660 \"$pending\"\n"
+                                + "restorecon \"$pending\" 2>/dev/null || true\n"
+                                + "mv -f \"$pending\" '" + HEALTH_CFG_XML + "'";
                 SuShell.Result r = SuShell.exec(script, 25L);
                 if (!r.success) {
                     post("写入失败，请确认已 Root：\n" + r.output);
@@ -593,6 +631,14 @@ public class ConfigActivity extends Activity {
                         }
                     });
                 }
+                SharedPreferences cameraPrefs = getSharedPreferences(CameraSettings.PREFS, MODE_PRIVATE);
+                boolean cameraEnabled = enabled && camera;
+                boolean cameraChanged = cameraPrefs.getBoolean("enabled", true) != cameraEnabled;
+                if (!cameraPrefs.edit().putBoolean("enabled", cameraEnabled).commit()) {
+                    post("相机开关保存失败，请重试");
+                    return;
+                }
+                if (cameraChanged) SuShell.exec("am force-stop com.android.camera", 20L);
                 // ② 重启健康 App(慢命令单独执行, 不影响写文件结果判定)
                 SuShell.Result r2 = SuShell.exec("am force-stop " + HEALTH_PKG, 20L);
                 post(r2.success ? "配置已写入，重新打开 OPPO 健康后生效"

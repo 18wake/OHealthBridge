@@ -30,11 +30,17 @@ public class Config {
     public static final String AMAP_FLUID_KEY = "amap_compat_card_sync";
     public static final String FOCUS_FLUID_KEY = "focus_fluid_sync";
     public static final String FLUID_SYNC_KEY = "fluid_sync";
+    public static final String CAMERA_KEY = "camera_sync";
+    public static final String BATTERY_KEY = "battery_reminder";
+    public static final String MUSIC_KEY = "music_control";
 
     public final boolean enabled;
     public final boolean dndSync;
     public final boolean alarmSync;
     public final boolean fluidSync;
+    public final boolean cameraSync;
+    public final boolean batteryReminder;
+    public final boolean musicControl;
     /** true: 只按 notification.category==alarm 识别, 不校验包名(最通用) */
     public final boolean anyPackage;
     /** 勿扰写权限未授予时, 用 root 执行 cmd notification set_dnd 兜底 */
@@ -52,11 +58,15 @@ public class Config {
 
     private Config(boolean enabled, boolean dnd, boolean alarm, boolean anyPkg, boolean root,
                    boolean strict, boolean dndAllProc, String mode, java.util.List<String> pkgs,
-                   boolean fluidSync) {
+                   boolean fluidSync, boolean cameraSync,
+                   boolean batteryReminder, boolean musicControl) {
         this.enabled = enabled;
         this.dndSync = dnd;
         this.alarmSync = alarm;
         this.fluidSync = fluidSync;
+        this.cameraSync = cameraSync;
+        this.batteryReminder = batteryReminder;
+        this.musicControl = musicControl;
         this.anyPackage = anyPkg;
         this.rootFallback = root;
         this.strictRinging = strict;
@@ -137,6 +147,7 @@ public class Config {
         boolean enabled = true, dnd = true, alarm = true, anyPkg = true, root = true,
                 strict = true, dndAllProc = false;
         boolean fluidSync = defaultAmapFluidSync();
+        boolean cameraSync = true, batteryReminder = true, musicControl = true;
         String mode = "auto", pkgs = DEFAULT_CLOCK_PKGS;
 
         // 目标 App 私有 prefs 文件(UI root 写入并 chown; hook 侧同 uid 直读)
@@ -155,6 +166,9 @@ public class Config {
                 dnd = parseBool(xml, "dnd_sync", dnd);
                 alarm = parseBool(xml, "alarm_sync", alarm);
                 fluidSync = readFluidSync(xml, fluidSync);
+                cameraSync = parseBool(xml, CAMERA_KEY, true);
+                batteryReminder = parseBool(xml, BATTERY_KEY, true);
+                musicControl = parseBool(xml, MUSIC_KEY, true);
                 anyPkg = parseBool(xml, "any_package", anyPkg);
                 root = parseBool(xml, "root_fallback", root);
                 strict = parseBool(xml, "strict_ringing", strict);
@@ -166,7 +180,8 @@ public class Config {
         }
 
         return new Config(enabled, dnd, alarm, anyPkg, root, strict, dndAllProc,
-                mode, parsePkgs(pkgs), fluidSync);
+                mode, parsePkgs(pkgs), fluidSync, cameraSync,
+                batteryReminder, musicControl);
     }
 
     static boolean readFluidSync(String xml, boolean amapDefault) {

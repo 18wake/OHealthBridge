@@ -34,7 +34,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.93";
+    public static final String MODULE_VERSION = "2.93fix";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -42,6 +42,7 @@ public class HookEntry extends XposedModule {
     private static volatile boolean sDndScheduled = false;
     private static volatile boolean sDndInstalled = false;
     private static boolean sCameraInstalled = false;
+    private static boolean sCameraScheduled = false;
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
@@ -59,7 +60,28 @@ public class HookEntry extends XposedModule {
 
     private void installCamera(String pkg, ClassLoader cl) {
         if (!TARGET_PKG.equals(pkg) && !"com.android.camera".equals(pkg)) return;
-        if (TARGET_PKG.equals(pkg) && !Config.get().enabled) return;
+        if (TARGET_PKG.equals(pkg) && (!Config.get().enabled || !Config.get().cameraSync)) return;
+        if ("com.android.camera".equals(pkg)) {
+            synchronized (HookEntry.class) {
+                if (sCameraScheduled) return;
+                sCameraScheduled = true;
+            }
+            Xp.hookMethod(Application.class, "attachBaseContext", new Class<?>[]{Context.class},
+                    new Xp.MethodHook() {
+                        @Override protected Object after(XposedInterface.Chain chain, Object result) {
+                            Context context = (Context) chain.getArg(0);
+                            if (context != null && dev.ohealth.bridge.ui.CameraSettings.isEnabled(context)) {
+                                installCameraHooks(pkg, cl);
+                            }
+                            return result;
+                        }
+                    });
+            return;
+        }
+        installCameraHooks(pkg, cl);
+    }
+
+    private void installCameraHooks(String pkg, ClassLoader cl) {
         synchronized (HookEntry.class) {
             if (sCameraInstalled) return;
             sCameraInstalled = true;
@@ -132,7 +154,9 @@ public class HookEntry extends XposedModule {
             }
 
             hookAppAnchor();
-            dev.ohealth.bridge.music.MusicControl.install(this, cl, appInfo);
+            if (Config.get().musicControl) {
+                dev.ohealth.bridge.music.MusicControl.install(this, cl, appInfo);
+            }
             installUiGateHooks();
             // v2.14: DND 类一律延迟到 Application.onCreate 之后安装, 早期绝不触碰
             // DoNotDisturbManager / DoNotDisturbRepository (见 hookAppAnchor / onAppReady)
@@ -233,7 +257,7 @@ public class HookEntry extends XposedModule {
      * 幂等。此时才允许加载 DND 相关类并安装 Hook。
      */
     private void onAppReady() {
-        if (isMainProcess()) {
+        if (isMainProcess() && Config.get().batteryReminder) {
             try {
                 dev.ohealth.bridge.battery.BatteryReminder.install(Targets.appContext());
             } catch (Throwable t) {
