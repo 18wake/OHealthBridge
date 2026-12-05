@@ -49,9 +49,20 @@ object OafDexResolver {
         } catch (t: Throwable) {
             BridgeLog.d(TAG, "System.loadLibrary(libdexkit) failed: ${t.message}")
         }
-        // OHealthBridge packages with aapt, which deflates lib/*/*.so. When the APK is
-        // installed without native library extraction the .so cannot be mapped straight
-        // out of the APK, so pull it into the cache dir and load it from there.
+        // The target process' linker search path never contains the module's own lib dir,
+        // so load the library by absolute path from the module's extracted native libs.
+        moduleNativeLib()?.let { lib ->
+            try {
+                System.load(lib.absolutePath)
+                nativeLoaded = true
+                BridgeLog.i(TAG, "Loaded libdexkit.so from module native dir ${lib.absolutePath}")
+                return true
+            } catch (t: Throwable) {
+                BridgeLog.d(TAG, "System.load(${lib.absolutePath}) failed: ${t.message}")
+            }
+        }
+        // aapt packages lib/*/*.so deflated, and some installers skip extraction; pull it
+        // out of the module APK into the cache dir and load it from there.
         val extracted = extractBundledLib(cacheDir) ?: return false
         return try {
             System.load(extracted.absolutePath)
@@ -62,6 +73,32 @@ object OafDexResolver {
             BridgeLog.e(TAG, "Failed to load libdexkit.so from APK: ${t.message}")
             false
         }
+    }
+
+    /**
+     * Module ApplicationInfo as handed to every hooked process by the framework (API 100+).
+     * Unlike PackageManager lookups from a foreign process this is not subject to package
+     * visibility, so sourceDir / nativeLibraryDir are always usable.
+     */
+    private fun moduleInfo(): android.content.pm.ApplicationInfo? {
+        try {
+            val m = BridgeLog.module ?: return null
+            return m.moduleApplicationInfo
+        } catch (t: Throwable) {
+            BridgeLog.d(TAG, "getModuleApplicationInfo failed: ${t.message}")
+            return null
+        }
+    }
+
+    private fun moduleNativeLib(): File? {
+        val dir = try {
+            moduleInfo()?.nativeLibraryDir
+        } catch (t: Throwable) {
+            null
+        }
+        if (dir.isNullOrEmpty()) return null
+        val f = File(dir, "libdexkit.so")
+        return if (f.isFile && f.length() > 0L) f else null
     }
 
     private fun extractBundledLib(cacheDir: File?): File? {
@@ -102,6 +139,38 @@ object OafDexResolver {
     }
 
     private fun moduleApkPath(): String? {
+        // Primary: the framework tells us where the module APK lives.
+        val fromFramework = try {
+            moduleInfo()?.sourceDir
+        } catch (t: Throwable) {
+            null
+        }
+        if (!fromFramework.isNullOrEmpty()) return fromFramework
+        // Fallback for old frameworks: the module classes are loaded straight out of the
+        // module APK, so the class loader of any module class reveals that APK's path.
+        try {
+            val cl = OafDexResolver::class.java.classLoader
+            if (cl is dalvik.system.BaseDexClassLoader) {
+                val plField = dalvik.system.BaseDexClassLoader::class.java.getDeclaredField("pathList")
+                plField.isAccessible = true
+                val pathList = plField.get(cl)
+                if (pathList != null) {
+                    val elField = pathList.javaClass.getDeclaredField("dexElements")
+                    elField.isAccessible = true
+                    val elements = elField.get(pathList) as? Array<*>
+                    if (elements != null) {
+                        for (element in elements) {
+                            if (element == null) continue
+                            val path = readDexElementPath(element)
+                            if (!path.isNullOrEmpty() && path.endsWith(".apk")) return path
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            BridgeLog.d(TAG, "moduleApkPath via class loader failed: ${t.message}")
+        }
+        // Last resort: PackageManager from the current Application, if any.
         try {
             val at = Class.forName("android.app.ActivityThread")
             val context = at.getMethod("currentApplication").invoke(null) as? Context
@@ -110,9 +179,31 @@ object OafDexResolver {
                 .getApplicationInfo(MODULE_PKG, 0)
                 .sourceDir
         } catch (t: Throwable) {
-            BridgeLog.d(TAG, "moduleApkPath failed: ${t.message}")
+            BridgeLog.e(TAG, "Cannot locate module APK to extract libdexkit.so")
             return null
         }
+    }
+
+    private fun readDexElementPath(element: Any): String? {
+        for (fieldName in arrayOf("path", "file")) {
+            try {
+                val f = element.javaClass.getDeclaredField(fieldName)
+                f.isAccessible = true
+                val v = f.get(element)
+                if (v is File) return v.absolutePath
+                if (v is String && v.isNotEmpty()) return v
+            } catch (_: Throwable) {
+            }
+        }
+        try {
+            val f = element.javaClass.getDeclaredField("dexFile")
+            f.isAccessible = true
+            val v = f.get(element) ?: return null
+            val name = v.javaClass.getMethod("getName").invoke(v) as? String
+            if (!name.isNullOrEmpty()) return name
+        } catch (_: Throwable) {
+        }
+        return null
     }
 
     fun resolve(apkPath: String?, cacheDir: File?): OafResolvedTargets {
