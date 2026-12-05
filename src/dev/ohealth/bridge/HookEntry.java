@@ -48,17 +48,19 @@ public class HookEntry extends XposedModule {
     public void onModuleLoaded(ModuleLoadedParam param) {
         Xp.init(this, null);
         sProcessName = param.getProcessName();
+        // 相机进程需要经远端 SharedPreferences 读取开关，这里先把模块实例交出去。
+        dev.ohealth.bridge.ui.CameraSettings.attach(this);
         Xp.log(TAG, "onModuleLoaded process=" + sProcessName
                 + " framework=" + getFrameworkName() + " api=" + getApiVersion());
     }
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        installCamera(param.getPackageName(), param.getClassLoader());
+        installCamera(param.getPackageName(), param.getClassLoader(), param.getApplicationInfo());
         installAll(param.getPackageName(), param.getClassLoader(), param.getApplicationInfo(), "ready");
     }
 
-    private void installCamera(String pkg, ClassLoader cl) {
+    private void installCamera(String pkg, ClassLoader cl, android.content.pm.ApplicationInfo appInfo) {
         if (!TARGET_PKG.equals(pkg) && !"com.android.camera".equals(pkg)) return;
         if (TARGET_PKG.equals(pkg) && (!Config.get().enabled || !Config.get().cameraSync)) return;
         if ("com.android.camera".equals(pkg)) {
@@ -70,24 +72,29 @@ public class HookEntry extends XposedModule {
                     new Xp.MethodHook() {
                         @Override protected Object after(XposedInterface.Chain chain, Object result) {
                             Context context = (Context) chain.getArg(0);
-                            if (context != null && dev.ohealth.bridge.ui.CameraSettings.isEnabled(context)) {
-                                installCameraHooks(pkg, cl);
+                            // 读不到配置时 isEnabled 返回 true（fail-open）；
+                            // 同时把 module 显式传入，保证远端 prefs 一定能取到。
+                            if (dev.ohealth.bridge.ui.CameraSettings.isEnabled(HookEntry.this, context)) {
+                                installCameraHooks(pkg, cl, appInfo);
                             }
                             return result;
                         }
                     });
             return;
         }
-        installCameraHooks(pkg, cl);
+        installCameraHooks(pkg, cl, appInfo);
     }
 
-    private void installCameraHooks(String pkg, ClassLoader cl) {
+    private void installCameraHooks(String pkg, ClassLoader cl, android.content.pm.ApplicationInfo appInfo) {
         synchronized (HookEntry.class) {
             if (sCameraInstalled) return;
             sCameraInstalled = true;
         }
         try {
-            com.mioppo.watchcam.CameraEntry.install(this, pkg, cl, sProcessName);
+            String apkPath = appInfo == null ? null : appInfo.sourceDir;
+            java.io.File cacheDir = appInfo == null || appInfo.dataDir == null
+                    ? null : new java.io.File(appInfo.dataDir, "cache");
+            com.mioppo.watchcam.CameraEntry.install(this, pkg, cl, sProcessName, apkPath, cacheDir);
         } catch (Throwable t) {
             Xp.log(TAG, "camera hook installation failed: " + t);
         }
@@ -189,7 +196,7 @@ public class HookEntry extends XposedModule {
                 new Xp.MethodHook() {
                     @Override protected Object after(XposedInterface.Chain chain, Object result) {
                         Context context = (Context) chain.getArg(0);
-                        if (context != null && dev.ohealth.bridge.ui.CameraSettings.isFluidEnabled(context)) {
+                        if (context != null && dev.ohealth.bridge.ui.CameraSettings.isFluidEnabled(HookEntry.this, context)) {
                             install.run();
                         }
                         return result;
