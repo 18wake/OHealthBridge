@@ -656,19 +656,23 @@ public class ConfigActivity extends Activity {
                 }
                 SharedPreferences cameraPrefs = getSharedPreferences(CameraSettings.PREFS, MODE_PRIVATE);
                 boolean cameraEnabled = enabled && camera;
+                boolean fluidEnabled = enabled && fluidSync;
                 boolean cameraChanged = cameraPrefs.getBoolean("enabled", true) != cameraEnabled;
-                boolean fluidChanged = cameraPrefs.getBoolean("fluid_enabled", true) != (enabled && fluidSync);
-                if (!cameraPrefs.edit().putBoolean("enabled", cameraEnabled)
-                        .putBoolean("fluid_enabled", enabled && fluidSync).commit()) {
-                    post("跨进程开关保存失败，请重试");
-                    return;
-                }
-                Boolean savedCamera = CameraSettings.read(ConfigActivity.this, "enabled");
-                Boolean savedFluid = CameraSettings.read(ConfigActivity.this, "fluid_enabled");
-                if (!Boolean.valueOf(cameraEnabled).equals(savedCamera)
-                        || !Boolean.valueOf(enabled && fluidSync).equals(savedFluid)) {
-                    post("跨进程开关写入后校验失败，请重试");
-                    return;
+                boolean fluidChanged = cameraPrefs.getBoolean("fluid_enabled", true) != fluidEnabled;
+
+                // 首选 Xposed 远端 SharedPreferences：hooked 进程只读该分组，不需要 Provider、不依赖 root，
+                // 也避开了自定义 authority 在目标进程解析不到（Unknown authority）的问题。
+                boolean remoteWritten = RemoteSettings.writeCameraFlags(cameraEnabled, fluidEnabled);
+
+                // 无论远端是否可用都同步本地镜像，供界面回显。
+                // 注意 cameraPrefs 属于模块自身，hooked 进程读不到，仅作 UI 侧记录。
+                cameraPrefs.edit().putBoolean("enabled", cameraEnabled)
+                        .putBoolean("fluid_enabled", fluidEnabled).apply();
+
+                if (!remoteWritten) {
+                    // 回退：旧版自定义 Provider。目标进程仍解析不到 authority 时，
+                    // hooked 侧的 fail-open 会保证默认启用，不会静默关掉相机。
+                    post("远端设置不可用，已退回本地保存；相机将按默认（启用）运行");
                 }
                 boolean cameraStopped = !cameraChanged
                         || SuShell.exec("am force-stop com.android.camera", 20L).success;
