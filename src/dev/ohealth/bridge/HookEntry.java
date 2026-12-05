@@ -54,11 +54,11 @@ public class HookEntry extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        installCamera(param.getPackageName(), param.getClassLoader());
+        installCamera(param.getPackageName(), param.getClassLoader(), param.getApplicationInfo());
         installAll(param.getPackageName(), param.getClassLoader(), param.getApplicationInfo(), "ready");
     }
 
-    private void installCamera(String pkg, ClassLoader cl) {
+    private void installCamera(String pkg, ClassLoader cl, android.content.pm.ApplicationInfo appInfo) {
         if (!TARGET_PKG.equals(pkg) && !"com.android.camera".equals(pkg)) return;
         if (TARGET_PKG.equals(pkg) && (!Config.get().enabled || !Config.get().cameraSync)) return;
         if ("com.android.camera".equals(pkg)) {
@@ -71,23 +71,26 @@ public class HookEntry extends XposedModule {
                         @Override protected Object after(XposedInterface.Chain chain, Object result) {
                             Context context = (Context) chain.getArg(0);
                             if (context != null && dev.ohealth.bridge.ui.CameraSettings.isEnabled(context)) {
-                                installCameraHooks(pkg, cl);
+                                installCameraHooks(pkg, cl, appInfo);
                             }
                             return result;
                         }
                     });
             return;
         }
-        installCameraHooks(pkg, cl);
+        installCameraHooks(pkg, cl, appInfo);
     }
 
-    private void installCameraHooks(String pkg, ClassLoader cl) {
+    private void installCameraHooks(String pkg, ClassLoader cl, android.content.pm.ApplicationInfo appInfo) {
         synchronized (HookEntry.class) {
             if (sCameraInstalled) return;
             sCameraInstalled = true;
         }
         try {
-            com.mioppo.watchcam.CameraEntry.install(this, pkg, cl, sProcessName);
+            String apkPath = appInfo != null ? appInfo.sourceDir : null;
+            java.io.File cacheDir = appInfo != null
+                    ? new java.io.File(appInfo.dataDir, "cache") : null;
+            com.mioppo.watchcam.CameraEntry.install(this, pkg, cl, sProcessName, apkPath, cacheDir);
         } catch (Throwable t) {
             Xp.log(TAG, "camera hook installation failed: " + t);
         }
