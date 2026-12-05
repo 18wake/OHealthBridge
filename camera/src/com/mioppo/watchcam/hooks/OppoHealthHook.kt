@@ -414,12 +414,10 @@ object OppoHealthHook {
                 "camera profile registration DISABLED")
             return
         }
-        // 可选：注册前先注销旧记录，避免库里残留的过期 agentId 使注册变成“静默更新”，
-        // 从而不再触发 CapEx 重新广播。
-        val unregisterDynamic = runCatching {
-            fwkClass.getDeclaredMethod("unRegisterServiceProfileDynamic", String::class.java)
-                .apply { isAccessible = true }
-        }.getOrNull()
+        // 注意：不要调用 unRegisterServiceProfileDynamic 来“清理旧记录”。
+        // 它按包名移除该包下的所有注册（SDP 管理器 e(String) 会整组删），
+        // 会把 OPPO 健康自身的截图/音乐等记录一并删掉，而 registerServiceProfileDynamic
+        // 只加回相机这一条，导致 CapEx 记录数下降且手表端看不到相机能力。
 
         module.hook(startApps).intercept { chain ->
             val res = chain.proceed()
@@ -429,18 +427,6 @@ object OppoHealthHook {
             if (!alreadyDone) {
                 try {
                     val xmlBytes = CAMERA_PROVIDER_XML.toByteArray(StandardCharsets.UTF_8)
-
-                    // 关键：先清掉 SDP 库里同包名的旧注册记录。
-                    // registerServiceProfileDynamic 内部只调 registerComponents；若库里已存在同名
-                    // profileId（含上次进程遗留的 agentId），注册可能退化为静默更新，
-                    // 不再触发 CapEx 广播 —— 表现为 ok=true 但手表端看不到相机能力。
-                    if (unregisterDynamic != null) {
-                        val removed = runCatching {
-                            unregisterDynamic.invoke(null, CAMERA_PROVIDER_PACKAGE)
-                        }.getOrNull()
-                        BridgeLog.diag(TAG, "Cleared stale camera profile before register (removed=$removed)")
-                    }
-
                     val ok = registerDynamic.invoke(null, CAMERA_PROVIDER_PACKAGE, xmlBytes)
                     if (instance != null) {
                         lastRegisteredServiceInstance = instance
@@ -449,7 +435,6 @@ object OppoHealthHook {
                     BridgeLog.i(
                         TAG,
                         "Registered camera provider profile (ok=$ok, agents=$cameraAgentIds, " +
-                            "unregistered=${unregisterDynamic != null}, " +
                             "serviceRebuilt=${profileRegisterCount.get() > 0})"
                     )
                     profileRegisterCount.incrementAndGet()
