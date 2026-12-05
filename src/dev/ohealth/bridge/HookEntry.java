@@ -110,7 +110,9 @@ public class HookEntry extends XposedModule {
                     sInstalled = true;
                 }
                 Xp.setAppClassLoader(cl);
-                BaiduTransitHook.install();
+                installMapWhenEnabled(new Runnable() {
+                    @Override public void run() { BaiduTransitHook.install(); }
+                });
                 return;
             }
             if (AmapRouteSource.AMAP_PACKAGE.equals(pkg)
@@ -122,7 +124,9 @@ public class HookEntry extends XposedModule {
                     sInstalled = true;
                 }
                 Xp.setAppClassLoader(cl);
-                AmapRouteSource.install(this);
+                installMapWhenEnabled(new Runnable() {
+                    @Override public void run() { AmapRouteSource.install(HookEntry.this); }
+                });
                 return;
             }
             if (!TARGET_PKG.equals(pkg)) {
@@ -178,6 +182,19 @@ public class HookEntry extends XposedModule {
             Xp.log(TAG, "installAll failed in phase " + phase, t);
             Diag.record("module_state", "installAll FAILED: " + t);
         }
+    }
+
+    private void installMapWhenEnabled(Runnable install) {
+        Xp.hookMethod(Application.class, "attachBaseContext", new Class<?>[]{Context.class},
+                new Xp.MethodHook() {
+                    @Override protected Object after(XposedInterface.Chain chain, Object result) {
+                        Context context = (Context) chain.getArg(0);
+                        if (context != null && dev.ohealth.bridge.ui.CameraSettings.isFluidEnabled(context)) {
+                            install.run();
+                        }
+                        return result;
+                    }
+                });
     }
 
     /* ---------------- 目标 App 上下文锚点 + 注入通知 ---------------- */

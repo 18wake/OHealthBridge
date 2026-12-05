@@ -11,6 +11,7 @@ import android.os.Looper;
 
 import dev.ohealth.bridge.Targets;
 import dev.ohealth.bridge.Xp;
+import dev.ohealth.bridge.Config;
 
 /** 将手机充满电事件通过健康应用的通知协议发送到手表。 */
 public final class BatteryReminder {
@@ -37,6 +38,10 @@ public final class BatteryReminder {
         Context app = context.getApplicationContext();
         if (app == null) app = context;
         preferences = app.getSharedPreferences("bridge_phone_charge", Context.MODE_PRIVATE);
+        String generation = Config.get().batteryGeneration;
+        if (!generation.equals(preferences.getString("generation", "0"))) {
+            preferences.edit().putBoolean("sent", false).putString("generation", generation).apply();
+        }
         app.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
                 int plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
@@ -46,7 +51,7 @@ public final class BatteryReminder {
                 chargingFull = plugged != 0 && (status == BatteryManager.BATTERY_STATUS_FULL
                         || (level >= 0 && scale > 0 && level >= scale));
                 HANDLER.removeCallbacks(SEND);
-                if (plugged == 0) preferences.edit().putBoolean("sent", false).apply();
+                if (!chargingFull) preferences.edit().putBoolean("sent", false).apply();
                 if (chargingFull) HANDLER.post(SEND);
             }
         }, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));

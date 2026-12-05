@@ -14,12 +14,21 @@ public final class CameraSettings {
     private CameraSettings() {}
 
     public static boolean isEnabled(Context context) {
+        return Boolean.TRUE.equals(read(context, "enabled"));
+    }
+
+    public static boolean isFluidEnabled(Context context) {
+        return Boolean.TRUE.equals(read(context, "fluid_enabled"));
+    }
+
+    /** 读取失败或字段缺失时返回 null，调用方可据此提示配置未生效。 */
+    public static Boolean read(Context context, String key) {
         try {
             Bundle result = context.getContentResolver().call(URI, "get", null, null);
-            return result != null && result.getBoolean("enabled", false);
+            return result != null && result.containsKey(key) ? result.getBoolean(key, false) : null;
         } catch (RuntimeException e) {
             Xp.log("OHealthBridge", "camera setting read failed", e);
-            return false;
+            return null;
         }
     }
 }

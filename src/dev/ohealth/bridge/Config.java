@@ -40,6 +40,7 @@ public class Config {
     public final boolean fluidSync;
     public final boolean cameraSync;
     public final boolean batteryReminder;
+    public final String batteryGeneration;
     public final boolean musicControl;
     /** true: 只按 notification.category==alarm 识别, 不校验包名(最通用) */
     public final boolean anyPackage;
@@ -59,13 +60,14 @@ public class Config {
     private Config(boolean enabled, boolean dnd, boolean alarm, boolean anyPkg, boolean root,
                    boolean strict, boolean dndAllProc, String mode, java.util.List<String> pkgs,
                    boolean fluidSync, boolean cameraSync,
-                   boolean batteryReminder, boolean musicControl) {
+                   boolean batteryReminder, boolean musicControl, String batteryGeneration) {
         this.enabled = enabled;
         this.dndSync = dnd;
         this.alarmSync = alarm;
         this.fluidSync = fluidSync;
         this.cameraSync = cameraSync;
         this.batteryReminder = batteryReminder;
+        this.batteryGeneration = batteryGeneration;
         this.musicControl = musicControl;
         this.anyPackage = anyPkg;
         this.rootFallback = root;
@@ -148,6 +150,7 @@ public class Config {
                 strict = true, dndAllProc = false;
         boolean fluidSync = defaultAmapFluidSync();
         boolean cameraSync = true, batteryReminder = true, musicControl = true;
+        String batteryGeneration = "0";
         String mode = "auto", pkgs = DEFAULT_CLOCK_PKGS;
 
         // 目标 App 私有 prefs 文件(UI root 写入并 chown; hook 侧同 uid 直读)
@@ -168,6 +171,7 @@ public class Config {
                 fluidSync = readFluidSync(xml, fluidSync);
                 cameraSync = parseBool(xml, CAMERA_KEY, true);
                 batteryReminder = parseBool(xml, BATTERY_KEY, true);
+                batteryGeneration = parseString(xml, "battery_generation", "0");
                 musicControl = parseBool(xml, MUSIC_KEY, true);
                 anyPkg = parseBool(xml, "any_package", anyPkg);
                 root = parseBool(xml, "root_fallback", root);
@@ -181,7 +185,7 @@ public class Config {
 
         return new Config(enabled, dnd, alarm, anyPkg, root, strict, dndAllProc,
                 mode, parsePkgs(pkgs), fluidSync, cameraSync,
-                batteryReminder, musicControl);
+                batteryReminder, musicControl, batteryGeneration);
     }
 
     static boolean readFluidSync(String xml, boolean amapDefault) {

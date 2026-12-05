@@ -15,6 +15,8 @@ public final class CameraSettingsProvider extends ContentProvider {
         Bundle result = new Bundle();
         result.putBoolean("enabled", getContext().getSharedPreferences(CameraSettings.PREFS, 0)
                 .getBoolean("enabled", true));
+        result.putBoolean("fluid_enabled", getContext().getSharedPreferences(CameraSettings.PREFS, 0)
+                .getBoolean("fluid_enabled", true));
         return result;
     }
 

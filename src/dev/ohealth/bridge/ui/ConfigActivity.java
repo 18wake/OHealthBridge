@@ -25,6 +25,8 @@ import dev.ohealth.bridge.util.SuShell;
  * API 101/102 下模块无自有 Context —— 配置经 root 写入目标 App 侧。
  */
 public class ConfigActivity extends Activity {
+    private static final java.util.concurrent.ExecutorService CONFIG_WRITER =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
 
     private static final String HEALTH_PKG = "com.heytap.health";
     private static final String HEALTH_DIAG_XML =
@@ -43,6 +45,7 @@ public class ConfigActivity extends Activity {
     private Miuix.Switch alarmSwitch;
     private boolean alarmEdited;
     private int alarmEditRevision;
+    private Bundle draftValues = new Bundle();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -51,6 +54,8 @@ public class ConfigActivity extends Activity {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         uiPrefs = getSharedPreferences("ui_mirror", MODE_PRIVATE);
         if (savedInstanceState != null) {
+            Bundle savedDraft = savedInstanceState.getBundle("draftValues");
+            if (savedDraft != null) draftValues = savedDraft;
             alarmEdited = savedInstanceState.getBoolean("alarmEdited", false);
             alarmEditRevision = savedInstanceState.getInt("alarmEditRevision", 0);
         }
@@ -119,7 +124,7 @@ public class ConfigActivity extends Activity {
         sub.setPadding(0, Miuix.dp(this, 6), 0, Miuix.dp(this, 22));
         root.addView(sub);
 
-        final boolean[] vEnabled = {uiPrefs.getBoolean("enabled", true)};
+        final boolean[] vEnabled = {draftValues.getBoolean("enabled", uiPrefs.getBoolean("enabled", true))};
         LinearLayout summary = Miuix.card(this);
         GradientDrawable summaryBackground = new GradientDrawable();
         summaryBackground.setColor(0xFF1C1C1C);
@@ -138,7 +143,7 @@ public class ConfigActivity extends Activity {
                 "设置保存后生效", vEnabled[0], new Miuix.SwitchRowListener() {
                     public void onChanged(boolean checked) {
                         vEnabled[0] = checked;
-                        uiPrefs.edit().putBoolean("enabled", checked).apply();
+                        draftValues.putBoolean("enabled", checked);
                         LinearLayout texts = (LinearLayout) ((LinearLayout) masterRowRef).getChildAt(0);
                         ((TextView) texts.getChildAt(0)).setText(checked ? "同步已开启" : "同步已关闭");
                     }
@@ -163,12 +168,12 @@ public class ConfigActivity extends Activity {
         cardFn.setElevation(0);
         root.addView(cardFn);
 
-        final boolean[] vDnd = {uiPrefs.getBoolean("dnd_sync", true)};
+        final boolean[] vDnd = {draftValues.getBoolean("dnd_sync", uiPrefs.getBoolean("dnd_sync", true))};
         cardFn.addView(homeSwitchRow("◔", "勿扰同步", "手机与手表勿扰状态互相跟随",
                 vDnd[0], new Miuix.SwitchRowListener() {
                     public void onChanged(boolean checked) {
                         vDnd[0] = checked;
-                        uiPrefs.edit().putBoolean("dnd_sync", checked).apply();
+                        draftValues.putBoolean("dnd_sync", checked);
                     }
                 }));
         Miuix.addDivider(this, cardFn);
@@ -186,17 +191,17 @@ public class ConfigActivity extends Activity {
         cardFn.addView(alarmRow);
         Miuix.addDivider(this, cardFn);
 
-        final boolean[] vFocus = {uiPrefs.getBoolean(Config.FLUID_SYNC_KEY,
+        final boolean[] vFocus = {draftValues.getBoolean(Config.FLUID_SYNC_KEY, uiPrefs.getBoolean(Config.FLUID_SYNC_KEY,
                 uiPrefs.getBoolean(Config.AMAP_FLUID_KEY, Config.defaultAmapFluidSync())
-                        || uiPrefs.getBoolean(Config.FOCUS_FLUID_KEY, false))};
-        final boolean[] vCamera = {uiPrefs.getBoolean(Config.CAMERA_KEY, true)};
-        final boolean[] vBattery = {uiPrefs.getBoolean(Config.BATTERY_KEY, true)};
-        final boolean[] vMusic = {uiPrefs.getBoolean(Config.MUSIC_KEY, true)};
+                        || uiPrefs.getBoolean(Config.FOCUS_FLUID_KEY, false)))};
+        final boolean[] vCamera = {draftValues.getBoolean(Config.CAMERA_KEY, uiPrefs.getBoolean(Config.CAMERA_KEY, true))};
+        final boolean[] vBattery = {draftValues.getBoolean(Config.BATTERY_KEY, uiPrefs.getBoolean(Config.BATTERY_KEY, true))};
+        final boolean[] vMusic = {draftValues.getBoolean(Config.MUSIC_KEY, uiPrefs.getBoolean(Config.MUSIC_KEY, true))};
         cardFn.addView(homeSwitchRow("◌", "多应用流体云", "同步高德、百度及其他应用的实时信息",
                 vFocus[0], new Miuix.SwitchRowListener() {
                     public void onChanged(boolean checked) {
                         vFocus[0] = checked;
-                        uiPrefs.edit().putBoolean(Config.FLUID_SYNC_KEY, checked).apply();
+                        draftValues.putBoolean(Config.FLUID_SYNC_KEY, checked);
                     }
                 }));
         Miuix.addDivider(this, cardFn);
@@ -204,7 +209,7 @@ public class ConfigActivity extends Activity {
                 vCamera[0], new Miuix.SwitchRowListener() {
                     public void onChanged(boolean checked) {
                         vCamera[0] = checked;
-                        uiPrefs.edit().putBoolean(Config.CAMERA_KEY, checked).apply();
+                        draftValues.putBoolean(Config.CAMERA_KEY, checked);
                     }
                 }));
         Miuix.addDivider(this, cardFn);
@@ -212,7 +217,7 @@ public class ConfigActivity extends Activity {
                 vBattery[0], new Miuix.SwitchRowListener() {
                     public void onChanged(boolean checked) {
                         vBattery[0] = checked;
-                        uiPrefs.edit().putBoolean(Config.BATTERY_KEY, checked).apply();
+                        draftValues.putBoolean(Config.BATTERY_KEY, checked);
                     }
                 }));
         Miuix.addDivider(this, cardFn);
@@ -220,7 +225,7 @@ public class ConfigActivity extends Activity {
                 vMusic[0], new Miuix.SwitchRowListener() {
                     public void onChanged(boolean checked) {
                         vMusic[0] = checked;
-                        uiPrefs.edit().putBoolean(Config.MUSIC_KEY, checked).apply();
+                        draftValues.putBoolean(Config.MUSIC_KEY, checked);
                     }
                 }));
 
@@ -291,12 +296,12 @@ public class ConfigActivity extends Activity {
         LinearLayout cardAlarm = Miuix.card(this);
         settingsRoot.addView(cardAlarm);
 
-        final boolean[] vAny = {uiPrefs.getBoolean("any_package", true)};
+        final boolean[] vAny = {draftValues.getBoolean("any_package", uiPrefs.getBoolean("any_package", true))};
         cardAlarm.addView(Miuix.switchRow(this, "按通知类别识别", "识别所有应用的闹钟通知，兼容性最好",
                 vAny[0], new Miuix.SwitchRowListener() {
                     public void onChanged(boolean checked) {
                         vAny[0] = checked;
-                        uiPrefs.edit().putBoolean("any_package", checked).apply();
+                        draftValues.putBoolean("any_package", checked);
                     }
                 }));
         Miuix.addDivider(this, cardAlarm);
@@ -328,13 +333,13 @@ public class ConfigActivity extends Activity {
         LinearLayout cardPerm = Miuix.card(this);
         settingsRoot.addView(cardPerm);
 
-        final boolean[] vRoot = {uiPrefs.getBoolean("root_fallback", true)};
+        final boolean[] vRoot = {draftValues.getBoolean("root_fallback", uiPrefs.getBoolean("root_fallback", true))};
         cardPerm.addView(Miuix.switchRow(this, "Root 兜底",
                 "未获授权时通过 Root 命令写入勿扰状态",
                 vRoot[0], new Miuix.SwitchRowListener() {
                     public void onChanged(boolean checked) {
                         vRoot[0] = checked;
-                        uiPrefs.edit().putBoolean("root_fallback", checked).apply();
+                        draftValues.putBoolean("root_fallback", checked);
                     }
                 }));
 
@@ -511,6 +516,7 @@ public class ConfigActivity extends Activity {
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putBoolean("settingsPage", settingsPage.getVisibility() == View.VISIBLE);
+        outState.putBundle("draftValues", new Bundle(draftValues));
         outState.putBoolean("alarmChecked", alarmSwitch.isChecked());
         outState.putBoolean("alarmEdited", alarmEdited);
         outState.putInt("alarmEditRevision", alarmEditRevision);
@@ -550,22 +556,7 @@ public class ConfigActivity extends Activity {
                                     boolean anyPkg, boolean root, String pkgs, boolean fluidSync,
                                     boolean camera, boolean battery, boolean music) {
         boolean updateAlarm = alarmEdited;
-        int revision = alarmEditRevision;
-        // 本地镜像
-        uiPrefs.edit()
-                .putBoolean("enabled", enabled)
-                .putBoolean("dnd_sync", dnd)
-                .putBoolean(Config.FLUID_SYNC_KEY, fluidSync)
-                .putBoolean(Config.AMAP_FLUID_KEY, fluidSync)
-                .putBoolean(Config.FOCUS_FLUID_KEY, fluidSync)
-                .putBoolean(Config.CAMERA_KEY, camera)
-                .putBoolean(Config.BATTERY_KEY, battery)
-                .putBoolean(Config.MUSIC_KEY, music)
-                .putBoolean("any_package", anyPkg)
-                .putBoolean("root_fallback", root)
-                .putString("clock_pkgs", pkgs)
-                .apply();
-
+        int revision = ++alarmEditRevision;
         // 目标 prefs XML（SharedPreferences 格式）
         StringBuilder x = new StringBuilder();
         x.append("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n");
@@ -577,6 +568,7 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"").append(Config.FOCUS_FLUID_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.CAMERA_KEY).append("\" value=\"").append(camera).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.BATTERY_KEY).append("\" value=\"").append(battery).append("\" />\n");
+        x.append("    <string name=\"battery_generation\">BATTERY_GENERATION</string>\n");
         x.append("    <boolean name=\"").append(Config.MUSIC_KEY).append("\" value=\"").append(music).append("\" />\n");
         x.append("    <boolean name=\"any_package\" value=\"").append(anyPkg).append("\" />\n");
         x.append("    <boolean name=\"root_fallback\" value=\"").append(root).append("\" />\n");
@@ -586,9 +578,40 @@ public class ConfigActivity extends Activity {
         final String xml = x.toString();
 
         post("正在写入配置 …");
-        new Thread(new Runnable() {
+        CONFIG_WRITER.execute(new Runnable() {
             @Override
             public void run() {
+                String generation = uiPrefs.getString("battery_generation", "0");
+                if (uiPrefs.getBoolean(Config.BATTERY_KEY, true) != battery
+                        || uiPrefs.getBoolean("enabled", true) != enabled) {
+                    generation = java.util.UUID.randomUUID().toString();
+                }
+                String savedXml = xml.replace("BATTERY_GENERATION", generation);
+                if (!updateAlarm) {
+                    SuShell.Result current = SuShell.exec(
+                            "if [ -f '" + Config.ALARM_SYNC_FILE + "' ]; then cat '" + Config.ALARM_SYNC_FILE
+                            + "'; elif [ -f '" + HEALTH_CFG_XML + "' ]; then cat '" + HEALTH_CFG_XML
+                            + "'; else printf '%s' '" + (alarm ? "1" : "0") + "'; fi", 5L);
+                    if (!current.success) {
+                        post("无法读取闹钟设置，请确认已 Root：\n" + current.output);
+                        return;
+                    }
+                    Boolean actualAlarm = Config.readAlarmSetting(current.output);
+                    if (actualAlarm == null) {
+                        post("无法读取闹钟设置，请重试");
+                        return;
+                    }
+                    savedXml = savedXml.replace("name=\"alarm_sync\" value=\"" + alarm + "\"",
+                            "name=\"alarm_sync\" value=\"" + actualAlarm + "\"");
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (!isDestroyed() && !alarmEdited && alarmEditRevision == revision) {
+                                alarmSwitch.setCheckedImmediate(actualAlarm);
+                                uiPrefs.edit().putBoolean("alarm_sync", actualAlarm).apply();
+                            }
+                        }
+                    });
+                }
                 // ① 写入文件 + 修权限(heredoc 结束符必须独立成行)
                 String script =
                         "set -e\n"
@@ -596,7 +619,7 @@ public class ConfigActivity extends Activity {
                                 + "pending=$(mktemp '" + HEALTH_CFG_XML + ".XXXXXX')\n"
                                 + "trap 'rm -f \"$pending\"' EXIT\n"
                                 + "cat > \"$pending\" << 'OHEOF'\n"
-                                + xml
+                                + savedXml
                                 + "OHEOF\n"
                                 + "chown $(stat -c %u:%g /data/data/" + HEALTH_PKG + ") \"$pending\"\n"
                                 + "chmod 660 \"$pending\"\n"
@@ -634,17 +657,40 @@ public class ConfigActivity extends Activity {
                 SharedPreferences cameraPrefs = getSharedPreferences(CameraSettings.PREFS, MODE_PRIVATE);
                 boolean cameraEnabled = enabled && camera;
                 boolean cameraChanged = cameraPrefs.getBoolean("enabled", true) != cameraEnabled;
-                if (!cameraPrefs.edit().putBoolean("enabled", cameraEnabled).commit()) {
-                    post("相机开关保存失败，请重试");
+                boolean fluidChanged = cameraPrefs.getBoolean("fluid_enabled", true) != (enabled && fluidSync);
+                if (!cameraPrefs.edit().putBoolean("enabled", cameraEnabled)
+                        .putBoolean("fluid_enabled", enabled && fluidSync).commit()) {
+                    post("跨进程开关保存失败，请重试");
                     return;
                 }
-                if (cameraChanged) SuShell.exec("am force-stop com.android.camera", 20L);
+                Boolean savedCamera = CameraSettings.read(ConfigActivity.this, "enabled");
+                Boolean savedFluid = CameraSettings.read(ConfigActivity.this, "fluid_enabled");
+                if (!Boolean.valueOf(cameraEnabled).equals(savedCamera)
+                        || !Boolean.valueOf(enabled && fluidSync).equals(savedFluid)) {
+                    post("跨进程开关写入后校验失败，请重试");
+                    return;
+                }
+                boolean cameraStopped = !cameraChanged
+                        || SuShell.exec("am force-stop com.android.camera", 20L).success;
+                boolean mapsStopped = !fluidChanged || SuShell.exec(
+                        "am force-stop com.autonavi.minimap && am force-stop com.baidu.BaiduMap", 20L).success;
+                uiPrefs.edit().putBoolean("enabled", enabled).putBoolean("dnd_sync", dnd)
+                        .putBoolean(Config.FLUID_SYNC_KEY, fluidSync)
+                        .putBoolean(Config.AMAP_FLUID_KEY, fluidSync)
+                        .putBoolean(Config.FOCUS_FLUID_KEY, fluidSync)
+                        .putBoolean(Config.CAMERA_KEY, camera)
+                        .putBoolean(Config.BATTERY_KEY, battery)
+                        .putString("battery_generation", generation)
+                        .putBoolean(Config.MUSIC_KEY, music)
+                        .putBoolean("any_package", anyPkg).putBoolean("root_fallback", root)
+                        .putString("clock_pkgs", pkgs).apply();
                 // ② 重启健康 App(慢命令单独执行, 不影响写文件结果判定)
                 SuShell.Result r2 = SuShell.exec("am force-stop " + HEALTH_PKG, 20L);
-                post(r2.success ? "配置已写入，重新打开 OPPO 健康后生效"
+                post(!cameraStopped || !mapsStopped ? "配置已写入，请手动重启相机、地图和 OPPO 健康"
+                        : r2.success ? "配置已写入，重新打开 OPPO 健康后生效"
                         : "配置已写入。重启健康失败，请手动重新打开 OPPO 健康");
             }
-        }).start();
+        });
     }
 
     /* ---------------- 诊断: root 回读目标侧 ---------------- */
