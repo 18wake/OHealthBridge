@@ -233,14 +233,14 @@ object OafDexResolver {
         val startMs = System.currentTimeMillis()
         return try {
             DexKitBridge.create(apkPath).use { bridge ->
-                val endpointInfo = bridge.findClass {
+                val endpointInfoFound = bridge.findClass {
                     searchPackages("com.heytap.accessory")
                     matcher {
                         usingStrings("EndpointInfoParams{mApduSize=", "', mVendorId='", "', mProductId='")
                     }
-                }.singleOrNull()?.name ?: DEFAULT_ENDPOINT_INFO
+                }.singleOrNull()?.name
 
-                val sdpManager = bridge.findClass {
+                val sdpManagerFound = bridge.findClass {
                     searchPackages("com.heytap.accessory")
                     matcher {
                         usingStrings(
@@ -248,28 +248,34 @@ object OafDexResolver {
                             "[Capex] Received empty profileId list!"
                         )
                     }
-                }.singleOrNull()?.name ?: DEFAULT_SDP_MANAGER
+                }.singleOrNull()?.name
 
-                val capexProto = bridge.findClass {
+                val capexProtoFound = bridge.findClass {
                     searchPackages("com.heytap.accessory")
                     matcher {
                         usingStrings("Error while Parsing Capability Discovery Message params!")
                     }
-                }.singleOrNull()?.name ?: DEFAULT_CAPEX_PROTO
+                }.singleOrNull()?.name
 
-                val capexFullParams = bridge.findClass {
+                val capexFullParamsFound = bridge.findClass {
                     searchPackages("com.heytap.accessory")
                     matcher {
                         usingStrings("ServiceDiscoveryMessageParams{mAleRecords=", ", mNoOfRecords=")
                     }
-                }.singleOrNull()?.name ?: DEFAULT_CAPEX_FULL_PARAMS
+                }.singleOrNull()?.name
 
-                val capexUpdateParams = bridge.findClass {
+                val capexUpdateParamsFound = bridge.findClass {
                     searchPackages("com.heytap.accessory")
                     matcher {
                         usingStrings("ServiceDiscoveryUpdateParams{mAleRecords=", ", mNoOfRecords=")
                     }
-                }.singleOrNull()?.name ?: DEFAULT_CAPEX_UPDATE_PARAMS
+                }.singleOrNull()?.name
+
+                val endpointInfo = endpointInfoFound ?: DEFAULT_ENDPOINT_INFO
+                val sdpManager = sdpManagerFound ?: DEFAULT_SDP_MANAGER
+                val capexProto = capexProtoFound ?: DEFAULT_CAPEX_PROTO
+                val capexFullParams = capexFullParamsFound ?: DEFAULT_CAPEX_FULL_PARAMS
+                val capexUpdateParams = capexUpdateParamsFound ?: DEFAULT_CAPEX_UPDATE_PARAMS
 
                 val resolved = OafResolvedTargets(
                     endpointInfoClass = endpointInfo,
@@ -286,18 +292,23 @@ object OafDexResolver {
                         "endpoint=$endpointInfo, sdp=$sdpManager, proto=$capexProto, " +
                         "full=$capexFullParams, update=$capexUpdateParams"
                 )
-                // Only persist a fully resolved result. If any matcher missed, the value
-                // above is a hard-coded default (likely stale obfuscation names); caching it
-                // would pin the fallback forever instead of retrying on the next start.
-                val misses = listOf(
-                    endpointInfo to DEFAULT_ENDPOINT_INFO,
-                    sdpManager to DEFAULT_SDP_MANAGER,
-                    capexProto to DEFAULT_CAPEX_PROTO,
-                    capexFullParams to DEFAULT_CAPEX_FULL_PARAMS,
-                    capexUpdateParams to DEFAULT_CAPEX_UPDATE_PARAMS
-                ).count { (found, def) -> found == def }
-                if (misses > 0) {
-                    BridgeLog.i(TAG, "DexKit matched ${5 - misses}/5 OAF targets, not caching (defaults kept in memory)")
+                // Track which matchers genuinely returned a class. A successful match may
+                // legitimately carry the very name we keep as the default (the defaults were
+                // taken from a version where the obfuscation was exactly that), so comparing
+                // the resolved name against the default would report a hit as a miss.
+                val unmatched = listOf(
+                    "endpoint" to endpointInfoFound,
+                    "sdp" to sdpManagerFound,
+                    "proto" to capexProtoFound,
+                    "full" to capexFullParamsFound,
+                    "update" to capexUpdateParamsFound
+                ).filter { it.second == null }.map { it.first }
+                if (unmatched.isNotEmpty()) {
+                    BridgeLog.i(
+                        TAG,
+                        "DexKit matched ${5 - unmatched.size}/5 OAF targets, not caching " +
+                            "(unmatched=${unmatched.joinToString(",")}, defaults kept in memory)"
+                    )
                 } else if (cacheFile != null) {
                     saveToCache(cacheFile, fingerprint, resolved)
                 }
