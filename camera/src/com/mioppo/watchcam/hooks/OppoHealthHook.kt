@@ -315,22 +315,41 @@ object OppoHealthHook {
             if (records.isEmpty()) return
 
             val toAdd = ArrayList<Any>()
+            var alreadyHasCamera = false
             for (rec in records) {
                 val recCls = rec.javaClass
                 val recFields = recCls.declaredFields.filter { !Modifier.isStatic(it.modifiers) }
                 val agentsField = recFields.firstOrNull { List::class.java.isAssignableFrom(it.type) }
                     ?.apply { isAccessible = true } ?: continue
+                // 动态注册的记录 appName 常为纯数字（如 "65535"），不能只按包含 '.' 匹配：
+                // 优先取含 '.' 的包名字段，否则回退到字段 "a"（protocol.b$a / c$a 的 appName）或首个 String 字段。
                 val appNameField = recFields.firstOrNull { f ->
                     if (f.type != String::class.java) return@firstOrNull false
                     f.isAccessible = true
                     val v = f.get(rec) as? String
                     v != null && v.contains('.')
-                } ?: continue
+                } ?: recFields.firstOrNull { f ->
+                    f.type == String::class.java && f.name == "a"
+                }?.apply { isAccessible = true } ?: recFields.firstOrNull { f ->
+                    f.type == String::class.java
+                }?.apply { isAccessible = true } ?: continue
 
-                val appName = appNameField.get(rec) as? String ?: continue
-                if (appName == "com.oplus.camera" || appName == "com.oppo.camera") continue
-
+                val appName = appNameField.get(rec) as? String ?: ""
                 val agents = agentsField.get(rec) as? MutableList<Any> ?: continue
+                if (appName == "com.oplus.camera" || appName == "com.oppo.camera") {
+                    if (agents.any { ag ->
+                        ag.javaClass.declaredFields.any { f ->
+                            !Modifier.isStatic(f.modifiers) && f.type == String::class.java && runCatching {
+                                f.isAccessible = true
+                                f.get(ag) == "app:camera.helper.provider"
+                            }.getOrDefault(false)
+                        }
+                    }) {
+                        alreadyHasCamera = true
+                    }
+                    continue
+                }
+
                 val camAgents = ArrayList<Any>()
                 val iter = agents.iterator()
                 while (iter.hasNext()) {
@@ -362,10 +381,18 @@ object OppoHealthHook {
                 records.addAll(toAdd)
                 countField?.setInt(paramsObj, records.size)
                 BridgeLog.diag(TAG, "CapEx exposed app:camera.helper.provider as com.oplus.camera (records=${records.size})")
+            } else if (alreadyHasCamera) {
+                BridgeLog.diag(TAG, "CapEx already contains com.oplus.camera camera record (records=${records.size})")
             } else {
                 // 没有可拆分的相机记录：说明 SDP 库里当前没有 app:camera.helper.provider。
-                // 手表端将看不到相机能力（不发起连接），需对比是否刚执行过注册。
-                BridgeLog.diag(TAG, "CapEx broadcast WITHOUT camera record (records=${records.size}); " +
+                // 手表端将看不到相机能力（不发起连接），打印当前记录概要便于对比排查。
+                val summary = records.joinToString("; ") { rec ->
+                    val name = runCatching {
+                        rec.javaClass.getDeclaredField("a").apply { isAccessible = true }.get(rec)
+                    }.getOrNull() ?: rec.toString()
+                    name.toString()
+                }
+                BridgeLog.diag(TAG, "CapEx broadcast WITHOUT camera record (records=${records.size}, apps=[$summary]); " +
                     "watch will not see camera capability")
             }
         } catch (t: Throwable) {
@@ -426,6 +453,9 @@ object OppoHealthHook {
             val alreadyDone = instance != null && instance === lastRegisteredServiceInstance
             if (!alreadyDone) {
                 try {
+                    // 服务重建重新注册前先清空旧缓存，避免残留过期的 agentId / desc。
+                    cameraAgentIds.clear()
+                    cameraServiceDesc = null
                     val xmlBytes = CAMERA_PROVIDER_XML.toByteArray(StandardCharsets.UTF_8)
                     val ok = registerDynamic.invoke(null, CAMERA_PROVIDER_PACKAGE, xmlBytes)
                     if (instance != null) {
@@ -686,6 +716,12 @@ object OppoHealthHook {
                             val socketObj = chain.thisObject
                             val ctx = appContext
                             if (socketObj != null && ctx != null) {
+                                // 若本次连接更换了 BaseSocket 实例，丢弃旧 session，避免闭包继续向死 socket 写控制包。
+                                if (activeCameraSocket != null && activeCameraSocket !== socketObj) {
+                                    BridgeLog.diag(TAG, "New camera BaseSocket detected, replacing stale session")
+                                    activeSession?.stop(closePhoneCamera = false, releaseOaf = false)
+                                    activeSession = null
+                                }
                                 activeCameraSocket = socketObj
                                 val sendMethod = baseSocketClass.getMethod(
                                     "sendUncompressed",
@@ -696,16 +732,18 @@ object OppoHealthHook {
                                     context = ctx,
                                     hostClassLoader = cl,
                                     sendControlBytes = { outCh, bytes ->
+                                        val targetSock = activeCameraSocket ?: socketObj
                                         try {
-                                            sendMethod.invoke(socketObj, outCh, bytes)
+                                            sendMethod.invoke(targetSock, outCh, bytes)
                                         } catch (t: Throwable) {
                                             BridgeLog.e(TAG, "sendUncompressed failed: ${t.message}")
                                         }
                                     },
                                     openOafStream = { pipeIn: ParcelFileDescriptor.AutoCloseInputStream ->
                                         val agent = lastCameraAgent
+                                        val targetSock = activeCameraSocket ?: socketObj
                                         val peer = lastCameraPeer ?: try {
-                                            baseSocketClass.getMethod("getConnectedPeerAgent").invoke(socketObj)
+                                            baseSocketClass.getMethod("getConnectedPeerAgent").invoke(targetSock)
                                         } catch (_: Throwable) {
                                             null
                                         }
@@ -720,6 +758,38 @@ object OppoHealthHook {
                                         } else {
                                             BridgeLog.e(TAG, "Cannot start StreamTransfer: agent=$agent peer=$peer")
                                         }
+                                    },
+                                    cleanupOaf = {
+                                        // 调用 OAF 官方清理：BaseJobAgent.cleanup()
+                                        // 内部依次 cleanupConnections / cleanupAgent /
+                                        // unregisterAgentCallback / unregisterAgent。
+                                        // 需通过 activeStreamAgentId 让 getLocalAgentId() 返回相机 agentId，
+                                        // 并沿父类链查找 cleanup()（兼容 protected / package-private）。
+                                        val agent = lastCameraAgent
+                                        val peer = lastCameraPeer
+                                        if (agent != null) {
+                                            val camAgentId = resolveCameraAgentId(cl, peer)
+                                            activeStreamAgentId.set(camAgentId)
+                                            val ok = try {
+                                                val cleanupMethod = findMethodInHierarchy(agent.javaClass, "cleanup")
+                                                    ?: throw NoSuchMethodException("cleanup() not found in ${agent.javaClass.name}")
+                                                cleanupMethod.invoke(agent)
+                                                true
+                                            } catch (t: Throwable) {
+                                                BridgeLog.e(TAG, "BaseJobAgent.cleanup failed: ${t.message}", t)
+                                                false
+                                            } finally {
+                                                activeStreamAgentId.remove()
+                                            }
+                                            BridgeLog.i(TAG, "OAF cleanup invoked (ok=$ok, agentId=$camAgentId) for camera session")
+                                        } else {
+                                            BridgeLog.diag(TAG, "OAF cleanup skipped: lastCameraAgent is null")
+                                        }
+                                        lastCameraAgent = null
+                                        lastCameraPeer = null
+                                        cameraSessionActive = false
+                                        activeCameraSocket = null
+                                        activeSession = null
                                     }
                                 ).also { activeSession = it }
                                 session.onWatchControlPacket(chId, data)
@@ -742,7 +812,7 @@ object OppoHealthHook {
                     BridgeLog.i(TAG, "Camera BaseSocket disconnected, stopping session")
                     cameraSessionActive = false
                     activeCameraSocket = null
-                    activeSession?.stop(closePhoneCamera = true)
+                    activeSession?.stop(closePhoneCamera = true, releaseOaf = true)
                     activeSession = null
                 }
                 res
@@ -750,5 +820,18 @@ object OppoHealthHook {
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "OAF BaseSocket hook failed: ${t.message}", t)
         }
+    }
+
+    private fun findMethodInHierarchy(startCls: Class<*>, name: String, vararg paramTypes: Class<*>): Method? {
+        var c: Class<*>? = startCls
+        while (c != null && c != Any::class.java) {
+            val cur = c
+            val m = runCatching {
+                cur.getDeclaredMethod(name, *paramTypes).apply { isAccessible = true }
+            }.getOrNull()
+            if (m != null) return m
+            c = cur.superclass
+        }
+        return null
     }
 }

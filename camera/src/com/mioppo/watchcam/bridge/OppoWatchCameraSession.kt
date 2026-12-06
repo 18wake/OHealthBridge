@@ -13,16 +13,22 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Coordinates an active OPPO Watch <-> Xiaomi Camera preview session inside OPPO Health's process.
  *
- * 拍照助手的拍照/录像/模式同步逻辑跟随 MiCamOppoWatchBridge 上游实现；
- * 退出相机时“拍照助手停在最后一帧”的行为按 OHealthBridge 的既有修复保留：
- *   - 手机相机侧自行断开时只向手表回报“未就绪”，不再主动广播关闭小米相机；
- *   - 会话拆除走 closePhoneCamera = false 的静默路径，避免把手表端直接踢出助手。
+ * 拍照助手的拍照/录像/模式同步逻辑跟随 MiCamOppoWatchBridge 上游实现。
+ *
+ * 退出语义（按需求）：手机相机退出时，要让手表也认为相机已退出。
+ * 做法参考 OPPO 相机官方实现 BaseJobAgent.cleanup()：
+ *   cleanupConnections(true) -> cleanupAgent(localAgentId)
+ *   -> unregisterAgentCallback() -> unregisterAgent()
+ * 只有做完这些，OAF 层才会释放连接，否则手表下次建连会收到
+ * CONNECTION_ALREADY_EXIST(10005)，重试 2 次后彻底失败。
  */
 class OppoWatchCameraSession(
     private val context: Context,
     private val hostClassLoader: ClassLoader,
     private val sendControlBytes: (channelId: Int, data: ByteArray) -> Unit,
-    private val openOafStream: (inputStream: ParcelFileDescriptor.AutoCloseInputStream) -> Unit
+    private val openOafStream: (inputStream: ParcelFileDescriptor.AutoCloseInputStream) -> Unit,
+    /** 调用 OAF 层 BaseJobAgent.cleanup()，释放连接与 agent 注册。 */
+    private val cleanupOaf: () -> Unit = {}
 ) {
     companion object {
         private const val TAG = "MiOppoBridge-Session"
@@ -113,7 +119,8 @@ class OppoWatchCameraSession(
 
     @Synchronized
     private fun startPreviewBridge(cfg: WatchAgentProtocol.WatchConnectPreview) {
-        stop(closePhoneCamera = false)
+        // 仅清理旧编码器/RCS，绝不能在此处释放当前活跃的 OAF 连接。
+        stop(closePhoneCamera = false, releaseOaf = false)
         lastConnectConfig = cfg
         currentWatchMode = "common"
         isRecording = false
@@ -165,11 +172,15 @@ class OppoWatchCameraSession(
             }
             override fun onCameraDisconnected() {
                 if (sessionGen.get() == gen) {
-                    // 手机相机自己退出/断开：只回报未就绪，静默拆除会话。
-                    // closePhoneCamera = false 让手表端停在最后一帧，而不是被强行退出助手。
+                    // 手机相机已退出：让手表也认为相机退出了。
+                    //
+                    // 先发一次“未就绪”，再走 closePhoneCamera=true 的完整拆除（包含 cleanupOaf），
+                    // 这样 OAF 层会释放连接，手表可以再次正常打开相机助手。
+                    // 之前为了“停在最后一帧”走的是 closePhoneCamera=false，
+                    // 导致 OAF 残留连接，手表下次建连撞 CONNECTION_ALREADY_EXIST(10005)。
                     sendCameraReady(false)
                     Thread({
-                        if (sessionGen.get() == gen) stop(closePhoneCamera = false)
+                        if (sessionGen.get() == gen) stop(closePhoneCamera = true)
                     }, "MiOppoCameraClosed").start()
                 }
             }
@@ -298,7 +309,7 @@ class OppoWatchCameraSession(
     }
 
     @Synchronized
-    fun stop(closePhoneCamera: Boolean = false) {
+    fun stop(closePhoneCamera: Boolean = false, releaseOaf: Boolean = closePhoneCamera) {
         sessionGen.incrementAndGet()
         cameraReady = false
         isRecording = false
@@ -323,8 +334,15 @@ class OppoWatchCameraSession(
                 BridgeLog.e(TAG, "Failed to send ACTION_CLOSE_CAMERA: ${t.message}")
             }
         }
-        if (hadRcs) {
-            BridgeLog.i(TAG, "Session stopped (closePhoneCamera=$closePhoneCamera)")
+        if (releaseOaf) {
+            // 关键：释放 OAF 层会话。
+            // 不做这个，OAF 里会残留“连接仍存在”的状态，手表下次建连会收到
+            // CONNECTION_ALREADY_EXIST(10005)，重试 2 次后放弃，表现为“相机助手打不开”。
+            runCatching { cleanupOaf() }
+                .onFailure { BridgeLog.e(TAG, "cleanupOaf failed: ${it.message}", it) }
+        }
+        if (hadRcs || releaseOaf) {
+            BridgeLog.i(TAG, "Session stopped (closePhoneCamera=$closePhoneCamera, releaseOaf=$releaseOaf)")
         }
     }
 
