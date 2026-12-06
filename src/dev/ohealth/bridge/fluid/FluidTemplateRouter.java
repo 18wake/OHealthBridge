@@ -637,6 +637,8 @@ final class FluidTemplateRouter {
                 || "com.taobao.taobao".equals(pkg)
                 || all.contains("快递") || all.contains("揽收") || all.contains("驿站")
                 || all.contains("签收") || all.contains("运单") || all.contains("快件"));
+        final boolean isMeituanDelivery = ("com.sankuai.meituan".equals(pkg)
+                || "com.sankuai.meituan.takeoutnew".equals(pkg)) && !isExpress;
 
         final String[] nodes = isExpress
                 ? new String[]{"揽收", "运输", "派送"}
@@ -644,7 +646,11 @@ final class FluidTemplateRouter {
 
         final String focusTitle = (focus != null && !focus.title.isEmpty()) ? focus.title.trim() : "";
         final String focusIsland = focus != null ? focus.islandText.trim() : "";
-        final String statusAll = focusTitle + " " + focusIsland + " " + all;
+        final String meituanDesc1 = (isMeituanDelivery && focus != null && !focus.desc1.isEmpty())
+                ? focus.desc1.trim() : "";
+        final String statusAll = focusTitle
+                + (meituanDesc1.isEmpty() ? "" : (" " + meituanDesc1))
+                + " " + focusIsland + " " + all;
 
         final int step;
         final int percent;
@@ -680,8 +686,6 @@ final class FluidTemplateRouter {
         final boolean isTaobaoFlash = "me.ele".equals(pkg)
                 && focus != null && focus.progressColor == 0xFFFF6200;
         final boolean isJdDelivery = "com.jingdong.app.mall".equals(pkg) && !isExpress;
-        final boolean isMeituanDelivery = ("com.sankuai.meituan".equals(pkg)
-                || "com.sankuai.meituan.takeoutnew".equals(pkg)) && !isExpress;
         final boolean useCustomTakeoutStyle = isTaobaoFlash || isJdDelivery || isMeituanDelivery;
         final int accentColor;
         final int gradStart;
@@ -719,9 +723,14 @@ final class FluidTemplateRouter {
         final String etaMin = extractFirstGroup(ETA_MIN_PATTERN, statusAll, "");
         final String etaClock = extractFirstGroup(ETA_CLOCK_PATTERN, statusAll, "");
         final String dist = distanceText(title, body);
-        // 优先跟随 miui.focus.param 的 title（如「预计5分钟后接单」「骑手已到店」「取货中」「配送中」）
-        final String mainText = !focusTitle.isEmpty() ? focusTitle
-                : (title.isEmpty() ? stageTag : title);
+        final boolean useMeituanDesc1Title = !meituanDesc1.isEmpty()
+                && !meituanDesc1.contains("用餐愉快")
+                && !(focus.progress >= 100 && !focusTitle.isEmpty() && !focusTitle.contains("预计"));
+        // 美团外卖优先用 desc1 作为大卡标题（如「商家已接单」「校外骑手正赶往商家」「校内骑手正在送货」）；
+        // 其余应用及美团送达完成态仍沿用 focusTitle。
+        final String mainText = useMeituanDesc1Title ? meituanDesc1
+                : (!focusTitle.isEmpty() ? focusTitle
+                : (title.isEmpty() ? stageTag : title));
         final String focusContent = (focus != null && !focus.content.isEmpty()) ? focus.content.trim() : "";
         final String focusSub = (focus != null && !focus.subContent.isEmpty()) ? focus.subContent.trim() : "";
         final String subText;
