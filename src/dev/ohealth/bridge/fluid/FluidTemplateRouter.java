@@ -303,6 +303,8 @@ final class FluidTemplateRouter {
         spec.addText("B", leftArc, 0xFFFFFFFF, 0);
         if (!rightArc.isEmpty() && !rightArc.equals(leftArc)) {
             spec.addText("B0", rightArc, 0xFFFFD166, 0);
+            spec.indicatorRightText = rightArc;
+            spec.indicatorRightColor = 0xFFFFD166;
         }
 
         final byte[] icon = appIcon != null ? appIcon : drawBadgePng("行", 0xFF0088FF, 120);

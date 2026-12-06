@@ -33,32 +33,55 @@ final class FluidNotificationContent {
     }
 
     static String[] text(Notification n, HyperOsFocusParser.FocusData focus) {
+        if (focus != null && focus.hasText()) {
+            final String fTitle = !focus.title.isEmpty() ? focus.title
+                    : (!focus.highlightTitle.isEmpty() ? focus.highlightTitle
+                    : (!focus.rvTexts.isEmpty() ? focus.rvTexts.get(0) : ""));
+            final StringBuilder fBody = new StringBuilder();
+            appendUnique(fBody, focus.content);
+            appendUnique(fBody, focus.subContent);
+            if (!focus.highlightTitle.isEmpty() && !focus.highlightTitle.equals(fTitle)) {
+                appendUnique(fBody, focus.highlightTitle);
+            }
+            appendUnique(fBody, focus.highlightContent);
+            for (String t : focus.rvTexts) {
+                if (t != null && !t.equals(fTitle)) {
+                    appendUnique(fBody, t);
+                }
+            }
+            return new String[]{fTitle, fBody.toString()};
+        }
         Bundle b = n.extras;
         Set<String> parts = new LinkedHashSet<>();
         String title = "";
-        if (focus != null) {
-            title = focus.title;
-            add(parts, focus.content);
-            add(parts, focus.subContent);
-            add(parts, focus.highlightTitle);
-            add(parts, focus.highlightContent);
-            for (String item : focus.rvTexts) {
-                add(parts, item);
-            }
-        }
         if (b != null) {
+            title = AmapFluidBridge.clean(b.getCharSequence(Notification.EXTRA_TITLE));
             if (title.isEmpty()) {
-                title = AmapFluidBridge.clean(b.getCharSequence(Notification.EXTRA_TITLE));
+                title = AmapFluidBridge.clean(b.getCharSequence(Notification.EXTRA_TITLE_BIG));
             }
             add(parts, b.getCharSequence(Notification.EXTRA_TEXT));
             add(parts, b.getCharSequence(Notification.EXTRA_BIG_TEXT));
             add(parts, b.getCharSequence(Notification.EXTRA_SUB_TEXT));
+            add(parts, b.getCharSequence(Notification.EXTRA_INFO_TEXT));
+            add(parts, b.getCharSequence(Notification.EXTRA_SUMMARY_TEXT));
         }
+        add(parts, n.tickerText);
         if (title.isEmpty() && !parts.isEmpty()) {
             title = parts.iterator().next();
         }
         parts.remove(title);
         return new String[]{title, String.join(" · ", parts)};
+    }
+
+    private static void appendUnique(StringBuilder sb, String raw) {
+        final String value = AmapFluidBridge.clean(raw);
+        if (value.isEmpty() || sb.indexOf(value) >= 0) {
+            return;
+        }
+        if (sb.length() > 0) {
+            sb.append("  ");
+        }
+        sb.append(value.length() > 200 ? value.substring(0, 200) : value);
     }
 
     private static void add(Set<String> parts, CharSequence text) {
@@ -70,14 +93,32 @@ final class FluidNotificationContent {
 
     static void enrichFromFocusRemoteViews(StatusBarNotification sbn, HyperOsFocusParser.FocusData data,
                                           Context context) {
-        if (context == null) {
+        if (context == null || sbn == null || sbn.getNotification() == null || data == null) {
             return;
         }
         Bundle extras = sbn.getNotification().extras;
+        if (extras == null) {
+            return;
+        }
         for (String key : HyperOsFocusParser.FOCUS_RV_KEYS) {
             Object value = extras.getParcelable(key);
             if (value instanceof RemoteViews && readRemoteViews(context, sbn.getPackageName(),
                     (RemoteViews) value, data)) {
+                if (!data.rvTexts.isEmpty()) {
+                    if (data.title.isEmpty()) {
+                        data.title = data.rvTexts.get(0);
+                    }
+                    if (data.content.isEmpty() && data.rvTexts.size() > 1) {
+                        data.content = data.rvTexts.get(1);
+                    }
+                    if (data.subContent.isEmpty() && data.rvTexts.size() > 2) {
+                        final StringBuilder sb = new StringBuilder();
+                        for (int i = 2; i < data.rvTexts.size(); i++) {
+                            appendUnique(sb, data.rvTexts.get(i));
+                        }
+                        data.subContent = sb.toString();
+                    }
+                }
                 return;
             }
         }
@@ -99,13 +140,19 @@ final class FluidNotificationContent {
 
     private static boolean readRemoteViews(Context context, String pkg, RemoteViews views,
                                            HyperOsFocusParser.FocusData data) {
-        if (views == null || !pkg.equals(views.getPackage())) {
+        if (views == null) {
             return false;
+        }
+        String rvPkg = views.getPackage();
+        if (rvPkg == null || rvPkg.isEmpty()) {
+            rvPkg = pkg;
         }
         try {
             Context pkgCtx = context;
             try {
-                pkgCtx = context.createPackageContext(pkg, Context.CONTEXT_IGNORE_SECURITY);
+                if (rvPkg != null && !rvPkg.isEmpty()) {
+                    pkgCtx = context.createPackageContext(rvPkg, Context.CONTEXT_IGNORE_SECURITY);
+                }
             } catch (Throwable ignored) {
             }
             readViews(views.apply(pkgCtx, new FrameLayout(pkgCtx)), data, 0);

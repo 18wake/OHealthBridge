@@ -601,7 +601,7 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"any_package\" value=\"").append(anyPkg).append("\" />\n");
         x.append("    <boolean name=\"root_fallback\" value=\"").append(root).append("\" />\n");
         x.append("    <string name=\"brand_mode\">auto</string>\n");
-        x.append("    <string name=\"clock_pkgs\">").append(pkgs.replace("&", "&amp;").replace("<", "&lt;")).append("</string>\n");
+        x.append("    <string name=\"clock_pkgs\">").append(pkgs.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")).append("</string>\n");
         x.append("</map>\n");
         final String xml = x.toString();
 
@@ -698,25 +698,30 @@ public class ConfigActivity extends Activity {
                 boolean remoteWritten = RemoteSettings.writeFlags(
                         cameraEnabled, fluidEnabled, audioBridgeEnabled, effectiveAudioPreferPhone);
 
-                // 无论远端是否可用都同步本地镜像，供界面回显。
-                // 注意 cameraPrefs 属于模块自身，hooked 进程读不到，仅作 UI 侧记录。
-                cameraPrefs.edit().putBoolean("enabled", cameraEnabled)
-                        .putBoolean("fluid_enabled", fluidEnabled)
-                        .putBoolean("audio_bridge_enabled", audioBridgeEnabled)
-                        .putBoolean("audio_prefer_phone_enabled", effectiveAudioPreferPhone)
-                        .apply();
-
-                if (!remoteWritten) {
-                    // 回退：旧版自定义 Provider。目标进程仍解析不到 authority 时，
-                    // hooked 侧的 fail-open 会保证默认启用，不会静默关掉相关功能。
-                    post("远端设置不可用，已退回本地保存；跨进程功能将按默认（启用）运行");
-                }
                 boolean cameraStopped = !cameraChanged
                         || SuShell.exec("am force-stop com.android.camera", 20L).success;
                 boolean mapsStopped = !fluidChanged || SuShell.exec(
                         "am force-stop com.autonavi.minimap && am force-stop com.baidu.BaiduMap", 20L).success;
-                boolean audioStopped = !audioChanged
-                        || SuShell.exec("am force-stop com.android.incallui", 20L).success;
+                boolean audioStopped = !audioChanged || SuShell.exec(
+                        "am force-stop com.android.incallui && (pkill -x com.android.incallui 2>/dev/null || true)",
+                        20L).success;
+
+                // 无论远端是否可用都同步本地镜像，供界面回显；
+                // 但只有当对应宿主强停成功（或无需强停）时才更新 cameraPrefs，
+                // 避免某次强停失败后下次保存误判为“未变化”而跳过重试。
+                SharedPreferences.Editor camEditor = cameraPrefs.edit();
+                if (cameraStopped) {
+                    camEditor.putBoolean("enabled", cameraEnabled);
+                }
+                if (mapsStopped) {
+                    camEditor.putBoolean("fluid_enabled", fluidEnabled);
+                }
+                if (audioStopped) {
+                    camEditor.putBoolean("audio_bridge_enabled", audioBridgeEnabled);
+                    camEditor.putBoolean("audio_prefer_phone_enabled", effectiveAudioPreferPhone);
+                }
+                camEditor.apply();
+
                 uiPrefs.edit().putBoolean("enabled", enabled).putBoolean("dnd_sync", dnd)
                         .putBoolean(Config.FLUID_SYNC_KEY, fluidSync)
                         .putBoolean(Config.AMAP_FLUID_KEY, fluidSync)
@@ -730,9 +735,13 @@ public class ConfigActivity extends Activity {
                         .putBoolean("any_package", anyPkg).putBoolean("root_fallback", root)
                         .putString("clock_pkgs", pkgs).apply();
                 clearModuleCache();
-                post(!cameraStopped || !mapsStopped || !audioStopped
+                String msg = (!cameraStopped || !mapsStopped || !audioStopped)
                         ? "配置已保存并清除缓存，请到系统设置中重启相关应用及 OPPO 健康后生效"
-                        : "配置已保存并清除缓存，请到系统设置中重启 OPPO 健康后生效");
+                        : "配置已保存并清除缓存，请到系统设置中重启 OPPO 健康后生效";
+                if (!remoteWritten) {
+                    msg += "\n注意：远端设置不可用，跨进程功能将按默认（启用）运行";
+                }
+                post(msg);
             }
         });
     }
