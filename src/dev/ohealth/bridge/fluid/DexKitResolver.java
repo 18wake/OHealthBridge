@@ -63,6 +63,26 @@ final class DexKitResolver {
         }
         sLibAttempted = true;
         try {
+            io.github.libxposed.api.XposedInterface xp = Xp.getInterface();
+            if (xp != null) {
+                ApplicationInfo modInfo = xp.getModuleApplicationInfo();
+                if (modInfo != null && modInfo.nativeLibraryDir != null) {
+                    java.io.File so = new java.io.File(modInfo.nativeLibraryDir, "libdexkit.so");
+                    if (so.isFile()) {
+                        try {
+                            System.load(so.getAbsolutePath());
+                            sLibLoaded = true;
+                            Xp.log(TAG, "[DEXKIT] loaded " + so.getAbsolutePath());
+                            return true;
+                        } catch (Throwable t) {
+                            Xp.log(TAG, "[DEXKIT] System.load failed: " + t);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
             System.loadLibrary("dexkit");
             sLibLoaded = true;
             Xp.log(TAG, "[DEXKIT] libdexkit.so loaded");

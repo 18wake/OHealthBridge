@@ -17,6 +17,10 @@ public final class CameraSettingsProvider extends ContentProvider {
                 .getBoolean("enabled", true));
         result.putBoolean("fluid_enabled", getContext().getSharedPreferences(CameraSettings.PREFS, 0)
                 .getBoolean("fluid_enabled", true));
+        result.putBoolean("audio_bridge_enabled", getContext().getSharedPreferences(CameraSettings.PREFS, 0)
+                .getBoolean("audio_bridge_enabled", true));
+        result.putBoolean("audio_prefer_phone_enabled", getContext().getSharedPreferences(CameraSettings.PREFS, 0)
+                .getBoolean("audio_prefer_phone_enabled", true));
         return result;
     }
 

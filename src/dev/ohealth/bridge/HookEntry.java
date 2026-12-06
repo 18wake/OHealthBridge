@@ -13,6 +13,9 @@ import java.lang.reflect.Method;
 
 import dev.ohealth.bridge.alarm.AlarmBridge;
 import dev.ohealth.bridge.alarm.AlarmSettingsPage;
+import dev.ohealth.bridge.audio.AudioBridgeConstants;
+import dev.ohealth.bridge.audio.OppoHealthAudioHooks;
+import dev.ohealth.bridge.audio.XiaomiInCallHooks;
 import dev.ohealth.bridge.clock.ClockLink;
 import dev.ohealth.bridge.dnd.DndBridge;
 import dev.ohealth.bridge.dnd.DndSync;
@@ -137,6 +140,17 @@ public class HookEntry extends XposedModule {
                 });
                 return;
             }
+            if (AudioBridgeConstants.PKG_XIAOMI_INCALLUI.equals(pkg)) {
+                synchronized (HookEntry.class) {
+                    if (sInstalled || !"ready".equals(phase)) {
+                        return;
+                    }
+                    sInstalled = true;
+                }
+                Xp.setAppClassLoader(cl);
+                installAudioWhenEnabled(cl);
+                return;
+            }
             if (!TARGET_PKG.equals(pkg)) {
                 return;
             }
@@ -169,6 +183,10 @@ public class HookEntry extends XposedModule {
             if (Config.get().musicControl) {
                 dev.ohealth.bridge.music.MusicControl.install(this, cl, appInfo);
             }
+            if (Config.get().audioBridge) {
+                OppoHealthAudioHooks.install(this, cl, appInfo);
+            }
+            Diag.record("audio_bridge_enabled", String.valueOf(Config.get().audioBridge));
             installUiGateHooks();
             // v2.14: DND 类一律延迟到 Application.onCreate 之后安装, 早期绝不触碰
             // DoNotDisturbManager / DoNotDisturbRepository (见 hookAppAnchor / onAppReady)
@@ -202,6 +220,21 @@ public class HookEntry extends XposedModule {
                         Context context = (Context) chain.getArg(0);
                         if (context != null && dev.ohealth.bridge.ui.CameraSettings.isFluidEnabled(HookEntry.this, context)) {
                             install.run();
+                        }
+                        return result;
+                    }
+                });
+    }
+
+    private void installAudioWhenEnabled(final ClassLoader cl) {
+        Xp.hookMethod(Application.class, "attachBaseContext", new Class<?>[]{Context.class},
+                new Xp.MethodHook() {
+                    @Override protected Object after(XposedInterface.Chain chain, Object result) {
+                        Context context = (Context) chain.getArg(0);
+                        if (context != null && dev.ohealth.bridge.ui.CameraSettings.isAudioBridgeEnabled(HookEntry.this, context)) {
+                            boolean preferPhone = dev.ohealth.bridge.ui.CameraSettings.isAudioPreferPhoneEnabled(
+                                    HookEntry.this, context);
+                            XiaomiInCallHooks.install(HookEntry.this, cl, preferPhone);
                         }
                         return result;
                     }

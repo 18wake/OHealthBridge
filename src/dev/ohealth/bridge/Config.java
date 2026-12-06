@@ -33,6 +33,8 @@ public class Config {
     public static final String CAMERA_KEY = "camera_sync";
     public static final String BATTERY_KEY = "battery_reminder";
     public static final String MUSIC_KEY = "music_control";
+    public static final String AUDIO_BRIDGE_KEY = "audio_bridge";
+    public static final String AUDIO_PREFER_PHONE_KEY = "audio_prefer_phone";
 
     public final boolean enabled;
     public final boolean dndSync;
@@ -42,6 +44,8 @@ public class Config {
     public final boolean batteryReminder;
     public final String batteryGeneration;
     public final boolean musicControl;
+    public final boolean audioBridge;
+    public final boolean audioPreferPhone;
     /** true: 只按 notification.category==alarm 识别, 不校验包名(最通用) */
     public final boolean anyPackage;
     /** 勿扰写权限未授予时, 用 root 执行 cmd notification set_dnd 兜底 */
@@ -60,7 +64,8 @@ public class Config {
     private Config(boolean enabled, boolean dnd, boolean alarm, boolean anyPkg, boolean root,
                    boolean strict, boolean dndAllProc, String mode, java.util.List<String> pkgs,
                    boolean fluidSync, boolean cameraSync,
-                   boolean batteryReminder, boolean musicControl, String batteryGeneration) {
+                   boolean batteryReminder, boolean musicControl, String batteryGeneration,
+                   boolean audioBridge, boolean audioPreferPhone) {
         this.enabled = enabled;
         this.dndSync = dnd;
         this.alarmSync = alarm;
@@ -69,6 +74,8 @@ public class Config {
         this.batteryReminder = batteryReminder;
         this.batteryGeneration = batteryGeneration;
         this.musicControl = musicControl;
+        this.audioBridge = audioBridge;
+        this.audioPreferPhone = audioPreferPhone;
         this.anyPackage = anyPkg;
         this.rootFallback = root;
         this.strictRinging = strict;
@@ -149,7 +156,8 @@ public class Config {
         boolean enabled = true, dnd = true, alarm = true, anyPkg = true, root = true,
                 strict = true, dndAllProc = false;
         boolean fluidSync = defaultAmapFluidSync();
-        boolean cameraSync = true, batteryReminder = true, musicControl = true;
+        boolean cameraSync = true, batteryReminder = true, musicControl = true,
+                audioBridge = true, audioPreferPhone = true;
         String batteryGeneration = "0";
         String mode = "auto", pkgs = DEFAULT_CLOCK_PKGS;
 
@@ -173,6 +181,8 @@ public class Config {
                 batteryReminder = parseBool(xml, BATTERY_KEY, true);
                 batteryGeneration = parseString(xml, "battery_generation", "0");
                 musicControl = parseBool(xml, MUSIC_KEY, true);
+                audioBridge = parseBool(xml, AUDIO_BRIDGE_KEY, true);
+                audioPreferPhone = audioBridge && parseBool(xml, AUDIO_PREFER_PHONE_KEY, true);
                 anyPkg = parseBool(xml, "any_package", anyPkg);
                 root = parseBool(xml, "root_fallback", root);
                 strict = parseBool(xml, "strict_ringing", strict);
@@ -185,7 +195,7 @@ public class Config {
 
         return new Config(enabled, dnd, alarm, anyPkg, root, strict, dndAllProc,
                 mode, parsePkgs(pkgs), fluidSync, cameraSync,
-                batteryReminder, musicControl, batteryGeneration);
+                batteryReminder, musicControl, batteryGeneration, audioBridge, audioPreferPhone);
     }
 
     static boolean readFluidSync(String xml, boolean amapDefault) {
