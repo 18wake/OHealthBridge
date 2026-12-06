@@ -103,9 +103,14 @@ final class FluidNotificationContent {
             return false;
         }
         try {
-            readViews(views.apply(context, new FrameLayout(context)), data, 0);
+            Context pkgCtx = context;
+            try {
+                pkgCtx = context.createPackageContext(pkg, Context.CONTEXT_IGNORE_SECURITY);
+            } catch (Throwable ignored) {
+            }
+            readViews(views.apply(pkgCtx, new FrameLayout(pkgCtx)), data, 0);
             return data.hasText() || data.hasProgress() || data.mainIconPng != null;
-        } catch (RuntimeException ignored) {
+        } catch (Throwable ignored) {
             return false;
         }
     }

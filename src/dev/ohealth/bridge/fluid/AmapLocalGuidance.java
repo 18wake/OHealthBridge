@@ -58,6 +58,20 @@ final class AmapLocalGuidance {
             Class<?> notice = Xp.findClass("com.autonavi.bundle.routecommon.api.IRouteNotification");
             Method title = notice.getMethod("getTitle");
             Method content = notice.getMethod("getContent");
+            for (Method m : adapter.getDeclaredMethods()) {
+                String name = m.getName();
+                if (name.startsWith("cancel") || "removeNotification".equals(name) || "clear".equals(name)) {
+                    Xp.hookMethod(m, new Xp.MethodHook() {
+                        @Override
+                        protected Object after(XposedInterface.Chain chain, Object result) {
+                            if (TRANSIT_SEEN.get()) {
+                                AmapSceneSource.sendTransitEnd("route_notice_cancel");
+                            }
+                            return result;
+                        }
+                    });
+                }
+            }
             return Xp.hookMethod(adapter, "notify", new Class<?>[]{notice}, new Xp.MethodHook() {
                 @Override
                 protected Object before(XposedInterface.Chain chain) {
@@ -68,6 +82,9 @@ final class AmapLocalGuidance {
                                     AmapFluidBridge.clean((String) title.invoke(data)),
                                     AmapFluidBridge.clean((String) content.invoke(data)), true);
                             if (trip != null && trip.type == AmapSceneSource.TRANSIT) {
+                                if (!trip.end) {
+                                    AmapSceneSource.markTransitActive();
+                                }
                                 publish(trip, TRANSIT_SEEN, "route_notice");
                             }
                         } catch (ReflectiveOperationException | RuntimeException e) {
