@@ -75,11 +75,21 @@ public final class RemoteSettings {
     }
 
     /**
-     * 把相机相关开关写入远端 SharedPreferences。
+     * 把跨进程功能开关写入远端 SharedPreferences。
      *
      * @return true 表示框架支持远端存储且写入已提交；false 表示需要回退到旧通道。
      */
-    public static boolean writeCameraFlags(boolean enabled, boolean fluidEnabled) {
+    public static boolean writeFlags(boolean enabled, boolean fluidEnabled, boolean audioBridgeEnabled) {
+        return writeFlags(enabled, fluidEnabled, audioBridgeEnabled, false);
+    }
+
+    /**
+     * 把跨进程功能开关写入远端 SharedPreferences。
+     *
+     * @return true 表示框架支持远端存储且写入已提交；false 表示需要回退到旧通道。
+     */
+    public static boolean writeFlags(boolean enabled, boolean fluidEnabled,
+                                     boolean audioBridgeEnabled, boolean audioPreferPhoneEnabled) {
         try {
             XposedService service = awaitService();
             if (service == null) {
@@ -95,9 +105,20 @@ public final class RemoteSettings {
             return prefs.edit()
                     .putBoolean("enabled", enabled)
                     .putBoolean("fluid_enabled", fluidEnabled)
+                    .putBoolean("audio_bridge_enabled", audioBridgeEnabled)
+                    .putBoolean("audio_prefer_phone_enabled", audioBridgeEnabled && audioPreferPhoneEnabled)
                     .commit();
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    /**
+     * 把相机相关开关写入远端 SharedPreferences。
+     *
+     * @return true 表示框架支持远端存储且写入已提交；false 表示需要回退到旧通道。
+     */
+    public static boolean writeCameraFlags(boolean enabled, boolean fluidEnabled) {
+        return writeFlags(enabled, fluidEnabled, true);
     }
 }

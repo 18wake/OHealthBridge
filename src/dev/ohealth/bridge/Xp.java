@@ -36,6 +36,10 @@ public final class Xp {
         }
     }
 
+    public static XposedInterface getInterface() {
+        return sXp;
+    }
+
     public static void log(String tag, String msg) {
         Log.i(tag, msg);
         XposedInterface xp = sXp;

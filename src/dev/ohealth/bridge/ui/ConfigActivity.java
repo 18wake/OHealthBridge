@@ -197,6 +197,8 @@ public class ConfigActivity extends Activity {
         final boolean[] vCamera = {draftValues.getBoolean(Config.CAMERA_KEY, uiPrefs.getBoolean(Config.CAMERA_KEY, true))};
         final boolean[] vBattery = {draftValues.getBoolean(Config.BATTERY_KEY, uiPrefs.getBoolean(Config.BATTERY_KEY, true))};
         final boolean[] vMusic = {draftValues.getBoolean(Config.MUSIC_KEY, uiPrefs.getBoolean(Config.MUSIC_KEY, true))};
+        final boolean[] vAudioBridge = {draftValues.getBoolean(Config.AUDIO_BRIDGE_KEY, uiPrefs.getBoolean(Config.AUDIO_BRIDGE_KEY, true))};
+        final boolean[] vAudioPreferPhone = {draftValues.getBoolean(Config.AUDIO_PREFER_PHONE_KEY, uiPrefs.getBoolean(Config.AUDIO_PREFER_PHONE_KEY, true))};
         cardFn.addView(homeSwitchRow("◌", "多应用流体云", "同步高德、百度及其他应用的实时信息",
                 vFocus[0], new Miuix.SwitchRowListener() {
                     public void onChanged(boolean checked) {
@@ -228,6 +230,32 @@ public class ConfigActivity extends Activity {
                         draftValues.putBoolean(Config.MUSIC_KEY, checked);
                     }
                 }));
+        final LinearLayout audioSubContainer = new LinearLayout(this);
+        audioSubContainer.setOrientation(LinearLayout.VERTICAL);
+        audioSubContainer.setVisibility(vAudioBridge[0] ? View.VISIBLE : View.GONE);
+        Miuix.addDivider(this, audioSubContainer);
+        View audioPreferRow = homeSwitchRow("🎧", "手表接听优先手机设备", "手表接听时优先用耳机，无耳机用听筒",
+                vAudioPreferPhone[0], new Miuix.SwitchRowListener() {
+                    public void onChanged(boolean checked) {
+                        vAudioPreferPhone[0] = checked;
+                        draftValues.putBoolean(Config.AUDIO_PREFER_PHONE_KEY, checked);
+                    }
+                });
+        audioPreferRow.setPadding(audioPreferRow.getPaddingLeft() + Miuix.dp(this, 16),
+                audioPreferRow.getPaddingTop(), audioPreferRow.getPaddingRight(),
+                audioPreferRow.getPaddingBottom());
+        audioSubContainer.addView(audioPreferRow);
+
+        Miuix.addDivider(this, cardFn);
+        cardFn.addView(homeSwitchRow("☏", "通话音频切换", "在手表上切换手机通话音频输出源",
+                vAudioBridge[0], new Miuix.SwitchRowListener() {
+                    public void onChanged(boolean checked) {
+                        vAudioBridge[0] = checked;
+                        draftValues.putBoolean(Config.AUDIO_BRIDGE_KEY, checked);
+                        audioSubContainer.setVisibility(checked ? View.VISIBLE : View.GONE);
+                    }
+                }));
+        cardFn.addView(audioSubContainer);
 
         LinearLayout moreCard = Miuix.card(this);
         moreCard.setElevation(0);
@@ -382,8 +410,12 @@ public class ConfigActivity extends Activity {
         cardTool.addView(Miuix.buttonPair(this, btnLsp, btnLogs));
 
         Button btnDb = Miuix.button(this, "查询作用域数据库");
-        Button btnRestart = Miuix.button(this, "重启健康");
-        cardTool.addView(Miuix.buttonPair(this, btnDb, btnRestart));
+        LinearLayout dbWrap = new LinearLayout(this);
+        dbWrap.setPadding(Miuix.dp(this, 16), Miuix.dp(this, 4),
+                Miuix.dp(this, 16), Miuix.dp(this, 12));
+        dbWrap.addView(btnDb, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        cardTool.addView(dbWrap);
 
         /* ---------- 事件 ---------- */
         btnGrant.setOnClickListener(new View.OnClickListener() {
@@ -437,19 +469,12 @@ public class ConfigActivity extends Activity {
             }
         });
 
-        btnRestart.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                restartHealth();
-            }
-        });
-
         save.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 saveConfigToHealth(vEnabled[0], vDnd[0], alarmSwitch.isChecked(),
                         vAny[0], vRoot[0], editPkgs.getText().toString().trim(), vFocus[0],
-                        vCamera[0], vBattery[0], vMusic[0]);
+                        vCamera[0], vBattery[0], vMusic[0], vAudioBridge[0], vAudioPreferPhone[0]);
             }
         });
         if (savedInstanceState != null && savedInstanceState.getBoolean("settingsPage", false)) {
@@ -554,7 +579,8 @@ public class ConfigActivity extends Activity {
 
     private void saveConfigToHealth(boolean enabled, boolean dnd, boolean alarm,
                                     boolean anyPkg, boolean root, String pkgs, boolean fluidSync,
-                                    boolean camera, boolean battery, boolean music) {
+                                    boolean camera, boolean battery, boolean music,
+                                    boolean audioBridge, boolean audioPreferPhone) {
         boolean updateAlarm = alarmEdited;
         int revision = ++alarmEditRevision;
         // 目标 prefs XML（SharedPreferences 格式）
@@ -570,6 +596,8 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"").append(Config.BATTERY_KEY).append("\" value=\"").append(battery).append("\" />\n");
         x.append("    <string name=\"battery_generation\">BATTERY_GENERATION</string>\n");
         x.append("    <boolean name=\"").append(Config.MUSIC_KEY).append("\" value=\"").append(music).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.AUDIO_BRIDGE_KEY).append("\" value=\"").append(audioBridge).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.AUDIO_PREFER_PHONE_KEY).append("\" value=\"").append(audioBridge && audioPreferPhone).append("\" />\n");
         x.append("    <boolean name=\"any_package\" value=\"").append(anyPkg).append("\" />\n");
         x.append("    <boolean name=\"root_fallback\" value=\"").append(root).append("\" />\n");
         x.append("    <string name=\"brand_mode\">auto</string>\n");
@@ -657,27 +685,38 @@ public class ConfigActivity extends Activity {
                 SharedPreferences cameraPrefs = getSharedPreferences(CameraSettings.PREFS, MODE_PRIVATE);
                 boolean cameraEnabled = enabled && camera;
                 boolean fluidEnabled = enabled && fluidSync;
+                boolean audioBridgeEnabled = enabled && audioBridge;
+                boolean effectiveAudioPreferPhone = enabled && audioBridge && audioPreferPhone;
                 boolean cameraChanged = cameraPrefs.getBoolean("enabled", true) != cameraEnabled;
                 boolean fluidChanged = cameraPrefs.getBoolean("fluid_enabled", true) != fluidEnabled;
+                boolean audioChanged = !cameraPrefs.contains("audio_prefer_phone_enabled")
+                        || cameraPrefs.getBoolean("audio_bridge_enabled", true) != audioBridgeEnabled
+                        || cameraPrefs.getBoolean("audio_prefer_phone_enabled", true) != effectiveAudioPreferPhone;
 
                 // 首选 Xposed 远端 SharedPreferences：hooked 进程只读该分组，不需要 Provider、不依赖 root，
                 // 也避开了自定义 authority 在目标进程解析不到（Unknown authority）的问题。
-                boolean remoteWritten = RemoteSettings.writeCameraFlags(cameraEnabled, fluidEnabled);
+                boolean remoteWritten = RemoteSettings.writeFlags(
+                        cameraEnabled, fluidEnabled, audioBridgeEnabled, effectiveAudioPreferPhone);
 
                 // 无论远端是否可用都同步本地镜像，供界面回显。
                 // 注意 cameraPrefs 属于模块自身，hooked 进程读不到，仅作 UI 侧记录。
                 cameraPrefs.edit().putBoolean("enabled", cameraEnabled)
-                        .putBoolean("fluid_enabled", fluidEnabled).apply();
+                        .putBoolean("fluid_enabled", fluidEnabled)
+                        .putBoolean("audio_bridge_enabled", audioBridgeEnabled)
+                        .putBoolean("audio_prefer_phone_enabled", effectiveAudioPreferPhone)
+                        .apply();
 
                 if (!remoteWritten) {
                     // 回退：旧版自定义 Provider。目标进程仍解析不到 authority 时，
-                    // hooked 侧的 fail-open 会保证默认启用，不会静默关掉相机。
-                    post("远端设置不可用，已退回本地保存；相机将按默认（启用）运行");
+                    // hooked 侧的 fail-open 会保证默认启用，不会静默关掉相关功能。
+                    post("远端设置不可用，已退回本地保存；跨进程功能将按默认（启用）运行");
                 }
                 boolean cameraStopped = !cameraChanged
                         || SuShell.exec("am force-stop com.android.camera", 20L).success;
                 boolean mapsStopped = !fluidChanged || SuShell.exec(
                         "am force-stop com.autonavi.minimap && am force-stop com.baidu.BaiduMap", 20L).success;
+                boolean audioStopped = !audioChanged
+                        || SuShell.exec("am force-stop com.android.incallui", 20L).success;
                 uiPrefs.edit().putBoolean("enabled", enabled).putBoolean("dnd_sync", dnd)
                         .putBoolean(Config.FLUID_SYNC_KEY, fluidSync)
                         .putBoolean(Config.AMAP_FLUID_KEY, fluidSync)
@@ -686,32 +725,88 @@ public class ConfigActivity extends Activity {
                         .putBoolean(Config.BATTERY_KEY, battery)
                         .putString("battery_generation", generation)
                         .putBoolean(Config.MUSIC_KEY, music)
+                        .putBoolean(Config.AUDIO_BRIDGE_KEY, audioBridge)
+                        .putBoolean(Config.AUDIO_PREFER_PHONE_KEY, audioPreferPhone)
                         .putBoolean("any_package", anyPkg).putBoolean("root_fallback", root)
                         .putString("clock_pkgs", pkgs).apply();
-                // ② 重启健康 App(慢命令单独执行, 不影响写文件结果判定)
-                SuShell.Result r2 = SuShell.exec("am force-stop " + HEALTH_PKG, 20L);
-                post(!cameraStopped || !mapsStopped ? "配置已写入，请手动重启相机、地图和 OPPO 健康"
-                        : r2.success ? "配置已写入，重新打开 OPPO 健康后生效"
-                        : "配置已写入。重启健康失败，请手动重新打开 OPPO 健康");
+                clearModuleCache();
+                post(!cameraStopped || !mapsStopped || !audioStopped
+                        ? "配置已保存并清除缓存，请到系统设置中重启相关应用及 OPPO 健康后生效"
+                        : "配置已保存并清除缓存，请到系统设置中重启 OPPO 健康后生效");
             }
         });
     }
 
     /* ---------------- 诊断: root 回读目标侧 ---------------- */
-    private void restartHealth() {
-        post("正在重启 OPPO 健康 …");
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                SuShell.exec("am force-stop " + HEALTH_PKG);
-                try {
-                    Thread.sleep(1200);
-                } catch (InterruptedException ignored) {
+    private void launchHealth() {
+        SuShell.Result r = SuShell.exec(
+                "act=$(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "
+                        + HEALTH_PKG + " 2>/dev/null | tail -n 1)\n"
+                        + "if [ -n \"$act\" ] && [ \"$act\" != \"No activity found\" ]; then "
+                        + "am start -n \"$act\"; else "
+                        + "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+                        + HEALTH_PKG + "; fi",
+                10L);
+        if (!r.success) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        android.content.Intent launch = getPackageManager().getLaunchIntentForPackage(HEALTH_PKG);
+                        if (launch != null) {
+                            launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(launch);
+                        }
+                    } catch (Throwable ignored) {
+                    }
                 }
-                SuShell.exec("monkey -p " + HEALTH_PKG + " -c android.intent.category.LAUNCHER 1");
-                post("已重启。请断开重连一次手表蓝牙，再分别测试勿扰与闹钟。");
+            });
+        }
+    }
+
+    private void clearModuleCache() {
+        try {
+            deleteChildren(getCacheDir());
+            deleteChildren(getCodeCacheDir());
+            java.io.File filesDir = getFilesDir();
+            if (filesDir != null) {
+                java.io.File[] entries = filesDir.listFiles();
+                if (entries != null) {
+                    for (java.io.File entry : entries) {
+                        if (entry != null && entry.getName().startsWith("mc.db")) {
+                            entry.delete();
+                        }
+                    }
+                }
             }
-        }).start();
+        } catch (Throwable ignored) {
+        }
+        SuShell.exec(
+                "rm -f /data/data/com.heytap.health/cache/ohealth_bridge_audio_dexkit.properties "
+                        + "/data/data/com.heytap.health/cache/mioppo_oaf_dexkit_v1.properties "
+                        + "/data/data/com.heytap.health/shared_prefs/ohealth_fluid_dexkit_cache_v1.xml "
+                        + "/data/data/com.baidu.BaiduMap/shared_prefs/ohealth_fluid_dexkit_cache_v1.xml "
+                        + "2>/dev/null || true",
+                10L);
+    }
+
+    private static void deleteChildren(java.io.File dir) {
+        if (dir == null || !dir.isDirectory()) {
+            return;
+        }
+        java.io.File[] children = dir.listFiles();
+        if (children == null) {
+            return;
+        }
+        for (java.io.File child : children) {
+            if (child == null) {
+                continue;
+            }
+            if (child.isDirectory()) {
+                deleteChildren(child);
+            }
+            child.delete();
+        }
     }
 
     private void queryLspDb() {
@@ -813,7 +908,11 @@ public class ConfigActivity extends Activity {
                 }
                 post("授权命令已下发，正在重启 OPPO 健康以刷新状态 …");
                 SuShell.exec("am force-stop " + HEALTH_PKG);
-                SuShell.exec("sleep 1 && monkey -p " + HEALTH_PKG + " -c android.intent.category.LAUNCHER 1");
+                try {
+                    Thread.sleep(1000L);
+                } catch (InterruptedException ignored) {
+                }
+                launchHealth();
                 pollPolicyAccess(15);
             }
         }).start();
