@@ -19,6 +19,7 @@ import dev.ohealth.bridge.dnd.DndSync;
 import dev.ohealth.bridge.fluid.AmapFluidBridge;
 import dev.ohealth.bridge.fluid.AmapRouteSource;
 import dev.ohealth.bridge.fluid.BaiduTransitHook;
+import dev.ohealth.bridge.fluid.FluidGates;
 import dev.ohealth.bridge.util.Diag;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -118,7 +119,7 @@ public class HookEntry extends XposedModule {
                 }
                 Xp.setAppClassLoader(cl);
                 installMapWhenEnabled(new Runnable() {
-                    @Override public void run() { BaiduTransitHook.install(); }
+                    @Override public void run() { BaiduTransitHook.install(cl, HookEntry.this); }
                 });
                 return;
             }
@@ -179,9 +180,12 @@ public class HookEntry extends XposedModule {
             if (hasAlarmSettingsPage && TARGET_PKG.equals(sProcessName)) {
                 AlarmSettingsPage.install();
             }
+            if (Config.get().fluidSync) {
+                FluidGates.install(cl, this, isMainProcess());
+            }
             if ((TARGET_PKG + ":transport").equals(sProcessName)) {
                 Diag.record("fluid_sync_enabled", String.valueOf(Config.get().fluidSync));
-                AmapFluidBridge.install(Config.get().fluidSync);
+                AmapFluidBridge.install(cl, this, Config.get().fluidSync);
             }
             installInitHooks();
             Diag.record("module_state", "installed_all_hooks");

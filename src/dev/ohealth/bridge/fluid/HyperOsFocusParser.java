@@ -72,6 +72,10 @@ final class HyperOsFocusParser {
         String highlightContent = "";
         /** 超级岛 / ticker 短文案（适合直接放手表桌面指示窗 B 槽位）。 */
         String islandText = "";
+        /** 超级岛大岛左侧短标题（如淘宝闪购「商家接单」「骑士接单」「骑士到店」「正在配送」）。 */
+        String islandLeftText = "";
+        /** 超级岛大岛右侧文案（如淘宝闪购「17:01送达」「待接单」「已送达」）。 */
+        String islandRightText = "";
         /** 场景/业务标识（如 "foodDelivery" / "food_delivery"）。 */
         String scene = "";
         String business = "";
@@ -133,7 +137,7 @@ final class HyperOsFocusParser {
 
             String progressPicKey = "";
             String mainPicKey = "";
-            if (!rawJson.isEmpty() && rawJson.length() <= 65536) {
+            if (!rawJson.isEmpty()) {
                 final JSONObject root = new JSONObject(rawJson);
 
                 // 优先解析 param_v2（HyperOS 1/2/3 主流协议），再回退 root 顶层（v1 协议）
@@ -227,6 +231,9 @@ final class HyperOsFocusParser {
                 if (data.progress < 0 && src.has("progress")) {
                     data.progress = clampPercent(src.optInt("progress", -1));
                 }
+                if (data.progress < 0 && root.has("progress")) {
+                    data.progress = clampPercent(root.optInt("progress", -1));
+                }
 
                 // 5) param_island（HyperOS 2/3 超级岛）与 ticker / aodTitle
                 String islandPicKey = "";
@@ -244,21 +251,32 @@ final class HyperOsFocusParser {
                         if (right != null) {
                             final JSONObject ti = right.optJSONObject("textInfo");
                             if (ti != null) {
+                                final String rt = joinNonEmpty("", ti.optString("title"), ti.optString("content"));
+                                data.islandRightText = firstNonEmpty(data.islandRightText, rt);
                                 data.islandText = firstNonEmpty(data.islandText,
                                         ti.optString("title"), ti.optString("content"));
                             }
                         }
-                        if (data.islandText.isEmpty() && directText != null) {
-                            data.islandText = firstNonEmpty(directText.optString("title"),
+                        if (directText != null) {
+                            final String dt = joinNonEmpty("", directText.optString("title"),
                                     directText.optString("content"));
+                            data.islandRightText = firstNonEmpty(data.islandRightText, dt);
+                            if (data.islandText.isEmpty()) {
+                                data.islandText = firstNonEmpty(directText.optString("title"),
+                                        directText.optString("content"));
+                            }
                         }
                         if (data.islandText.isEmpty() && digit != null) {
                             data.islandText = firstNonEmpty(digit.optString("digit"), digit.optString("content"));
                         }
                         if (left != null) {
                             final JSONObject ti = left.optJSONObject("textInfo");
-                            if (ti != null && data.islandText.isEmpty()) {
-                                data.islandText = firstNonEmpty(ti.optString("title"), ti.optString("content"));
+                            if (ti != null) {
+                                data.islandLeftText = firstNonEmpty(data.islandLeftText,
+                                        ti.optString("title"), ti.optString("content"));
+                                if (data.islandText.isEmpty()) {
+                                    data.islandText = firstNonEmpty(ti.optString("title"), ti.optString("content"));
+                                }
                             }
                             final JSONObject pi = left.optJSONObject("picInfo");
                             if (pi != null) {
@@ -286,6 +304,9 @@ final class HyperOsFocusParser {
                         }
                     }
                 }
+                if (data.islandRightText.isEmpty()) {
+                    data.islandRightText = firstNonEmpty(src.optString("aodTitle"), root.optString("aodTitle"));
+                }
                 if (data.islandText.isEmpty()) {
                     data.islandText = firstNonEmpty(
                             src.optString("aodTitle"), root.optString("aodTitle"),
@@ -299,6 +320,8 @@ final class HyperOsFocusParser {
                 data.highlightTitle = stripHtml(data.highlightTitle);
                 data.highlightContent = stripHtml(data.highlightContent);
                 data.islandText = stripHtml(data.islandText);
+                data.islandLeftText = stripHtml(data.islandLeftText);
+                data.islandRightText = stripHtml(data.islandRightText);
 
                 // 6) 主图标 key：导航类应用优先取手机超级岛左侧的实时转向箭头（islandPicKey），
                 //    其次再取 picInfo / highlightInfo.picFunction / tickerPic。
@@ -397,7 +420,7 @@ final class HyperOsFocusParser {
                 if (d == null && srcPkg != null && !srcPkg.isEmpty()) {
                     try {
                         final Context pkgCtx = ctx.createPackageContext(
-                                srcPkg, 0);
+                                srcPkg, Context.CONTEXT_IGNORE_SECURITY);
                         d = ((Icon) obj).loadDrawable(pkgCtx);
                     } catch (Throwable ignored) {
                         // 忽略

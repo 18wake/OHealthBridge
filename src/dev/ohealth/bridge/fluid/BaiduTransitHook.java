@@ -4,22 +4,46 @@
  */
 package dev.ohealth.bridge.fluid;
 
+import android.app.Application;
 import android.app.BroadcastOptions;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.util.Log;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import dev.ohealth.bridge.Config;
-import dev.ohealth.bridge.Xp;
 import io.github.libxposed.api.XposedInterface;
 
-/** 读取百度地图已经生成的导航更新。 */
+/**
+ * 百度地图（{@code com.baidu.BaiduMap} 22.2.20+）全场景（除打车外）实时引导 Hook（libxposed API 101/102）。
+ *
+ * <p>特性：
+ * <ul>
+ *   <li>解锁 4 个非打车云控开关（巡航/公交/驾车/步行）及订阅白名单，不依赖手机侧手表联动；</li>
+ *   <li>优先按 22.2.20 已知混淆名直接反射（零开销），任意点位缺失时自动回退
+ *       {@link DexKitResolver} 按稳定字符串与签名动态定位并缓存，适配百度地图后续更新；</li>
+ *   <li>仅当关键 Hook 失效时通过 {@link HookAlertNotifier} 发送一次系统通知，成功时静默。</li>
+ * </ul>
+ */
 public final class BaiduTransitHook {
+
+    private static final String TAG = "OHealthBridge.BaiduSource";
+
     public static final String BAIDU_MAP_PKG = "com.baidu.BaiduMap";
+    static final String OHEALTH_PKG = Config.TARGET_PKG;
     static final String ACTION = "dev.ohealth.bridge.action.BAIDU_GUIDANCE";
+
     static final String SCENE_BUS = "bus";
     static final String SCENE_WALK = "walk";
     static final String SCENE_CAR = "car";
@@ -27,129 +51,536 @@ public final class BaiduTransitHook {
     static final String SCENE_CRUISE = "cruise";
     static final String SCENE_END = "end";
     static final String END_ALL = "*";
+
     static final String SUBSCRIBE_BUS = "busGuideInfo";
     static final String SUBSCRIBE_WALK = "walkGuideInfo";
     static final String SUBSCRIBE_CAR = "carGuideInfo";
     static final String SUBSCRIBE_CRUISE = "cruiseTrafficLightInfo";
+
+    private static final Set<String> ALLOWED_SUBSCRIBES = new HashSet<>(Arrays.asList(
+            SUBSCRIBE_BUS,
+            SUBSCRIBE_WALK,
+            SUBSCRIBE_CAR,
+            SUBSCRIBE_CRUISE
+    ));
+
+    private static final String CLS_MATERIAL_MANAGER =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.w0";
+    private static final String CLS_INNER_CLIENT =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.v0";
+    private static final String CLS_CLIENT_MANAGER =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.ExtGuideClientManager";
+    private static final String CLS_SUBSCRIBE_TYPE =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.ExtGuideClientManager$SubscribeType";
+    private static final String CLS_BUS_GUIDE_MANAGER =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.ExtBusGuideInfoManager";
+    private static final String CLS_BUS_GUIDE_INFO =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.ExtBusGuideInfo";
+    private static final String CLS_WALK_GUIDE_INFO =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.ExtGuideInfo";
+    private static final String CLS_CAR_GUIDE_INFO =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.ExtCarGuideInfo";
+    private static final String CLS_CAR_TRAFFIC_INFO =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.ExtCarTrafficInfo";
+    private static final String CLS_CRUISE_LIGHT_INFO =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.ExtCruiseTrafficLightInfo";
+    private static final String CLS_CRUISE_HELPER =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.p0";
+    private static final String CLS_GUIDE_INFO_UTILS =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.ExtGuideInfoUtils";
+    private static final String CLS_EXT_GUIDE_SERVICE =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.ExtGuideService";
+
     static final int MAX_PAYLOAD = 380_000;
 
-    private static final String BASE = "com.baidu.baidumaps.desktopwidget.walkinfo.";
-    private static final String CLIENT = "v0";
-    private static final String TAG = "OHealthBridge.BaiduSource";
+    private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
+    private static volatile Context sAppContext;
+    private static volatile Map<String, DexKitResolver.TargetMethod> sDexKitCache;
 
     private BaiduTransitHook() {
     }
 
-    public static void install() {
-        if (Build.VERSION.SDK_INT < 34) {
+    public static void install(ClassLoader cl, XposedInterface xp) {
+        if (cl == null || xp == null) {
             return;
         }
-        Method json = find("ExtGuideInfoUtils", "i", Object.class);
-        if (json != null && (!Modifier.isStatic(json.getModifiers()) || json.getReturnType() != String.class)) {
-            json = null;
+        final String proc = currentProcessName();
+        xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] Loaded package=" + BAIDU_MAP_PKG
+                + ", process=" + proc);
+
+        if (tryInstallHooks(cl, proc, xp)) {
+            return;
         }
-        Class<?> busInfo = type("ExtBusGuideInfo");
-        Method busType = find("ExtBusGuideInfo", "i");
-        if (busType != null && busType.getReturnType() != int.class) {
-            busType = null;
-        }
-        boolean bus = busType != null && watch("ExtBusGuideInfoManager", "e0", busInfo,
-                SCENE_BUS, json, busType);
-        boolean walk = watch(CLIENT, "b0", type("ExtGuideInfo"), SCENE_WALK, json, null);
-        boolean car = watch(CLIENT, "Y", type("ExtCarGuideInfo"), SCENE_CAR, json, null);
-        boolean traffic = watch(CLIENT, "Z", type("ExtCarTrafficInfo"), SCENE_CAR_TRAFFIC, json, null);
-        Class<?> cruiseInfo = type("ExtCruiseTrafficLightInfo");
-        Method cruiseJson = cruiseInfo == null ? null : find("p0", "c", cruiseInfo);
-        if (cruiseJson != null && (!Modifier.isStatic(cruiseJson.getModifiers())
-                || cruiseJson.getReturnType() != String.class)) {
-            cruiseJson = null;
-        }
-        boolean cruise = watch(CLIENT, "a0", cruiseInfo, SCENE_CRUISE, cruiseJson, null);
-        Class<?> subscribe = type("ExtGuideClientManager$SubscribeType");
-        Method end = subscribe == null ? null : find(CLIENT, "O", subscribe, String.class);
-        boolean endHook = end != null && Xp.hookMethod(end, new Xp.MethodHook() {
-            @Override
-            protected Object before(XposedInterface.Chain chain) {
-                Object name = Xp.getObjectField(chain.getArg(0), "mValue");
-                if (SUBSCRIBE_BUS.equals(name) || SUBSCRIBE_WALK.equals(name)
-                        || SUBSCRIBE_CAR.equals(name) || SUBSCRIBE_CRUISE.equals(name)) {
-                    send(SCENE_END, 0, (String) name);
-                }
-                return PROCEED;
-            }
-        });
-        Method destroy = find("ExtGuideService", "onDestroy");
-        if (destroy != null && destroy.getDeclaringClass().getName().equals(BASE + "ExtGuideService")) {
-            Xp.hookMethod(destroy, new Xp.MethodHook() {
+
+        try {
+            final Method attach = Application.class.getDeclaredMethod("attach", Context.class);
+            attach.setAccessible(true);
+            xp.hook(attach).intercept(new XposedInterface.Hooker() {
                 @Override
-                protected Object before(XposedInterface.Chain chain) {
-                    send(SCENE_END, 0, END_ALL);
-                    return PROCEED;
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    final Object ret = chain.proceed();
+                    final Object arg0 = chain.getArg(0);
+                    if (arg0 instanceof Context) {
+                        final Context base = (Context) arg0;
+                        sAppContext = base.getApplicationContext() != null
+                                ? base.getApplicationContext() : base;
+                        tryInstallHooks(base.getClassLoader(), proc, xp);
+                    }
+                    return ret;
                 }
             });
+        } catch (Throwable t) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] hook Application#attach failed: " + t);
         }
-        Xp.log(TAG, "observing bus=" + bus + " walk=" + walk + " car=" + car
-                + " traffic=" + traffic + " cruise=" + cruise + " end=" + endHook);
-    }
 
-    private static boolean watch(String owner, String method, Class<?> arg,
-                                 String scene, Method json, Method type) {
-        Method update = arg == null ? null : find(owner, method, arg);
-        return update != null && json != null && Xp.hookMethod(update, new Xp.MethodHook() {
-            @Override
-            protected Object before(XposedInterface.Chain chain) {
-                try {
-                    Object info = chain.getArg(0);
-                    String payload = info == null ? null : (String) json.invoke(null, info);
-                    if (payload != null && !payload.isEmpty() && !"{}".equals(payload)) {
-                        send(scene, type == null ? 0 : (Integer) type.invoke(info), payload);
-                    } else if (SCENE_CRUISE.equals(scene)) {
-                        send(SCENE_END, 0, SUBSCRIBE_CRUISE);
+        try {
+            final Method onCreate = Application.class.getDeclaredMethod("onCreate");
+            onCreate.setAccessible(true);
+            xp.hook(onCreate).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    final Object ret = chain.proceed();
+                    final Object self = chain.getThisObject();
+                    if (self instanceof Context) {
+                        final Context ctx = (Context) self;
+                        sAppContext = ctx.getApplicationContext() != null
+                                ? ctx.getApplicationContext() : ctx;
+                        tryInstallHooks(ctx.getClassLoader(), proc, xp);
                     }
-                } catch (ReflectiveOperationException | RuntimeException e) {
-                    Xp.log(TAG, "update skipped " + e.getClass().getSimpleName());
+                    return ret;
                 }
-                return PROCEED;
+            });
+        } catch (Throwable t) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] hook Application#onCreate failed: " + t);
+        }
+    }
+
+    private static Map<String, DexKitResolver.TargetMethod> dexKitTargets() {
+        if (sDexKitCache == null) {
+            synchronized (BaiduTransitHook.class) {
+                if (sDexKitCache == null) {
+                    final Context ctx = resolveContext();
+                    sDexKitCache = ctx != null
+                            ? DexKitResolver.resolveBaiduTargets(ctx)
+                            : Collections.emptyMap();
+                }
             }
-        });
+        }
+        return sDexKitCache;
     }
 
-    private static Class<?> type(String name) {
-        try {
-            return Xp.findClass(BASE + name);
-        } catch (ClassNotFoundException ignored) {
-            return null;
+    private static boolean tryInstallHooks(ClassLoader cl, String proc, XposedInterface xp) {
+        final Class<?> subTypeClass = findClassOrNull(CLS_SUBSCRIBE_TYPE, cl);
+        final Class<?> w0Class = findClassOrNull(CLS_MATERIAL_MANAGER, cl);
+        if (subTypeClass == null && w0Class == null) {
+            return false;
         }
+        if (!INSTALLED.compareAndSet(false, true)) {
+            return true;
+        }
+
+        final List<String> failedHooks = new ArrayList<>();
+
+        // 1. 解锁全部非打车云控开关（d=巡航红绿灯, e=公交, f=驾车, g=步行/骑行）
+        hookCloudToggle(cl, w0Class, "d", "toggle_cruise", proc, xp, failedHooks);
+        hookCloudToggle(cl, w0Class, "e", "toggle_bus", proc, xp, failedHooks);
+        hookCloudToggle(cl, w0Class, "f", "toggle_car", proc, xp, failedHooks);
+        hookCloudToggle(cl, w0Class, "g", "toggle_walk", proc, xp, failedHooks);
+
+        // 2. 解锁白名单
+        if (subTypeClass != null) {
+            hookWhitelist(cl, w0Class, subTypeClass, proc, xp, failedHooks);
+        } else {
+            failedHooks.add("SubscribeType");
+        }
+
+        // 3. 拦截各场景结构化数据出口
+        final Method toJson = findToJsonMethod(cl, xp);
+        if (toJson == null) {
+            failedHooks.add("ExtGuideInfoUtils#toJson");
+        }
+        hookBusGuideDispatch(cl, toJson, proc, xp, failedHooks);
+        hookInnerClientDispatches(cl, subTypeClass, toJson, proc, xp, failedHooks);
+        hookExtGuideServiceDestroy(cl, proc, xp);
+
+        xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] Hooks installed in process=" + proc
+                + ", failed=" + failedHooks.size());
+
+        if (!failedHooks.isEmpty() && BAIDU_MAP_PKG.equals(proc)) {
+            HookAlertNotifier.notifyIfFailed(resolveContext(), "百度地图", BAIDU_MAP_PKG, failedHooks);
+        }
+        return true;
     }
 
-    private static Method find(String owner, String method, Class<?>... args) {
-        Class<?> type = type(owner);
-        if (type == null) {
-            return null;
+    private static Method resolveMethod(ClassLoader cl, String defaultClass, String defaultMethod,
+                                        String dexKitKey, Class<?>... paramTypes) {
+        if (defaultClass != null && defaultMethod != null) {
+            try {
+                final Class<?> c = Class.forName(defaultClass, false, cl);
+                final Method m = c.getDeclaredMethod(defaultMethod, paramTypes);
+                m.setAccessible(true);
+                return m;
+            } catch (Throwable ignored) {
+            }
         }
-        try {
-            return Xp.findMethodExact(type, method, args);
-        } catch (NoSuchMethodException ignored) {
-            return null;
+        if (dexKitKey != null) {
+            return DexKitResolver.loadMethod(cl, dexKitTargets().get(dexKitKey), paramTypes);
         }
+        return null;
     }
 
-    private static void send(String scene, int type, String payload) {
-        if (payload.length() > MAX_PAYLOAD) {
+    private static void hookCloudToggle(ClassLoader cl, Class<?> w0Class, String methodName,
+                                        String dexKitKey, String proc, XposedInterface xp,
+                                        List<String> failedHooks) {
+        final String clsName = w0Class != null ? w0Class.getName() : CLS_MATERIAL_MANAGER;
+        final Method m = resolveMethod(cl, clsName, methodName, dexKitKey);
+        if (m == null) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc + "] missing toggle " + dexKitKey);
+            failedHooks.add("云控开关(" + dexKitKey + ")");
             return;
         }
         try {
-            Class<?> thread = Class.forName("android.app.ActivityThread");
-            Context context = (Context) thread.getMethod("currentApplication").invoke(null);
-            if (context == null) {
+            xp.hook(m).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) {
+                    return true;
+                }
+            });
+            xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc + "] hooked "
+                    + m.getDeclaringClass().getSimpleName() + "#" + m.getName() + "() -> true");
+        } catch (Throwable t) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc + "] hook " + dexKitKey + " failed: " + t);
+            failedHooks.add("云控开关(" + dexKitKey + ")");
+        }
+    }
+
+    private static void hookWhitelist(ClassLoader cl, Class<?> w0Class,
+                                      Class<?> subscribeTypeClass, String proc,
+                                      XposedInterface xp, List<String> failedHooks) {
+        final String w0Name = w0Class != null ? w0Class.getName() : CLS_MATERIAL_MANAGER;
+        final Method m1 = resolveMethod(cl, w0Name, "c", "material_auth",
+                String.class, String.class, String.class, subscribeTypeClass);
+        if (m1 != null) {
+            hookAllowSubscribes(m1, proc, xp);
+        } else {
+            failedHooks.add("白名单(material_auth)");
+        }
+        final Class<?> clientMgr = findClassOrNull(CLS_CLIENT_MANAGER, cl);
+        if (clientMgr != null) {
+            Method m2 = resolveMethod(cl, CLS_CLIENT_MANAGER, "r", null,
+                    String.class, String.class, String.class, subscribeTypeClass);
+            if (m2 == null) {
+                for (Method cand : clientMgr.getDeclaredMethods()) {
+                    if (cand.getReturnType() == boolean.class
+                            && cand.getParameterCount() == 4
+                            && cand.getParameterTypes()[3] == subscribeTypeClass) {
+                        cand.setAccessible(true);
+                        m2 = cand;
+                        break;
+                    }
+                }
+            }
+            if (m2 != null) {
+                hookAllowSubscribes(m2, proc, xp);
+            }
+        }
+    }
+
+    private static void hookAllowSubscribes(Method m, String proc, XposedInterface xp) {
+        try {
+            xp.hook(m).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    final Object subType = chain.getArg(3);
+                    final String val = subType != null ? readFieldString(subType, "mValue") : null;
+                    if (val != null && ALLOWED_SUBSCRIBES.contains(val)) {
+                        return true;
+                    }
+                    return chain.proceed();
+                }
+            });
+            xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc + "] hooked "
+                    + m.getDeclaringClass().getSimpleName() + "#" + m.getName() + "(...)");
+        } catch (Throwable t) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc + "] hook whitelist failed: " + t);
+        }
+    }
+
+    private static Method findToJsonMethod(ClassLoader cl, XposedInterface xp) {
+        final Method m = resolveMethod(cl, CLS_GUIDE_INFO_UTILS, "i", "utils_to_json", Object.class);
+        if (m == null) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] find ExtGuideInfoUtils#i(Object) failed");
+        }
+        return m;
+    }
+
+    private static void hookBusGuideDispatch(ClassLoader cl, Method toJson,
+                                             String proc, XposedInterface xp,
+                                             List<String> failedHooks) {
+        if (toJson == null) {
+            return;
+        }
+        try {
+            final Class<?> infoClass = Class.forName(CLS_BUS_GUIDE_INFO, false, cl);
+            final Method e0 = resolveMethod(cl, CLS_BUS_GUIDE_MANAGER, "e0", "bus_dispatch", infoClass);
+            if (e0 == null) {
+                failedHooks.add("公交引导(ExtBusGuideInfoManager)");
                 return;
             }
-            Intent event = new Intent(ACTION).setPackage(Config.TARGET_PKG);
-            event.putExtra("scene", scene).putExtra("type", type).putExtra("json", payload);
-            BroadcastOptions options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true);
-            context.sendBroadcast(event, null, options.toBundle());
-        } catch (ReflectiveOperationException | RuntimeException e) {
-            Xp.log(TAG, "send skipped " + e.getClass().getSimpleName());
+            Method getType = null;
+            try {
+                getType = infoClass.getDeclaredMethod("i");
+                getType.setAccessible(true);
+            } catch (Throwable ignored) {
+                for (Method cand : infoClass.getDeclaredMethods()) {
+                    if (cand.getParameterCount() == 0 && cand.getReturnType() == int.class) {
+                        cand.setAccessible(true);
+                        getType = cand;
+                        break;
+                    }
+                }
+            }
+            final Method finalGetType = getType;
+            xp.hook(e0).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    try {
+                        final Object info = chain.getArg(0);
+                        if (info != null) {
+                            final Object tObj = finalGetType != null ? finalGetType.invoke(info) : null;
+                            final int type = (tObj instanceof Integer) ? (Integer) tObj : -1;
+                            final String json = serializeJson(toJson, info);
+                            if (json != null && !json.isEmpty()) {
+                                sendToOHealth(SCENE_BUS, type, json, proc, xp);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] bus dispatch error: " + t);
+                    }
+                    return chain.proceed();
+                }
+            });
+            xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc
+                    + "] hooked " + e0.getDeclaringClass().getSimpleName() + "#" + e0.getName());
+        } catch (Throwable t) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc + "] hook bus dispatch failed: " + t);
+            failedHooks.add("公交引导(ExtBusGuideInfoManager)");
         }
+    }
+
+    private static void hookInnerClientDispatches(ClassLoader cl, Class<?> subscribeTypeClass,
+                                                  Method toJson, String proc, XposedInterface xp,
+                                                  List<String> failedHooks) {
+        if (toJson != null) {
+            hookSimpleUpdate("b0", CLS_WALK_GUIDE_INFO, "inner_walk", SCENE_WALK, toJson, cl, proc, xp, failedHooks);
+            hookSimpleUpdate("Y", CLS_CAR_GUIDE_INFO, "inner_car", SCENE_CAR, toJson, cl, proc, xp, failedHooks);
+            hookSimpleUpdate("Z", CLS_CAR_TRAFFIC_INFO, "inner_car_traffic", SCENE_CAR_TRAFFIC, toJson, cl, proc, xp, failedHooks);
+        }
+        hookCruiseDispatch(cl, proc, xp);
+        if (subscribeTypeClass != null) {
+            hookSendEnd(subscribeTypeClass, cl, proc, xp, failedHooks);
+        }
+    }
+
+    private static void hookExtGuideServiceDestroy(ClassLoader cl, String proc, XposedInterface xp) {
+        try {
+            final Class<?> svcCls = Class.forName(CLS_EXT_GUIDE_SERVICE, false, cl);
+            final Method onDestroy = svcCls.getDeclaredMethod("onDestroy");
+            onDestroy.setAccessible(true);
+            xp.hook(onDestroy).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    try {
+                        sendToOHealth(SCENE_END, 0, END_ALL, proc, xp);
+                    } catch (Throwable ignored) {
+                    }
+                    return chain.proceed();
+                }
+            });
+            xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc + "] hooked ExtGuideService#onDestroy()");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void hookSimpleUpdate(String methodName, String argClassName, String dexKitKey,
+                                         String scene, Method toJson, ClassLoader cl,
+                                         String proc, XposedInterface xp, List<String> failedHooks) {
+        try {
+            final Class<?> argClass = Class.forName(argClassName, false, cl);
+            final Method m = resolveMethod(cl, CLS_INNER_CLIENT, methodName, dexKitKey, argClass);
+            if (m == null) {
+                failedHooks.add(scene + "(" + dexKitKey + ")");
+                return;
+            }
+            xp.hook(m).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    try {
+                        final Object info = chain.getArg(0);
+                        if (info != null) {
+                            final String json = serializeJson(toJson, info);
+                            if (json != null && !json.isEmpty()) {
+                                sendToOHealth(scene, 0, json, proc, xp);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] " + scene + " dispatch error: " + t);
+                    }
+                    return chain.proceed();
+                }
+            });
+            xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc + "] hooked "
+                    + m.getDeclaringClass().getSimpleName() + "#" + m.getName() + " -> " + scene);
+        } catch (Throwable t) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc + "] hook " + scene + " failed: " + t);
+            failedHooks.add(scene + "(" + dexKitKey + ")");
+        }
+    }
+
+    private static void hookCruiseDispatch(ClassLoader cl, String proc, XposedInterface xp) {
+        try {
+            final Class<?> infoClass = Class.forName(CLS_CRUISE_LIGHT_INFO, false, cl);
+            final Method a0 = resolveMethod(cl, CLS_INNER_CLIENT, "a0", "inner_cruise", infoClass);
+            final Method toCruiseJson = resolveMethod(cl, CLS_CRUISE_HELPER, "c", "cruise_to_json", infoClass);
+            if (a0 == null || toCruiseJson == null) {
+                return;
+            }
+            xp.hook(a0).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    try {
+                        final Object info = chain.getArg(0);
+                        if (info == null) {
+                            sendToOHealth(SCENE_END, 0, SUBSCRIBE_CRUISE, proc, xp);
+                        } else {
+                            final Object jObj = toCruiseJson.invoke(null, info);
+                            final String json = (jObj instanceof String) ? (String) jObj : null;
+                            if (json == null || json.isEmpty() || "{}".equals(json)) {
+                                sendToOHealth(SCENE_END, 0, SUBSCRIBE_CRUISE, proc, xp);
+                            } else {
+                                sendToOHealth(SCENE_CRUISE, 0, json, proc, xp);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] cruise dispatch error: " + t);
+                    }
+                    return chain.proceed();
+                }
+            });
+            xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc + "] hooked "
+                    + a0.getDeclaringClass().getSimpleName() + "#" + a0.getName() + " -> cruise");
+        } catch (Throwable t) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc + "] hook cruise failed: " + t);
+        }
+    }
+
+    private static void hookSendEnd(Class<?> subscribeTypeClass, ClassLoader cl,
+                                    String proc, XposedInterface xp, List<String> failedHooks) {
+        final Method sendEnd = resolveMethod(cl, CLS_INNER_CLIENT, "O", "inner_send_end",
+                subscribeTypeClass, String.class);
+        if (sendEnd == null) {
+            failedHooks.add("导航结束(inner_send_end)");
+            return;
+        }
+        try {
+            xp.hook(sendEnd).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    try {
+                        final Object subType = chain.getArg(0);
+                        final String val = subType != null ? readFieldString(subType, "mValue") : null;
+                        if (val != null && ALLOWED_SUBSCRIBES.contains(val)) {
+                            sendToOHealth(SCENE_END, 0, val, proc, xp);
+                        }
+                    } catch (Throwable t) {
+                        xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] sendEnd dispatch error: " + t);
+                    }
+                    return chain.proceed();
+                }
+            });
+            xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc + "] hooked "
+                    + sendEnd.getDeclaringClass().getSimpleName() + "#" + sendEnd.getName());
+        } catch (Throwable t) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc + "] hook sendEnd failed: " + t);
+            failedHooks.add("导航结束(inner_send_end)");
+        }
+    }
+
+    private static String serializeJson(Method toJson, Object obj) throws Exception {
+        final Object jObj = toJson.invoke(null, obj);
+        if (!(jObj instanceof String)) {
+            return null;
+        }
+        final String json = (String) jObj;
+        if (json.length() > MAX_PAYLOAD) {
+            return null;
+        }
+        return json;
+    }
+
+    private static void sendToOHealth(String scene, int type, String payload,
+                                      String proc, XposedInterface xp) {
+        final Context ctx = resolveContext();
+        if (ctx == null) {
+            return;
+        }
+        final Intent intent = new Intent(ACTION);
+        intent.setPackage(OHEALTH_PKG);
+        intent.putExtra("scene", scene);
+        intent.putExtra("type", type);
+        intent.putExtra("json", payload);
+        if (Build.VERSION.SDK_INT >= 34) {
+            final BroadcastOptions options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true);
+            ctx.sendBroadcast(intent, null, options.toBundle());
+        } else {
+            ctx.sendBroadcast(intent);
+        }
+        xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc + "] sent scene=" + scene
+                + ", type=" + type + ", len=" + (payload == null ? 0 : payload.length()));
+    }
+
+    private static Context resolveContext() {
+        if (sAppContext != null) {
+            return sAppContext;
+        }
+        try {
+            final Class<?> at = Class.forName("android.app.ActivityThread");
+            final Object app = at.getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) {
+                sAppContext = ((Context) app).getApplicationContext();
+                return sAppContext != null ? sAppContext : (Context) app;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Class<?> findClassOrNull(String name, ClassLoader cl) {
+        try {
+            return Class.forName(name, false, cl);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String readFieldString(Object obj, String fieldName) {
+        try {
+            final Field f = obj.getClass().getDeclaredField(fieldName);
+            f.setAccessible(true);
+            final Object v = f.get(obj);
+            return v instanceof String ? (String) v : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String currentProcessName() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            final String p = Application.getProcessName();
+            if (p != null) {
+                return p;
+            }
+        }
+        return BAIDU_MAP_PKG;
     }
 }

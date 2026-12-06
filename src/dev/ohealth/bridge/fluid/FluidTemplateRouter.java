@@ -13,7 +13,9 @@ import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -93,6 +95,9 @@ final class FluidTemplateRouter {
     private static final Pattern ETA_MIN_PATTERN = Pattern.compile(
             "(?:约|预计|还有|剩余|剩)?\\s*(\\d{1,3})\\s*(?:分钟|分)");
 
+    private static final Pattern ETA_CLOCK_PATTERN = Pattern.compile(
+            "(?:预计)?\\s*(\\d{1,2}:\\d{2})");
+
     private static final Pattern DISTANCE_PATTERN = Pattern.compile(
             "([0-9]+(?:\\.[0-9]+)?)\\s*(公里|千米|米|km|KM|m)");
 
@@ -160,8 +165,12 @@ final class FluidTemplateRouter {
             return buildDeliveryOrExpress(pkg, safeTitle, safeBody, appIcon, focus);
         }
 
-        // 未收到结构化导航时，保留地图通知的转向提示。
+        // 6) 地图导航：百度地图非打车导航已改由 BaiduTransitHook + BaiduTransitBridge 直接接管，
+        //    此处仅保留高德地图等其他地图 App 的通知导航路由；无关推送一律忽略（返回 null）。
         if (isMapApp(pkg)) {
+            if (BaiduTransitHook.BAIDU_MAP_PKG.equals(pkg)) {
+                return null;
+            }
             if (!isNavigationRelevant(all, focus)) {
                 return null;
             }
@@ -486,18 +495,20 @@ final class FluidTemplateRouter {
             spec.addText("G5", "实时", 0xFFFFFFFF, lineColor);
             spec.addText("C1", etaLabel + " " + dirText, 0xCCFFFFFF, 0);
 
-            // 桌面指示窗不显示车次/地铁线路名，只保留「剩余几站 + 剩余时间」
+            // 桌面指示窗不显示车次/地铁线路名，只保留「剩余几站 + 到达时间」
+            final String arrivalClock = transitArrivalClock(all, etaMin);
+            final String rightMetric = !arrivalClock.isEmpty()
+                    ? arrivalClock : (!etaMin.isEmpty() ? (etaMin + "分") : "");
             if (!stopsStr.isEmpty()) {
                 spec.indicatorText = "剩" + stopsStr + "站";
                 spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
-                if (!etaMin.isEmpty()) {
-                    final String etaShort = etaMin + "分";
-                    spec.addText("B0", etaShort, 0xFF66E0A3, 0);
-                    spec.indicatorRightText = etaShort;
+                if (!rightMetric.isEmpty()) {
+                    spec.addText("B0", rightMetric, 0xFF66E0A3, 0);
+                    spec.indicatorRightText = rightMetric;
                     spec.indicatorRightColor = 0xFF66E0A3;
                 }
-            } else if (!etaMin.isEmpty()) {
-                spec.indicatorText = etaMin + "分";
+            } else if (!rightMetric.isEmpty()) {
+                spec.indicatorText = rightMetric;
                 spec.addText("B", spec.indicatorText, 0xFF66E0A3, 0);
             }
 
@@ -550,18 +561,20 @@ final class FluidTemplateRouter {
                 hasTransfer
         );
 
-        // 桌面指示窗不显示车次/地铁线路名，只保留「剩余几站 + 剩余时间」
+        // 桌面指示窗不显示车次/地铁线路名，只保留「剩余几站 + 到达时间」
+        final String arrivalClock = transitArrivalClock(all, etaMin);
+        final String rightMetric = !arrivalClock.isEmpty()
+                ? arrivalClock : (!etaMin.isEmpty() ? (etaMin + "分") : "");
         if (!stopsStr.isEmpty()) {
             spec.indicatorText = "剩" + stopsStr + "站";
             spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
-            if (!etaMin.isEmpty()) {
-                final String etaShort = etaMin + "分";
-                spec.addText("B0", etaShort, 0xFF66E0A3, 0);
-                spec.indicatorRightText = etaShort;
+            if (!rightMetric.isEmpty()) {
+                spec.addText("B0", rightMetric, 0xFF66E0A3, 0);
+                spec.indicatorRightText = rightMetric;
                 spec.indicatorRightColor = 0xFF66E0A3;
             }
-        } else if (!etaMin.isEmpty()) {
-            spec.indicatorText = etaMin + "分";
+        } else if (!rightMetric.isEmpty()) {
+            spec.indicatorText = rightMetric;
             spec.addText("B", spec.indicatorText, 0xFF66E0A3, 0);
         } else {
             spec.indicatorText = shortSummary(midNode, 6);
@@ -577,6 +590,36 @@ final class FluidTemplateRouter {
         // 公交/地铁乘车中同样仅在剩余 2 站、1 站、到站时触发震动
         spec.stateFingerprint = transitVibFingerprint(stopsNum);
         return spec;
+    }
+
+    private static String transitArrivalClock(String allText, String etaMin) {
+        final String rawClock = extractFirstGroup(ETA_CLOCK_PATTERN, allText, "");
+        if (!rawClock.isEmpty()) {
+            final int colon = rawClock.indexOf(':');
+            if (colon > 0 && colon < rawClock.length() - 1) {
+                try {
+                    final int h = Integer.parseInt(rawClock.substring(0, colon));
+                    final int m = Integer.parseInt(rawClock.substring(colon + 1));
+                    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+                        return String.format(Locale.US, "%02d:%02d", h, m);
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        if (etaMin != null && !etaMin.isEmpty()) {
+            try {
+                final int mins = Integer.parseInt(etaMin.trim());
+                if (mins > 0) {
+                    final Calendar cal = Calendar.getInstance();
+                    cal.setTimeInMillis(System.currentTimeMillis() + mins * 60_000L);
+                    return String.format(Locale.US, "%02d:%02d",
+                            cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE));
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return "";
     }
 
     // ------------------------------------------------------------------
@@ -632,6 +675,12 @@ final class FluidTemplateRouter {
         }
 
         // 品牌主题色（进度条 + 背景渐变）
+        final boolean isTaobaoFlash = "me.ele".equals(pkg)
+                && focus != null && focus.progressColor == 0xFFFF6200;
+        final boolean isJdDelivery = "com.jingdong.app.mall".equals(pkg) && !isExpress;
+        final boolean isMeituanDelivery = ("com.sankuai.meituan".equals(pkg)
+                || "com.sankuai.meituan.takeoutnew".equals(pkg)) && !isExpress;
+        final boolean useCustomTakeoutStyle = isTaobaoFlash || isJdDelivery || isMeituanDelivery;
         final int accentColor;
         final int gradStart;
         final int gradEnd;
@@ -641,7 +690,6 @@ final class FluidTemplateRouter {
             gradEnd = 0xFF171304;
         } else if ("me.ele".equals(pkg)) {
             // 淘宝闪购复用 me.ele 包名但携带橙色主题 #FF6200；饿了么原生为蓝色 #009DFF
-            final boolean isTaobaoFlash = focus != null && focus.progressColor == 0xFFFF6200;
             accentColor = isTaobaoFlash ? 0xFFFF6200 : 0xFF009DFF;
             gradStart = isTaobaoFlash ? 0xFF451E05 : 0xFF072D4A;
             gradEnd = isTaobaoFlash ? 0xFF1A0B03 : 0xFF041320;
@@ -667,6 +715,7 @@ final class FluidTemplateRouter {
                 isExpress ? "express-3step" : "delivery-3step", "center:common");
 
         final String etaMin = extractFirstGroup(ETA_MIN_PATTERN, statusAll, "");
+        final String etaClock = extractFirstGroup(ETA_CLOCK_PATTERN, statusAll, "");
         final String dist = distanceText(title, body);
         // 优先跟随 miui.focus.param 的 title（如「预计5分钟后接单」「骑手已到店」「取货中」「配送中」）
         final String mainText = !focusTitle.isEmpty() ? focusTitle
@@ -689,49 +738,134 @@ final class FluidTemplateRouter {
         spec.addText("C1", subText, 0xCCFFFFFF, 0);
         spec.addText("C2", subText, 0xCCFFFFFF, 0);
 
-        // 3 段进度条 + D12 进度节点图标：若 HyperOS 焦点通知提供了实时进度与滑块图标则优先使用
-        final int effPercent = (focus != null && focus.hasProgress()) ? focus.progress : percent;
-        final int effStep = (focus != null && focus.hasProgress())
-                ? (effPercent >= 80 ? 3 : (effPercent >= 35 ? 2 : 1))
-                : step;
+        // 3 节点进度条 + D12 进度节点图标：若 HyperOS 焦点通知提供了实时进度与滑块图标则优先使用
         final int effColor = (focus != null && focus.progressColor != 0)
                 ? focus.progressColor : accentColor;
         final byte[] d12 = (focus != null && focus.progressIconPng != null)
                 ? focus.progressIconPng
                 : drawProgressDotPng(effColor, isExpress ? "箱" : "骑");
-        spec.process = new FluidTemplateSpec.ProcessSpec(
-                3, effStep, effPercent, 0x33FFFFFF, effColor, d12, nodes);
-
-        // 桌面指示窗左侧 B：短标题直接跟随 focus.title（如「骑手已到店」「取货中」）；
-        // 若 focus.title 较长（如「预计5分钟后接单」）且有超级岛短态（如「待接单」），则用超级岛短态 + 右侧时间（如「待接单 5分」）。
-        final String leftLabel;
-        if (!focusTitle.isEmpty() && focusTitle.length() <= 6) {
-            leftLabel = focusTitle;
-        } else if (!focusIsland.isEmpty()) {
-            leftLabel = shortSummary(focusIsland, 6);
-        } else if (!focusTitle.isEmpty()) {
-            leftLabel = shortSummary(focusTitle, 6);
+        final boolean isDelivered = statusAll.contains("已送达") || statusAll.contains("已完成")
+                || statusAll.contains("已签收");
+        final boolean isCancelledOrRefund = statusAll.contains("退款") || statusAll.contains("已取消");
+        final int effStep;
+        if (useCustomTakeoutStyle) {
+            // 淘宝闪购 / 京东外卖 / 美团外卖：3 节点（接单-取货-送达）对应 2 段（ALL_STEPS=2），
+            // 将小米超级岛 0..100 总进度精确折算到当前段，避免段数错位和到达走不到末尾：
+            // 0..49 -> 第 1 段 (1, p*2)，50..99 -> 第 2 段 (2, (p-50)*2)，100 或已送达/已完成 -> (2, 100)。
+            // 退款/取消且不带 progress 时不下发假进度条。
+            if (isDelivered) {
+                effStep = 2;
+                spec.process = new FluidTemplateSpec.ProcessSpec(
+                        2, 2, 100, 0x33FFFFFF, effColor, d12, nodes);
+            } else if (focus != null && focus.hasProgress()) {
+                final int rawP = focus.progress;
+                final int segStep;
+                final int segPercent;
+                if (rawP >= 100) {
+                    segStep = 2;
+                    segPercent = 100;
+                } else if (rawP >= 50) {
+                    segStep = 2;
+                    segPercent = Math.min(100, (rawP - 50) * 2);
+                } else {
+                    segStep = 1;
+                    segPercent = Math.max(0, rawP * 2);
+                }
+                effStep = segStep;
+                spec.process = new FluidTemplateSpec.ProcessSpec(
+                        2, segStep, segPercent, 0x33FFFFFF, effColor, d12, nodes);
+            } else if (!isCancelledOrRefund) {
+                final int segStep = percent >= 50 ? 2 : 1;
+                final int segPercent = percent >= 50
+                        ? Math.min(100, (percent - 50) * 2)
+                        : Math.max(0, percent * 2);
+                effStep = segStep;
+                spec.process = new FluidTemplateSpec.ProcessSpec(
+                        2, segStep, segPercent, 0x33FFFFFF, effColor, d12, nodes);
+            } else {
+                effStep = step;
+            }
         } else {
-            leftLabel = !title.isEmpty() ? shortSummary(title, 6) : stageTag;
-        }
-        final String rightMetric = !etaMin.isEmpty() ? (etaMin + "分")
-                : (!dist.isEmpty() ? dist
-                : (!focusIsland.isEmpty() && !focusIsland.equals(leftLabel) ? shortSummary(focusIsland, 6) : ""));
-        spec.indicatorText = leftLabel;
-        spec.addText("B", leftLabel, 0xFFFFFFFF, 0);
-        if (!rightMetric.isEmpty() && !rightMetric.equals(leftLabel) && !leftLabel.contains(rightMetric)) {
-            spec.addText("B0", rightMetric, effColor, 0);
-            spec.indicatorRightText = rightMetric;
-            spec.indicatorRightColor = effColor;
+            final int effPercent = (focus != null && focus.hasProgress()) ? focus.progress : percent;
+            effStep = (focus != null && focus.hasProgress())
+                    ? (effPercent >= 80 ? 3 : (effPercent >= 35 ? 2 : 1))
+                    : step;
+            spec.process = new FluidTemplateSpec.ProcessSpec(
+                    3, effStep, effPercent, 0x33FFFFFF, effColor, d12, nodes);
         }
 
-        // 外卖/淘宝闪购的大卡主图（D1）与桌面指示窗简略/展开图标（A1/A）优先使用应用 Logo；
-        // 进度条滑块 D12 仍保留超级岛下发的骑手/等待图标。
+        final String leftLabel;
+        final String rightMetric;
+        if (useCustomTakeoutStyle) {
+            // 淘宝闪购（橙）/ 京东外卖（红）/ 美团外卖（黄）桌面详细视窗：
+            // 去掉开头 app logo（仅保留 A1 简略视窗 logo），左侧 B 显示对应品牌色阶段标题，右侧 B0 显示纯到达时间。
+            final int leftTitleColor = isMeituanDelivery ? 0xFFFFD100
+                    : (isJdDelivery ? (effColor != 0 ? effColor : 0xFFFF3B30) : effColor);
+            final String islandLeft = focus != null ? focus.islandLeftText.trim() : "";
+            final String islandRight = focus != null ? focus.islandRightText.trim() : "";
+            final String cleanIslandRight = islandRight.replace("预计", "").replace("送达", "").trim();
+            final String pureTime = !etaClock.isEmpty() ? etaClock
+                    : (cleanIslandRight.contains(":") ? cleanIslandRight
+                    : (!etaMin.isEmpty() ? (etaMin + "分") : ""));
+            if (!islandLeft.isEmpty()) {
+                leftLabel = shortSummary(islandLeft, 6);
+                rightMetric = (isDelivered || isCancelledOrRefund) ? ""
+                        : (!pureTime.isEmpty() && !pureTime.equals(leftLabel)
+                        ? shortSummary(pureTime, 8)
+                        : (!cleanIslandRight.isEmpty() && !cleanIslandRight.equals(leftLabel)
+                        ? shortSummary(cleanIslandRight, 8) : ""));
+            } else if (!islandRight.isEmpty() && !islandRight.contains(":") && !islandRight.contains("分")) {
+                leftLabel = shortSummary(islandRight, 6);
+                rightMetric = (isDelivered || isCancelledOrRefund) ? "" : pureTime;
+            } else if (!focusTitle.isEmpty() && focusTitle.length() <= 6
+                    && !focusTitle.contains(":") && !focusTitle.contains("分")) {
+                leftLabel = focusTitle;
+                rightMetric = (isDelivered || isCancelledOrRefund) ? "" : pureTime;
+            } else {
+                leftLabel = stageTag;
+                rightMetric = (isDelivered || isCancelledOrRefund) ? "" : pureTime;
+            }
+            spec.suppressArcIcon = true;
+            spec.indicatorText = leftLabel;
+            spec.addText("B", leftLabel, leftTitleColor, 0);
+            if (!rightMetric.isEmpty() && !rightMetric.equals(leftLabel) && !leftLabel.contains(rightMetric)) {
+                spec.addText("B0", rightMetric, 0xFFFFFFFF, 0);
+                spec.indicatorRightText = rightMetric;
+                spec.indicatorRightColor = 0xFFFFFFFF;
+            }
+        } else {
+            // 桌面指示窗左侧 B：短标题直接跟随 focus.title（如「骑手已到店」「取货中」）；
+            // 若 focus.title 较长（如「预计5分钟后接单」）且有超级岛短态（如「待接单」），则用超级岛短态 + 右侧时间（如「待接单 5分」）。
+            if (!focusTitle.isEmpty() && focusTitle.length() <= 6) {
+                leftLabel = focusTitle;
+            } else if (!focusIsland.isEmpty()) {
+                leftLabel = shortSummary(focusIsland, 6);
+            } else if (!focusTitle.isEmpty()) {
+                leftLabel = shortSummary(focusTitle, 6);
+            } else {
+                leftLabel = !title.isEmpty() ? shortSummary(title, 6) : stageTag;
+            }
+            rightMetric = !etaMin.isEmpty() ? (etaMin + "分")
+                    : (!dist.isEmpty() ? dist
+                    : (!focusIsland.isEmpty() && !focusIsland.equals(leftLabel) ? shortSummary(focusIsland, 6) : ""));
+            spec.indicatorText = leftLabel;
+            spec.addText("B", leftLabel, 0xFFFFFFFF, 0);
+            if (!rightMetric.isEmpty() && !rightMetric.equals(leftLabel) && !leftLabel.contains(rightMetric)) {
+                spec.addText("B0", rightMetric, effColor, 0);
+                spec.indicatorRightText = rightMetric;
+                spec.indicatorRightColor = effColor;
+            }
+        }
+
+        // 外卖大卡主图（D1）与简略指示窗（A1）优先使用应用 Logo；
+        // 淘宝闪购/京东外卖/美团外卖详细视窗按要求去掉开头 app logo（不写入 A 槽位）。
         final byte[] icon = (appIcon != null) ? appIcon
                 : ((focus != null && focus.mainIconPng != null) ? focus.mainIconPng
                 : drawBadgePng(isExpress ? "递" : "餐", effColor, 120));
         spec.addImage("D1", icon, false);
-        spec.addImage("A", icon, false);
+        if (!useCustomTakeoutStyle) {
+            spec.addImage("A", icon, false);
+        }
         spec.addImage("A1", icon, false);
 
         spec.setGradient(gradStart, gradEnd);

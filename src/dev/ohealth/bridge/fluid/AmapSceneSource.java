@@ -24,6 +24,7 @@ final class AmapSceneSource {
     private static WeakReference<Object> transitPage = new WeakReference<>(null);
     private static WeakReference<Object> transitNavigationPage = new WeakReference<>(null);
     private static boolean transitNavigationEnded;
+    private static boolean transitActive;
 
     private AmapSceneSource() {
     }
@@ -102,6 +103,10 @@ final class AmapSceneSource {
         });
     }
 
+    static synchronized void markTransitActive() {
+        transitActive = true;
+    }
+
     static synchronized void onTransitNavigationLabel(Object page, Object text) {
         if ("结束导航".equals(text)) {
             if (page != transitNavigationPage.get() || transitNavigationEnded) {
@@ -109,18 +114,39 @@ final class AmapSceneSource {
                 transitNavigationEnded = false;
                 Xp.log(TAG, "transit_navigation_started");
             }
-        } else if ("开始导航".equals(text) && page == transitNavigationPage.get() && !transitNavigationEnded) {
+        } else if ("开始导航".equals(text)
+                && ((page == transitNavigationPage.get() && !transitNavigationEnded) || transitActive)) {
             transitNavigationEnded = true;
             Xp.log(TAG, "transit_navigation_stopped");
-            endTransitPage(page, "navigation_stopped");
+            sendTransitEnd("navigation_stopped");
         }
     }
 
     private static synchronized void endTransitPage(Object page, String reason) {
-        if (page != transitPage.get()) {
+        if (page == null) {
+            return;
+        }
+        boolean matched = page == transitPage.get()
+                || page == transitNavigationPage.get()
+                || (transitActive && isTransitPage(page));
+        if (!matched) {
+            return;
+        }
+        sendTransitEnd(reason);
+    }
+
+    private static boolean isTransitPage(Object page) {
+        Object path = Xp.callMethod(page, "getJsPath");
+        return path instanceof String && ((String) path).startsWith("path://amap_bundle_busnavi/");
+    }
+
+    static synchronized void sendTransitEnd(String reason) {
+        if (!transitActive && transitPage.get() == null && transitNavigationPage.get() == null) {
             return;
         }
         transitPage.clear();
+        transitNavigationPage.clear();
+        transitActive = false;
         try {
             send(AmapSceneData.end(TRANSIT));
             Xp.log(TAG, "transit_page_end reason=" + reason);
@@ -138,9 +164,13 @@ final class AmapSceneSource {
         send(trip);
         if (trip.end) {
             transitPage.clear();
-        } else if (page != null && page != transitPage.get()) {
-            transitPage = new WeakReference<>(page);
-            Xp.log(TAG, "transit_page_bound");
+            transitActive = false;
+        } else {
+            transitActive = true;
+            if (page != null && page != transitPage.get()) {
+                transitPage = new WeakReference<>(page);
+                Xp.log(TAG, "transit_page_bound");
+            }
         }
     }
 
