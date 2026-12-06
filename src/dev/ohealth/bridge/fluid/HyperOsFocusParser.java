@@ -66,6 +66,8 @@ final class HyperOsFocusParser {
         String content = "";
         /** 补充副文（如 "剩余2km，约9分钟"）。 */
         String subContent = "";
+        /** 顶层 v1 描述文案（如美团外卖焦点通知中的运输状态 desc1）。 */
+        String desc1 = "";
         /** 高亮主文本（如取餐码 / 车牌 / 剩余分钟）。 */
         String highlightTitle = "";
         /** 高亮副文本。 */
@@ -194,6 +196,7 @@ final class HyperOsFocusParser {
                 data.title = firstNonEmpty(data.title, src.optString("title"), root.optString("title"));
                 data.content = firstNonEmpty(data.content, src.optString("content"), root.optString("content"));
                 data.subContent = firstNonEmpty(data.subContent, src.optString("subTitle"), root.optString("subTitle"));
+                data.desc1 = firstNonEmpty(data.desc1, src.optString("desc1"), root.optString("desc1"));
 
                 if (data.title.isEmpty() && !data.highlightTitle.isEmpty()) {
                     data.title = data.highlightTitle;
@@ -317,6 +320,7 @@ final class HyperOsFocusParser {
                 data.title = stripHtml(data.title);
                 data.content = stripHtml(data.content);
                 data.subContent = stripHtml(data.subContent);
+                data.desc1 = stripHtml(data.desc1);
                 data.highlightTitle = stripHtml(data.highlightTitle);
                 data.highlightContent = stripHtml(data.highlightContent);
                 data.islandText = stripHtml(data.islandText);
