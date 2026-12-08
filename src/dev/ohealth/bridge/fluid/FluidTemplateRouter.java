@@ -129,10 +129,25 @@ final class FluidTemplateRouter {
             return null;
         }
 
-        // 1) 取餐码 / 取件码（跨 App 识别：麦当劳/瑞幸/美团/饿了么/菜鸟/支付宝/京东/取单码）
-        final String pickupCode = extractPickupCode(all);
+        // 1) 取餐码 / 取件码（跨 App 识别：奶茶/咖啡/麦当劳/瑞幸/菜鸟/小爱记忆取餐码等；外卖配送流程不动）
+        String pickupCode = extractPickupCode(all);
+        if (pickupCode.isEmpty() && focus != null && !focus.isFoodDelivery()) {
+            final String pLabel = PickupCardHelper.extractPickupLabel(
+                    focus.islandLeftText, focus.islandText, safeTitle, safeBody);
+            if (pLabel != null) {
+                if (PickupCardHelper.looksLikeCode(focus.islandRightText)) {
+                    pickupCode = focus.islandRightText.trim();
+                } else if (PickupCardHelper.looksLikeCode(focus.highlightTitle)) {
+                    pickupCode = focus.highlightTitle.trim();
+                } else if (PickupCardHelper.looksLikeCode(safeTitle)) {
+                    pickupCode = safeTitle;
+                } else {
+                    pickupCode = PickupCardHelper.findCodeInText(all);
+                }
+            }
+        }
         if (!pickupCode.isEmpty() || "com.heytap.health:pickup".equals(pkg)) {
-            return buildAccessCode(pkg, safeTitle, safeBody, pickupCode, appIcon);
+            return buildAccessCode(pkg, safeTitle, safeBody, pickupCode, appIcon, notifIcon, focus);
         }
 
         // 2) 航班 / 高铁 / 12306：严格过滤，仅包含真实车次号或航班号的行程信息才走流体云，
@@ -182,44 +197,125 @@ final class FluidTemplateRouter {
     }
 
     // ------------------------------------------------------------------
-    // 场景 1：取餐码 / 取件码（access-code）
+    // 场景 1：取餐码 / 取件码（access-code 三态，集成自 WatchBridge 酷安@无心者眠）
     // ------------------------------------------------------------------
 
     private static FluidTemplateSpec buildAccessCode(String pkg, String title, String body,
-                                                     String code, byte[] appIcon) {
+                                                     String code, byte[] appIcon,
+                                                     byte[] notifIcon,
+                                                     HyperOsFocusParser.FocusData focus) {
         // 必须带 "center:" 前缀：jg0.f 只放行包含 "center:" 或 "custom:" 的 KEY_TYPES，
         // 否则会重置为 "center:common"；手表侧检查 contains("access-code")。
         final FluidTemplateSpec spec = new FluidTemplateSpec("access-code", "center:access-code");
         final String displayCode = code.isEmpty() ? firstShortToken(title, body) : code;
-        final String cardTitle = title.isEmpty() ? "取码提醒" : title;
-        final String detail = body.isEmpty() ? cardTitle : body;
+        final String pickupLabel = resolvePickupLabel(title, body, focus);
 
-        // 手表 Le6/b0;->d (access-code 分支) 严格映射：
-        //   C1 (hash 2126) -> a1 (第一大号取码文本)
-        //   C2 (hash 2127) -> b1 (第二行副文)
-        //   B1 (hash 2095) -> c1 (第三行标题/来源)
-        //   D20            -> Z0 (取码图标)
-        spec.addText("C1", !displayCode.isEmpty() ? displayCode : cardTitle, 0xFFFFFFFF, 0);
-        spec.addText("C2", detail, 0xCCFFFFFF, 0);
-        spec.addText("B1", cardTitle, 0xFFFFFFFF, 0);
-        if (!displayCode.isEmpty()) {
-            spec.addText("B4", displayCode, 0xFFFFFFFF, 0);
+        // C1（商户名）：pic_key 映射品牌 > 副文提取 > 正文提取 > 同码缓存 > 标签兜底，绝不用「实时活动」
+        String merchantCandidate = (focus != null && !focus.brandName.isEmpty())
+                ? focus.brandName : "";
+        if (merchantCandidate.isEmpty() && focus != null && !focus.subContent.isEmpty()) {
+            merchantCandidate = PickupCardHelper.merchantFromState(focus.subContent);
+        }
+        if (merchantCandidate.isEmpty() && focus != null && !focus.content.isEmpty()) {
+            merchantCandidate = PickupCardHelper.merchantFromState(focus.content);
+        }
+        if (merchantCandidate.isEmpty()) {
+            merchantCandidate = PickupCardHelper.merchantFromState(body);
+        }
+        if (merchantCandidate.isEmpty()) {
+            merchantCandidate = PickupCardHelper.merchantFromState(title);
+        }
+        String merchant = PickupCardHelper.cacheAndResolveMerchant(displayCode, merchantCandidate);
+        if (merchant.isEmpty()) {
+            if (!title.isEmpty() && !"实时活动".equals(title) && !title.equals(displayCode)) {
+                merchant = title;
+            } else {
+                merchant = pickupLabel;
+            }
         }
 
-        spec.indicatorText = displayCode.isEmpty() ? shortSummary(cardTitle, 6) : displayCode;
-        spec.addText("B", spec.indicatorText, 0xFFFFD166, 0);
+        // 码值强调色（B1 & B0）：超级岛主题色 > 品牌映射 > 白色兜底
+        final int focusColor = focus != null ? focus.progressColor : 0;
+        int codeColor = PickupCardHelper.cacheAndResolveColor(displayCode, focusColor);
+        if (codeColor == 0) {
+            codeColor = PickupCardHelper.brandAccentColor(merchant, title + " " + body);
+        }
+        if (codeColor == 0) {
+            codeColor = 0xFFFFFFFF;
+        }
 
-        final byte[] icon = appIcon != null ? appIcon : drawBadgePng("码", 0xFFFF9800, 120);
-        spec.addImage("D20", icon, false);
-        spec.addImage("D1", icon, false);
-        spec.addImage("A1", icon, false);
+        // 手表 Le6/b0;->d (access-code 分支) 严格三槽映射：
+        //   C1 -> a1 (36sp 商户名 #FFE7E7E7)
+        //   C2 -> b1 (24sp 取餐码标签 #FF8F8F8F)
+        //   B1 -> c1 (48sp 大号取餐码，带品牌色)
+        spec.addText("C1", merchant, 0xFFE7E7E7, 0);
+        spec.addText("C2", pickupLabel, 0xFF8F8F8F, 0);
+        spec.addText("B1", !displayCode.isEmpty() ? displayCode : merchant, codeColor, 0);
 
-        spec.setGradient(0xFF472B08, 0xFF1A1105);
-        spec.legacyB1 = displayCode.isEmpty() ? cardTitle : (displayCode + " · " + cardTitle);
-        spec.legacyC1 = detail;
+        // 收起态胶囊：[A0][B0] 布局，留空 B 让 A0 图标靠左，B0 显示「取餐码 B609」
+        final String capsuleRight = !displayCode.isEmpty()
+                ? (pickupLabel + " " + displayCode) : shortSummary(merchant, 8);
+        spec.indicatorText = "";
+        spec.suppressArcIcon = true;
+        spec.addText("B0", capsuleRight, codeColor, 0);
+        spec.indicatorRightText = capsuleRight;
+        spec.indicatorRightColor = codeColor;
+
+        // 槽位铁律（WatchBridge）：access-code 胶囊只发 A0+D1 同一品牌 Logo（绝不发 A1/D20，防止双图），
+        // 展开大卡右侧商品实拍图仅走 D19 大 WebP (>=20KB) 分片。
+        final byte[] rawLogo = (focus != null && focus.mainIconPng != null && focus.mainIconPng.length > 0)
+                ? focus.mainIconPng
+                : (notifIcon != null && notifIcon.length > 0 ? notifIcon : appIcon);
+        byte[] logo = PickupCardHelper.cacheAndResolveLogo(displayCode, rawLogo);
+        if (logo == null || logo.length == 0) {
+            logo = drawBadgePng("码", 0xFFFF9800, 120);
+        }
+        if (logo != null && logo.length > 0) {
+            final byte[] logoNonced = PickupCardHelper.pngWithNonce(logo, PickupCardHelper.nextPngNonce());
+            spec.addImage("A0", logoNonced, false);
+            spec.addImage("D1", logoNonced, false);
+        }
+
+        final byte[] rawProduct = PickupCardHelper.cacheAndResolveProductRaw(
+                displayCode, focus != null ? focus.productRawPng : null);
+        if (rawProduct != null && rawProduct.length > 0) {
+            final byte[] pngSrc = PickupCardHelper.pngWithNonce(
+                    rawProduct, PickupCardHelper.nextPngNonce());
+            byte[] webp19 = PickupCardHelper.toWebPForBigCard(rawProduct);
+            if (webp19 != null) {
+                webp19 = PickupCardHelper.webpWithNonce(webp19, PickupCardHelper.nextWebpNonce());
+            }
+            final String md519 = (webp19 == null) ? null : (FluidCardPayload.md5Hex(webp19) + "_webp");
+            spec.addWebpImage("D19", pngSrc, webp19, md519, 130);
+        }
+
+        spec.setGradient(0xFF2B2B2E, 0xFF141416);
+        spec.pickupCode = displayCode;
+        spec.legacyB1 = displayCode.isEmpty() ? merchant : (displayCode + " · " + merchant);
+        spec.legacyC1 = pickupLabel;
         spec.defaultC = spec.legacyB1;
-        spec.stateFingerprint = ("code:" + displayCode).hashCode();
+        // 震动指纹基于业务内容，不含图片 nonce，避免延迟静默重推时误震动
+        spec.stateFingerprint = ("code:" + displayCode + "|" + merchant + "|" + pickupLabel).hashCode();
         return spec;
+    }
+
+    private static String resolvePickupLabel(String title, String body,
+                                             HyperOsFocusParser.FocusData focus) {
+        final String found = PickupCardHelper.extractPickupLabel(
+                focus != null ? focus.islandLeftText : null,
+                focus != null ? focus.islandText : null,
+                title,
+                body);
+        if (found == null) {
+            return "取餐码";
+        }
+        if ("取餐".equals(found)) {
+            return "取餐码";
+        }
+        if ("取件".equals(found)) {
+            return "取件码";
+        }
+        return found;
     }
 
     // ------------------------------------------------------------------

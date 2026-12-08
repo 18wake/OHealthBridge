@@ -38,7 +38,13 @@ final class FluidCardPayload {
         //    仅由场景按需显式指定（如导航转向箭头），收起后的简略视窗继续通过 A1 展示应用 logo）
         final ArrayList<Bundle> imageItems = new ArrayList<>(spec.images.size() + 1);
         for (FluidTemplateSpec.ImageItem img : spec.images) {
-            imageItems.add(imageItem(img.level, img.bytes, img.square, md5Hex(img.bytes)));
+            final Bundle item = imageItem(img.level, img.bytes, img.square, md5Hex(img.bytes));
+            if (img.webpBytes != null && img.webpMd5 != null && !img.webpMd5.isEmpty()) {
+                item.putString("webp_md5", img.webpMd5);
+                item.putByteArray("webp_bytes", img.webpBytes);
+                item.putInt("webp_max_width", img.webpMaxWidth > 0 ? img.webpMaxWidth : 130);
+            }
+            imageItems.add(item);
         }
         if (spec.process != null && spec.process.d12Bytes != null && spec.process.d12Bytes.length > 0) {
             final String d12Md5 = md5Hex(spec.process.d12Bytes);
