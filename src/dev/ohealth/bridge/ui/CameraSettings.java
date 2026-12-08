@@ -105,6 +105,17 @@ public final class CameraSettings {
         return value == null || value;
     }
 
+    public static boolean isWatchCardEnabled(XposedModule module, Context context) {
+        attach(module);
+        Boolean value = read(context, "watch_card_enabled");
+        return value == null || value;
+    }
+
+    public static boolean isWatchCardEnabled(Context context) {
+        Boolean value = read(context, "watch_card_enabled");
+        return value == null || value;
+    }
+
     /** 读取失败或字段缺失时返回 null，调用方可据此决定回退策略。 */
     public static Boolean read(Context context, String key) {
         RemoteProbe probe = probeRemote(key);

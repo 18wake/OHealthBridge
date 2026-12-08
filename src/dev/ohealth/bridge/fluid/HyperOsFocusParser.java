@@ -93,6 +93,10 @@ final class HyperOsFocusParser {
         byte[] progressIconPng;
         /** 从 {@code miui.focus.rv*} 自定义 RemoteViews 提取的全部可见文本（按界面顺序）。 */
         final List<String> rvTexts = new ArrayList<>();
+        /** 从 {@code miui.focus.pics} / JSON 键名识别的品牌名（如 "蜜雪冰城"）。 */
+        String brandName = "";
+        /** 从 {@code miui.focus.rv*} 提取的原始分辨率商品图 PNG（供 {@code D19} WebP 分片使用）。 */
+        byte[] productRawPng;
 
         boolean hasText() {
             return !title.isEmpty() || !content.isEmpty() || !highlightTitle.isEmpty() || !rvTexts.isEmpty();
@@ -354,6 +358,9 @@ final class HyperOsFocusParser {
                     mainPicKey = firstNonEmpty(islandPicKey, src.optString("tickerPic"),
                             src.optString("pic"), root.optString("pic"));
                 }
+                data.brandName = PickupCardHelper.extractBrandNameFromPics(pics, rawJson);
+            } else if (pics != null) {
+                data.brandName = PickupCardHelper.extractBrandNameFromPics(pics, "");
             }
 
             // 7) 标准 Notification.EXTRA_PROGRESS 兜底
@@ -366,16 +373,25 @@ final class HyperOsFocusParser {
                 }
             }
 
-            // 8) miui.focus.pics 提取图标（若指定 key 没取到，遍历 pics 找最佳转向/主图标兜底）
+            // 8) miui.focus.pics 提取图标（优先 ticker_pic/ado_pic，跳过关闭勾 mark_v2）
             if (pics != null) {
-                if (mainPicKey.isEmpty() && pics.containsKey(KEY_FOCUS_PIC_TICKER)) {
-                    mainPicKey = KEY_FOCUS_PIC_TICKER;
+                if (mainPicKey.isEmpty()) {
+                    if (pics.containsKey(KEY_FOCUS_PIC_TICKER)) {
+                        mainPicKey = KEY_FOCUS_PIC_TICKER;
+                    } else if (pics.containsKey("miui.focus.pic_ado_pic")) {
+                        mainPicKey = "miui.focus.pic_ado_pic";
+                    }
                 }
                 data.mainIconPng = extractPicPng(pics, mainPicKey, ctx, sbn.getPackageName());
                 if (data.mainIconPng == null) {
                     data.mainIconPng = findFallbackFocusPic(pics, progressPicKey, ctx, sbn.getPackageName());
                 }
                 data.progressIconPng = extractPicPng(pics, progressPicKey, ctx, sbn.getPackageName());
+            }
+
+            // 8b) 从超级岛 RemoteViews 提取大尺寸商品实拍图（原始分辨率 PNG，供 D19 WebP 分片）
+            if (!data.isFoodDelivery()) {
+                data.productRawPng = PickupCardHelper.extractIslandProductRawPng(extras, sbn.getNotification());
             }
 
             // 9) 只要存在自定义焦点 RemoteViews（miui.focus.rv / rv.island.expand / rvBar），
@@ -453,7 +469,7 @@ final class HyperOsFocusParser {
                 continue;
             }
             final String low = k.toLowerCase();
-            if (low.contains("bg") || low.contains("app_icon") || low.contains("logo")) {
+            if (low.contains("bg") || low.contains("app_icon") || low.contains("logo") || low.contains("mark")) {
                 continue;
             }
             if (low.contains("turn") || low.contains("arrow") || low.contains("nav")

@@ -27,7 +27,8 @@ class WatchH264Encoder(
     private val useExtendedHeader: Boolean,
     private val streamOutputProvider: () -> OutputStream?,
     private val zoomProvider: () -> Float,
-    private val onStreamBroken: () -> Unit = {}
+    private val onStreamBroken: () -> Unit = {},
+    private val onFrameProduced: () -> Unit = {}
 ) {
     companion object {
         private const val TAG = "MiOppoBridge-H264"
@@ -103,6 +104,7 @@ class WatchH264Encoder(
                                     raw
                                 }
                                 writeFramedPacket(payload, info.presentationTimeUs)
+                                onFrameProduced()
                             }
                         }
                     } catch (t: Throwable) {

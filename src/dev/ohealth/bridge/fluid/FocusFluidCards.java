@@ -9,6 +9,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.service.notification.StatusBarNotification;
 
 import java.lang.reflect.Method;
@@ -27,6 +29,7 @@ import dev.ohealth.bridge.util.Diag;
 /** 管理扩展流体云卡片，支持小米超级岛双通道分拣与去重。 */
 final class FocusFluidCards {
     private static final String PROXY = "com.miui.personalassistant";
+    private static final String VOICE_ASSIST_PROXY = "com.miui.voiceassist";
     private static final String PREFS = "ohealth_bridge_focus_cards";
 
     private final boolean enabled;
@@ -36,6 +39,9 @@ final class FocusFluidCards {
     private final Method remove;
     private final Map<String, Card> cards = new HashMap<>();
     private final Map<String, String> lastSig = new HashMap<>();
+    private final Map<String, String> keyToCardId = new HashMap<>();
+    private final Map<String, String> pickupCodeToCardId = new HashMap<>();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile Set<String> trackedPackages;
 
     FocusFluidCards(boolean enabled, Object postTarget, Method post, Object removeTarget, Method remove) {
@@ -80,7 +86,9 @@ final class FocusFluidCards {
             return false;
         }
         Notification n = sbn.getNotification();
-        if (n == null || !hasFocusParam(n.extras)) {
+        boolean hasFocus = n != null && (hasFocusParam(n.extras)
+                || (VOICE_ASSIST_PROXY.equals(pkg) && HyperOsFocusParser.hasAnyFocusRv(n.extras)));
+        if (!hasFocus) {
             return false;
         }
 
@@ -100,7 +108,7 @@ final class FocusFluidCards {
             return false;
         }
 
-        String id = cardId(sbn);
+        String id = effectiveCardId(sbn);
         SharedPreferences prefs = prefs(context);
         if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0
                 || n.visibility == Notification.VISIBILITY_SECRET) {
@@ -109,9 +117,13 @@ final class FocusFluidCards {
             return false;
         }
 
-        boolean proxy = PROXY.equals(pkg);
+        boolean voiceAssist = VOICE_ASSIST_PROXY.equals(pkg);
+        boolean proxy = PROXY.equals(pkg) || voiceAssist;
         boolean directlyWhitelisted = !proxy && supports(cl, pkg);
         if (!proxy && !directlyWhitelisted) {
+            return false;
+        }
+        if (voiceAssist && isTransientVoiceAssistState(n.extras)) {
             return false;
         }
 
@@ -130,7 +142,18 @@ final class FocusFluidCards {
             return false;
         }
 
-        String target = directlyWhitelisted ? pkg : targetForProxy(cl, title + " " + text);
+        String target;
+        if (directlyWhitelisted) {
+            target = pkg;
+        } else if (voiceAssist) {
+            if (!isVoiceAssistPickup(title, text, focus)) {
+                return false;
+            }
+            target = supports(cl, "com.heytap.health:pickup")
+                    ? "com.heytap.health:pickup" : "com.MobileTicket";
+        } else {
+            target = targetForProxy(cl, title + " " + text);
+        }
         if (target == null) {
             return false;
         }
@@ -144,15 +167,28 @@ final class FocusFluidCards {
             return true;
         }
 
-        byte[] icon = appIcon(context, target.indexOf(':') < 0 ? target : pkg);
-        byte[] picture = focus != null && focus.mainIconPng != null ? focus.mainIconPng
+        final byte[] icon = appIcon(context, target.indexOf(':') < 0 ? target : pkg);
+        final byte[] picture = focus != null && focus.mainIconPng != null ? focus.mainIconPng
                 : FluidNotificationContent.iconPng(context, n.getLargeIcon());
         FluidTemplateSpec spec = FluidTemplateRouter.route(target, title, text, icon, picture, focus);
         if (spec == null) {
             return false;
         }
 
-        int fingerprint = progressFingerprint(focus, new String[]{title, text}, spec, picture);
+        // 取餐码/取件码：按码值合并同一张表端卡片 ID，避免摘要帧与主岛并存造成双卡
+        if ("access-code".equals(spec.sceneName) && !spec.pickupCode.isEmpty()) {
+            synchronized (cards) {
+                String stable = pickupCodeToCardId.get(spec.pickupCode);
+                if (stable == null) {
+                    stable = String.valueOf(0x61000000 | (spec.pickupCode.hashCode() & 0x1fffffff));
+                    pickupCodeToCardId.put(spec.pickupCode, stable);
+                }
+                id = stable;
+                keyToCardId.put(sbn.getKey(), stable);
+            }
+        }
+
+        final int fingerprint = progressFingerprint(focus, new String[]{title, text}, spec, picture);
         Card previous;
         String stored;
         synchronized (cards) {
@@ -167,11 +203,15 @@ final class FocusFluidCards {
             withdraw(prefs, id);
         }
         int alert = shouldAlert(!target.equals(stored), previous, spec) ? 1 : 0;
-        post.invoke(postTarget, FluidCardPayload.build(target, title, text, spec, Integer.parseInt(id), alert));
+        final int cardNumId = Integer.parseInt(id);
+        post.invoke(postTarget, FluidCardPayload.build(target, title, text, spec, cardNumId, alert));
         synchronized (cards) {
             cards.put(id, new Card(target, connection, fingerprint, spec));
         }
         prefs.edit().putString(id, target).apply();
+        if (previous == null && "access-code".equals(spec.sceneName)) {
+            schedulePickupImageRefresh(target, title, text, icon, picture, focus, id, cardNumId);
+        }
         record("sent " + spec.sceneName);
         return true;
     }
@@ -193,7 +233,26 @@ final class FocusFluidCards {
             }
         }
         clearSig(sbn.getKey());
-        withdraw(prefs(context), cardId(sbn));
+        String id;
+        boolean stillReferenced = false;
+        synchronized (cards) {
+            String mapped = keyToCardId.remove(sbn.getKey());
+            id = mapped != null ? mapped : cardId(sbn);
+            if (mapped != null) {
+                for (String otherId : keyToCardId.values()) {
+                    if (mapped.equals(otherId)) {
+                        stillReferenced = true;
+                        break;
+                    }
+                }
+                if (!stillReferenced) {
+                    pickupCodeToCardId.values().remove(mapped);
+                }
+            }
+        }
+        if (!stillReferenced) {
+            withdraw(prefs(context), id);
+        }
     }
 
     private static boolean hasOtherActiveBaiduOngoing(Context context, String removedKey) {
@@ -259,9 +318,15 @@ final class FocusFluidCards {
                 if (!accepts(sbn)) {
                     continue;
                 }
-                String id = cardId(sbn);
+                String id = effectiveCardId(sbn);
                 try {
                     if (tryHandlePosted(context, sbn, connection)) {
+                        synchronized (cards) {
+                            String mapped = keyToCardId.get(sbn.getKey());
+                            if (mapped != null) {
+                                id = mapped;
+                            }
+                        }
                         liveIds.add(id);
                     } else {
                         withdraw(prefs, id);
@@ -276,6 +341,43 @@ final class FocusFluidCards {
                 withdraw(prefs, id);
             }
         }
+    }
+
+    private static boolean isTransientVoiceAssistState(Bundle extras) {
+        if (extras == null) {
+            return false;
+        }
+        String raw = extras.getString("miui.focus.param");
+        if (raw == null || raw.trim().isEmpty()) {
+            raw = extras.getString("miui.focus.param.custom");
+        }
+        if (raw == null || raw.isEmpty()) {
+            return false;
+        }
+        return raw.contains("xiaoai_thinking")
+                || raw.contains("\"autoplay\":true")
+                || raw.contains("\"islandProperty\":0")
+                || raw.contains("\"islandTimeout\":10")
+                || raw.contains("\"记忆中\"");
+    }
+
+    private static boolean isVoiceAssistPickup(String title, String text,
+                                               HyperOsFocusParser.FocusData focus) {
+        String all = (title == null ? "" : title) + " " + (text == null ? "" : text);
+        if (!FluidTemplateRouter.extractPickupCode(all).isEmpty()) {
+            return true;
+        }
+        if (focus != null && !focus.isFoodDelivery()) {
+            String label = PickupCardHelper.extractPickupLabel(
+                    focus.islandLeftText, focus.islandText, title, text);
+            if (label != null) {
+                return PickupCardHelper.looksLikeCode(focus.islandRightText)
+                        || PickupCardHelper.looksLikeCode(focus.highlightTitle)
+                        || PickupCardHelper.looksLikeCode(title)
+                        || !PickupCardHelper.findCodeInText(all).isEmpty();
+            }
+        }
+        return false;
     }
 
     private static boolean hasFocusParam(Bundle extras) {
@@ -305,6 +407,7 @@ final class FocusFluidCards {
     private static Set<String> buildTrackedPackages(ClassLoader cl) {
         Set<String> set = new HashSet<>();
         set.add(PROXY);
+        set.add(VOICE_ASSIST_PROXY);
         try {
             Object def = OHealthCompat.getDefaultApps(cl);
             if (def instanceof Collection) {
@@ -399,6 +502,43 @@ final class FocusFluidCards {
         return !previous.navOffRoute && previous.navAngle == spec.navAngle
                 && previous.navMeters >= 0 && spec.navMeters >= 0
                 && spec.navMeters <= previous.navMeters + 30 && spec.navBucket > previous.navBucket;
+    }
+
+    private void schedulePickupImageRefresh(final String target, final String title,
+                                            final String text, final byte[] icon,
+                                            final byte[] picture,
+                                            final HyperOsFocusParser.FocusData focus,
+                                            final String cardIdStr, final int cardNumId) {
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    synchronized (cards) {
+                        if (!cards.containsKey(cardIdStr)) {
+                            return;
+                        }
+                    }
+                    FluidTemplateSpec retrySpec = FluidTemplateRouter.route(
+                            target, title, text, icon, picture, focus);
+                    if (retrySpec != null) {
+                        post.invoke(postTarget,
+                                FluidCardPayload.build(target, title, text, retrySpec, cardNumId, 0));
+                        record("pickup_image_refresh");
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }, 1500L);
+    }
+
+    private String effectiveCardId(StatusBarNotification sbn) {
+        synchronized (cards) {
+            String mapped = keyToCardId.get(sbn.getKey());
+            if (mapped != null) {
+                return mapped;
+            }
+        }
+        return cardId(sbn);
     }
 
     private static String cardId(StatusBarNotification sbn) {

@@ -58,6 +58,8 @@ final class FluidTemplateSpec {
     String legacyC1 = "";
     String legacyC2 = "";
     String defaultC = "";
+    /** 取餐码/取件码场景专用：规范化码值，用于多条通知去重合并同一张表端卡片。 */
+    String pickupCode = "";
 
     /** 关键节点震动指纹：指纹变化时才触发一次震动（1），否则静默刷新（0）。 */
     int stateFingerprint;
@@ -100,7 +102,17 @@ final class FluidTemplateSpec {
 
     FluidTemplateSpec addImage(String level, byte[] bytes, boolean square) {
         if (level != null && bytes != null && bytes.length > 0) {
-            images.add(new ImageItem(level, bytes, square));
+            images.add(new ImageItem(level, bytes, square, null, null, 0));
+        }
+        return this;
+    }
+
+    FluidTemplateSpec addWebpImage(String level, byte[] pngBytes, byte[] webpBytes,
+                                   String webpMd5, int webpMaxWidth) {
+        if (level != null && ((pngBytes != null && pngBytes.length > 0)
+                || (webpBytes != null && webpBytes.length > 0))) {
+            images.add(new ImageItem(level, pngBytes != null ? pngBytes : webpBytes,
+                    false, webpBytes, webpMd5, webpMaxWidth));
         }
         return this;
     }
@@ -144,11 +156,22 @@ final class FluidTemplateSpec {
         final String level;
         final byte[] bytes;
         final boolean square;
+        final byte[] webpBytes;
+        final String webpMd5;
+        final int webpMaxWidth;
 
         ImageItem(String level, byte[] bytes, boolean square) {
+            this(level, bytes, square, null, null, 0);
+        }
+
+        ImageItem(String level, byte[] bytes, boolean square,
+                  byte[] webpBytes, String webpMd5, int webpMaxWidth) {
             this.level = level;
             this.bytes = bytes;
             this.square = square;
+            this.webpBytes = webpBytes;
+            this.webpMd5 = webpMd5;
+            this.webpMaxWidth = webpMaxWidth;
         }
     }
 

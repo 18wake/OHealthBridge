@@ -90,6 +90,17 @@ public final class RemoteSettings {
      */
     public static boolean writeFlags(boolean enabled, boolean fluidEnabled,
                                      boolean audioBridgeEnabled, boolean audioPreferPhoneEnabled) {
+        return writeFlags(enabled, fluidEnabled, audioBridgeEnabled, audioPreferPhoneEnabled, true);
+    }
+
+    /**
+     * 把跨进程功能开关写入远端 SharedPreferences。
+     *
+     * @return true 表示框架支持远端存储且写入已提交；false 表示需要回退到旧通道。
+     */
+    public static boolean writeFlags(boolean enabled, boolean fluidEnabled,
+                                     boolean audioBridgeEnabled, boolean audioPreferPhoneEnabled,
+                                     boolean watchCardEnabled) {
         try {
             XposedService service = awaitService();
             if (service == null) {
@@ -107,6 +118,7 @@ public final class RemoteSettings {
                     .putBoolean("fluid_enabled", fluidEnabled)
                     .putBoolean("audio_bridge_enabled", audioBridgeEnabled)
                     .putBoolean("audio_prefer_phone_enabled", audioBridgeEnabled && audioPreferPhoneEnabled)
+                    .putBoolean("watch_card_enabled", watchCardEnabled)
                     .commit();
         } catch (Throwable t) {
             return false;

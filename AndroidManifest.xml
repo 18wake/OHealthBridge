@@ -25,6 +25,12 @@
             android:authorities="dev.ohealth.bridge.camera.settings"
             android:exported="true" />
 
+        <!-- 融合设备中心手表卡：OPPO 健康与小米互联服务之间的跨进程状态同步通道（WatchBridge）。 -->
+        <provider
+            android:name="dev.ohealth.bridge.watchcard.WatchStateProvider"
+            android:authorities="dev.ohealth.bridge.watch.state"
+            android:exported="true" />
+
         <activity
             android:name="dev.ohealth.bridge.ui.ConfigActivity"
             android:exported="true">

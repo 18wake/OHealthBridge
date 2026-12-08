@@ -24,6 +24,9 @@ import dev.ohealth.bridge.fluid.AmapRouteSource;
 import dev.ohealth.bridge.fluid.BaiduTransitHook;
 import dev.ohealth.bridge.fluid.FluidGates;
 import dev.ohealth.bridge.util.Diag;
+import dev.ohealth.bridge.watchcard.FindWatchDispatcher;
+import dev.ohealth.bridge.watchcard.HeytapBattery;
+import dev.ohealth.bridge.watchcard.MilinkWatchCard;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam;
@@ -151,6 +154,17 @@ public class HookEntry extends XposedModule {
                 installAudioWhenEnabled(cl);
                 return;
             }
+            if ("com.milink.service".equals(pkg)) {
+                synchronized (HookEntry.class) {
+                    if (sInstalled || !"ready".equals(phase)) {
+                        return;
+                    }
+                    sInstalled = true;
+                }
+                Xp.setAppClassLoader(cl);
+                installWatchCardWhenEnabled(cl, appInfo);
+                return;
+            }
             if (!TARGET_PKG.equals(pkg)) {
                 return;
             }
@@ -185,6 +199,10 @@ public class HookEntry extends XposedModule {
             }
             if (Config.get().audioBridge) {
                 OppoHealthAudioHooks.install(this, cl, appInfo);
+            }
+            if (Config.get().watchCard) {
+                HeytapBattery.install(this, cl, appInfo, sProcessName);
+                FindWatchDispatcher.install(this, cl, appInfo, sProcessName);
             }
             Diag.record("audio_bridge_enabled", String.valueOf(Config.get().audioBridge));
             installUiGateHooks();
@@ -235,6 +253,20 @@ public class HookEntry extends XposedModule {
                             boolean preferPhone = dev.ohealth.bridge.ui.CameraSettings.isAudioPreferPhoneEnabled(
                                     HookEntry.this, context);
                             XiaomiInCallHooks.install(HookEntry.this, cl, preferPhone);
+                        }
+                        return result;
+                    }
+                });
+    }
+
+    private void installWatchCardWhenEnabled(final ClassLoader cl,
+                                             final android.content.pm.ApplicationInfo appInfo) {
+        Xp.hookMethod(Application.class, "attachBaseContext", new Class<?>[]{Context.class},
+                new Xp.MethodHook() {
+                    @Override protected Object after(XposedInterface.Chain chain, Object result) {
+                        Context context = (Context) chain.getArg(0);
+                        if (context != null && dev.ohealth.bridge.ui.CameraSettings.isWatchCardEnabled(HookEntry.this, context)) {
+                            MilinkWatchCard.install(HookEntry.this, cl, appInfo, sProcessName);
                         }
                         return result;
                     }
