@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -57,7 +59,17 @@ class XiaomiCameraRcsClient(
         const val CB_MODE_CHANGED = "com.xiaomi.wearable.onCapturingModeChanged"
         const val CB_RECORDING_CHANGED = "com.xiaomi.wearable.onRecordingStateChanged"
         const val CB_GROUP_OWNER_DIED = "com.xiaomi.wearable.onGroupOwnerDied"
+
+        private const val FALLBACK_START_DELAY_MS = 350L
+        private const val COLD_START_WINDOW_MS = 4500L
+        private const val COLD_START_DISCONNECT_GRACE_MS = 1500L
+        private const val STEADY_DISCONNECT_GRACE_MS = 500L
+        private const val COLD_START_RETRY_DELAY_MS = 300L
+        private const val FRAME_RECOVERY_MIN_DELAY_MS = 150L
+        private const val MAX_COLD_START_RETRIES = 2
     }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var service: IRemoteControl? = null
@@ -73,21 +85,77 @@ class XiaomiCameraRcsClient(
     private var pendingHeight: Int = 360
     private var pendingFps: Int = 20
 
+    @Volatile
+    private var connectStartMs: Long = 0L
+
+    @Volatile
+    private var pendingDisconnect: Boolean = false
+
+    @Volatile
+    private var lastState3Ms: Long = 0L
+
+    @Volatile
+    private var coldStartRetryCount: Int = 0
+
+    @Volatile
+    private var stopped: Boolean = false
+
+    private val fallbackStartRunnable = Runnable {
+        if (!stopped && !streaming && service != null) {
+            maybeStartStreaming(force = false)
+        }
+    }
+
+    private val coldStartRetryRunnable = Runnable {
+        if (!stopped && pendingDisconnect && service != null) {
+            BridgeLog.diag(TAG, "Cold-start retry startStreaming (#$coldStartRetryCount)")
+            maybeStartStreaming(force = true)
+        }
+    }
+
+    private val disconnectRunnable = Runnable {
+        if (!stopped && pendingDisconnect) {
+            pendingDisconnect = false
+            BridgeLog.diag(TAG, "Confirmed camera disconnect after grace period")
+            listener.onCameraDisconnected()
+        }
+    }
+
     private val clientStub = object : IRemoteControlClient.Stub() {
         override fun onStreamingServerStateChanged(state: Int, extras: Bundle?) {
-            BridgeLog.d(TAG, "onStreamingServerStateChanged state=$state")
+            BridgeLog.diag(TAG, "onStreamingServerStateChanged state=$state")
+            if (stopped) return
             when (state) {
                 2 -> {
+                    mainHandler.removeCallbacks(fallbackStartRunnable)
+                    mainHandler.removeCallbacks(coldStartRetryRunnable)
+                    mainHandler.removeCallbacks(disconnectRunnable)
+                    pendingDisconnect = false
                     listener.onCameraReady()
                     // Camera activity is now ready/resumed: always (re)send startStreaming with codec_surface
                     maybeStartStreaming(force = true)
                 }
-                // state=3 (streaming stopped): this is how Xiaomi Camera reports that the phone-side
-                // camera page went away. Report it as a disconnect so the session can quietly tear down
-                // while the watch keeps showing the last frame instead of being kicked out.
+                // state=3 (streaming stopped) can fire transiently during Xiaomi Camera cold start
+                // (surface/capture session handoff) before the real preview stabilizes.
+                // Debounce it inside a grace window instead of immediately tearing down the session.
                 3 -> {
                     streaming = false
-                    listener.onCameraDisconnected()
+                    val now = SystemClock.uptimeMillis()
+                    lastState3Ms = now
+                    pendingDisconnect = true
+                    mainHandler.removeCallbacks(disconnectRunnable)
+                    val inColdStartWindow = (now - connectStartMs) in 0L..COLD_START_WINDOW_MS
+                    val graceMs = if (inColdStartWindow) {
+                        COLD_START_DISCONNECT_GRACE_MS
+                    } else {
+                        STEADY_DISCONNECT_GRACE_MS
+                    }
+                    mainHandler.postDelayed(disconnectRunnable, graceMs)
+                    if (inColdStartWindow && coldStartRetryCount < MAX_COLD_START_RETRIES) {
+                        coldStartRetryCount++
+                        mainHandler.removeCallbacks(coldStartRetryRunnable)
+                        mainHandler.postDelayed(coldStartRetryRunnable, COLD_START_RETRY_DELAY_MS)
+                    }
                 }
                 0 -> streaming = false
             }
@@ -112,7 +180,11 @@ class XiaomiCameraRcsClient(
                     BridgeLog.d(TAG, "onRecordingStateChanged state=$state")
                     listener.onRecordingStateChanged(state)
                 }
-                CB_GROUP_OWNER_DIED -> listener.onCameraDisconnected()
+                CB_GROUP_OWNER_DIED -> {
+                    pendingDisconnect = false
+                    mainHandler.removeCallbacksAndMessages(null)
+                    if (!stopped) listener.onCameraDisconnected()
+                }
             }
         }
 
@@ -128,13 +200,15 @@ class XiaomiCameraRcsClient(
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            if (stopped) return
             BridgeLog.d(TAG, "Connected to Xiaomi RemoteControlService")
             val rcs = IRemoteControl.Stub.asInterface(binder)
             service = rcs
             try {
                 val ret = rcs.register(clientStub)
-                BridgeLog.d(TAG, "register() returned $ret")
-                maybeStartStreaming()
+                BridgeLog.diag(TAG, "register() returned $ret")
+                mainHandler.removeCallbacks(fallbackStartRunnable)
+                mainHandler.postDelayed(fallbackStartRunnable, FALLBACK_START_DELAY_MS)
             } catch (t: Throwable) {
                 BridgeLog.e(TAG, "register() failed: ${t.message}", t)
             }
@@ -142,13 +216,31 @@ class XiaomiCameraRcsClient(
 
         override fun onServiceDisconnected(name: ComponentName?) {
             BridgeLog.d(TAG, "Disconnected from Xiaomi RemoteControlService")
+            pendingDisconnect = false
+            mainHandler.removeCallbacksAndMessages(null)
             service = null
             streaming = false
-            listener.onCameraDisconnected()
+            if (!stopped) listener.onCameraDisconnected()
+        }
+    }
+
+    fun onFrameProduced() {
+        if (!stopped && pendingDisconnect && SystemClock.uptimeMillis() - lastState3Ms >= FRAME_RECOVERY_MIN_DELAY_MS) {
+            pendingDisconnect = false
+            streaming = true
+            mainHandler.removeCallbacks(disconnectRunnable)
+            mainHandler.removeCallbacks(coldStartRetryRunnable)
+            BridgeLog.diag(TAG, "Recovered from transient state=3 (frames flowing)")
         }
     }
 
     fun connectAndStartStreaming(surface: Surface, width: Int, height: Int, fps: Int) {
+        stopped = false
+        pendingDisconnect = false
+        coldStartRetryCount = 0
+        lastState3Ms = 0L
+        connectStartMs = SystemClock.uptimeMillis()
+
         pendingSurface = surface
         pendingWidth = width
         pendingHeight = height
@@ -248,6 +340,9 @@ class XiaomiCameraRcsClient(
     }
 
     fun stopAndDisconnect() {
+        stopped = true
+        pendingDisconnect = false
+        mainHandler.removeCallbacksAndMessages(null)
         val rcs = service
         if (rcs != null) {
             try {
