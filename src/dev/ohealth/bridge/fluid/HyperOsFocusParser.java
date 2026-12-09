@@ -19,7 +19,9 @@ import android.util.Log;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 小米澎湃 OS（HyperOS）焦点通知（{@code miui.focus.param} + {@code miui.focus.pics}）解析器。
@@ -62,6 +64,8 @@ final class HyperOsFocusParser {
         boolean cancelled;
         /** 主标题（如 "23米后左转" / "骑手配送中" / "京A·D12345"）。 */
         String title = "";
+        /** 主副标题（如百度打车 {@code baseInfo.subTitle} 中的车型 "白·东风风神E70"）。 */
+        String subTitle = "";
         /** 主正文（如 "到马路斜对面" / "预计12:35送达"）。 */
         String content = "";
         /** 补充副文（如 "剩余2km，约9分钟"）。 */
@@ -93,6 +97,8 @@ final class HyperOsFocusParser {
         byte[] progressIconPng;
         /** 从 {@code miui.focus.rv*} 自定义 RemoteViews 提取的全部可见文本（按界面顺序）。 */
         final List<String> rvTexts = new ArrayList<>();
+        /** 从 {@code miui.focus.rv*} 提取的 控件名 -> 文本 映射。 */
+        final Map<String, String> rvViews = new LinkedHashMap<>();
         /** 从 {@code miui.focus.pics} / JSON 键名识别的品牌名（如 "蜜雪冰城"）。 */
         String brandName = "";
         /** 从 {@code miui.focus.rv*} 提取的原始分辨率商品图 PNG（供 {@code D19} WebP 分片使用）。 */
@@ -110,6 +116,12 @@ final class HyperOsFocusParser {
             return "foodDelivery".equalsIgnoreCase(scene)
                     || "food_delivery".equalsIgnoreCase(business)
                     || "takeout".equalsIgnoreCase(business);
+        }
+
+        boolean isCarHailing() {
+            return "carHailing".equalsIgnoreCase(scene)
+                    || "taxi".equalsIgnoreCase(business)
+                    || "ride_hailing".equalsIgnoreCase(business);
         }
     }
 
@@ -160,6 +172,7 @@ final class HyperOsFocusParser {
                 final JSONObject baseInfo = src.optJSONObject("baseInfo");
                 if (baseInfo != null) {
                     data.title = firstNonEmpty(data.title, baseInfo.optString("title"));
+                    data.subTitle = firstNonEmpty(data.subTitle, baseInfo.optString("subTitle"));
                     data.content = firstNonEmpty(data.content, baseInfo.optString("content"));
                     data.subContent = firstNonEmpty(data.subContent, baseInfo.optString("subContent"));
                 }
@@ -254,6 +267,7 @@ final class HyperOsFocusParser {
                         final JSONObject right = big.optJSONObject("imageTextInfoRight");
                         final JSONObject left = big.optJSONObject("imageTextInfoLeft");
                         final JSONObject digit = big.optJSONObject("fixedWidthDigitInfo");
+                        final JSONObject sameDigit = big.optJSONObject("sameWidthDigitInfo");
                         final JSONObject directText = big.optJSONObject("textInfo");
                         if (right != null) {
                             final JSONObject ti = right.optJSONObject("textInfo");
@@ -275,6 +289,13 @@ final class HyperOsFocusParser {
                         }
                         if (data.islandText.isEmpty() && digit != null) {
                             data.islandText = firstNonEmpty(digit.optString("digit"), digit.optString("content"));
+                        }
+                        if (sameDigit != null) {
+                            final String sd = joinNonEmpty("", sameDigit.optString("digit"), sameDigit.optString("content"));
+                            data.islandRightText = firstNonEmpty(data.islandRightText, sd);
+                            if (data.islandText.isEmpty()) {
+                                data.islandText = firstNonEmpty(sd, sameDigit.optString("digit"), sameDigit.optString("content"));
+                            }
                         }
                         if (left != null) {
                             final JSONObject ti = left.optJSONObject("textInfo");
@@ -322,6 +343,7 @@ final class HyperOsFocusParser {
 
                 // 清理淘宝闪购/饿了么等在 baseInfo.title 里带入的 <font color='...'> 富文本标签
                 data.title = stripHtml(data.title);
+                data.subTitle = stripHtml(data.subTitle);
                 data.content = stripHtml(data.content);
                 data.subContent = stripHtml(data.subContent);
                 data.desc1 = stripHtml(data.desc1);

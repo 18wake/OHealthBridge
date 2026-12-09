@@ -99,7 +99,7 @@ final class FocusFluidCards {
             String quickText = ex != null
                     ? String.valueOf(ex.getCharSequence(Notification.EXTRA_TEXT, "")) : "";
             String quickTicker = n.tickerText != null ? n.tickerText.toString() : "";
-            if (!FluidTemplateRouter.isBaiduTaxiNotification(quickTitle, quickText + " " + quickTicker)) {
+            if (!isBaiduTaxi(ex, quickTitle, quickText + " " + quickTicker)) {
                 return true;
             }
         }
@@ -158,7 +158,8 @@ final class FocusFluidCards {
             return false;
         }
         if (BaiduTransitHook.BAIDU_MAP_PKG.equals(target)
-                && !FluidTemplateRouter.isBaiduTaxiNotification(title, text)) {
+                && !isBaiduTaxi(n.extras, title, text)
+                && (focus == null || !focus.isCarHailing())) {
             withdraw(prefs, id);
             return true;
         }
@@ -202,11 +203,44 @@ final class FocusFluidCards {
         if (stored != null && !target.equals(stored)) {
             withdraw(prefs, id);
         }
-        int alert = shouldAlert(!target.equals(stored), previous, spec) ? 1 : 0;
+        final boolean nextPickup1MinAlerted;
+        final boolean nextArrivedAlerted;
+        final boolean nextTrip3MinAlerted;
+        final int alert;
+        if ("taxi-2step".equals(spec.sceneName) && !spec.taxiStage.isEmpty()) {
+            boolean reset = previous == null || !"taxi-2step".equals(previous.scene)
+                    || "calling".equals(spec.taxiStage);
+            boolean p1 = !reset && previous.taxiPickup1MinAlerted;
+            boolean arr = !reset && previous.taxiArrivedAlerted;
+            boolean t3 = !reset && previous.taxiTrip3MinAlerted;
+            boolean fire = false;
+            if ("approaching".equals(spec.taxiStage)
+                    && spec.taxiEtaMin >= 0 && spec.taxiEtaMin <= 1 && !p1) {
+                p1 = true;
+                fire = true;
+            } else if ("arrived".equals(spec.taxiStage) && !arr) {
+                arr = true;
+                fire = true;
+            } else if ("in_trip".equals(spec.taxiStage)
+                    && spec.taxiEtaMin >= 0 && spec.taxiEtaMin <= 3 && !t3) {
+                t3 = true;
+                fire = true;
+            }
+            nextPickup1MinAlerted = p1;
+            nextArrivedAlerted = arr;
+            nextTrip3MinAlerted = t3;
+            alert = fire ? 1 : 0;
+        } else {
+            nextPickup1MinAlerted = false;
+            nextArrivedAlerted = false;
+            nextTrip3MinAlerted = false;
+            alert = shouldAlert(!target.equals(stored), previous, spec) ? 1 : 0;
+        }
         final int cardNumId = Integer.parseInt(id);
         post.invoke(postTarget, FluidCardPayload.build(target, title, text, spec, cardNumId, alert));
         synchronized (cards) {
-            cards.put(id, new Card(target, connection, fingerprint, spec));
+            cards.put(id, new Card(target, connection, fingerprint, spec,
+                    nextPickup1MinAlerted, nextArrivedAlerted, nextTrip3MinAlerted));
         }
         prefs.edit().putString(id, target).apply();
         if (previous == null && "access-code".equals(spec.sceneName)) {
@@ -225,7 +259,8 @@ final class FocusFluidCards {
         if (BaiduTransitHook.BAIDU_MAP_PKG.equals(pkg) && n != null
                 && ((n.flags & Notification.FLAG_ONGOING_EVENT) != 0
                 || (n.flags & Notification.FLAG_FOREGROUND_SERVICE) != 0)) {
-            boolean isTaxi = n.extras != null && FluidTemplateRouter.isBaiduTaxiNotification(
+            boolean isTaxi = n.extras != null && isBaiduTaxi(
+                    n.extras,
                     AmapFluidBridge.clean(n.extras.getCharSequence(Notification.EXTRA_TITLE)),
                     AmapFluidBridge.clean(n.extras.getCharSequence(Notification.EXTRA_TEXT)));
             if (!isTaxi && !hasOtherActiveBaiduOngoing(context, sbn.getKey())) {
@@ -280,7 +315,8 @@ final class FocusFluidCards {
                         && (on.flags & Notification.FLAG_FOREGROUND_SERVICE) == 0) {
                     continue;
                 }
-                boolean isTaxi = on.extras != null && FluidTemplateRouter.isBaiduTaxiNotification(
+                boolean isTaxi = on.extras != null && isBaiduTaxi(
+                        on.extras,
                         AmapFluidBridge.clean(on.extras.getCharSequence(Notification.EXTRA_TITLE)),
                         AmapFluidBridge.clean(on.extras.getCharSequence(Notification.EXTRA_TEXT)));
                 if (!isTaxi) {
@@ -390,6 +426,23 @@ final class FocusFluidCards {
         }
         String custom = extras.getString("miui.focus.param.custom");
         return custom != null && !custom.trim().isEmpty();
+    }
+
+    private static boolean isBaiduTaxi(Bundle extras, String title, String text) {
+        if (FluidTemplateRouter.isBaiduTaxiNotification(title, text)) {
+            return true;
+        }
+        if (extras == null) {
+            return false;
+        }
+        String raw = extras.getString("miui.focus.param");
+        if (raw == null || raw.trim().isEmpty()) {
+            raw = extras.getString("miui.focus.param.custom");
+        }
+        if (raw == null || raw.isEmpty()) {
+            return false;
+        }
+        return raw.contains("\"carHailing\"") || raw.contains("\"business\":\"taxi\"");
     }
 
     private boolean isTrackedPackage(ClassLoader cl, String pkg) {
@@ -632,8 +685,12 @@ final class FocusFluidCards {
         final int navMeters;
         final int navBucket;
         final boolean navOffRoute;
+        final boolean taxiPickup1MinAlerted;
+        final boolean taxiArrivedAlerted;
+        final boolean taxiTrip3MinAlerted;
 
-        Card(String pkg, String connection, int fingerprint, FluidTemplateSpec spec) {
+        Card(String pkg, String connection, int fingerprint, FluidTemplateSpec spec,
+             boolean taxiPickup1MinAlerted, boolean taxiArrivedAlerted, boolean taxiTrip3MinAlerted) {
             this.pkg = pkg;
             this.connection = connection;
             this.fingerprint = fingerprint;
@@ -643,6 +700,9 @@ final class FocusFluidCards {
             this.navMeters = spec.navMeters;
             this.navBucket = spec.navBucket;
             this.navOffRoute = spec.navOffRoute;
+            this.taxiPickup1MinAlerted = taxiPickup1MinAlerted;
+            this.taxiArrivedAlerted = taxiArrivedAlerted;
+            this.taxiTrip3MinAlerted = taxiTrip3MinAlerted;
         }
     }
 }
