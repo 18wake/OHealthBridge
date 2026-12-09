@@ -73,6 +73,7 @@ final class AmapSceneData {
         if (has(all, "司机已接单", "接驾中", "等待接驾", "司机正在", "司机已到达",
                 "司机距", "司机距离", "正在派单", "正在叫车", "正在为您叫车", "乘车中",
                 "乘客已上车", "已上车前往", "订单已取消", "订单已完成", "行程已结束")
+                || (!routeChannel && has(all, "正在呼叫", "正在前往目的地", "行程已开始"))
                 || (FluidTemplateRouter.hasRidePlate(all) && has(all, "司机", "接驾", "上车", "打车"))) {
             return fromText(AmapSceneSource.TAXI, title, body);
         }
@@ -113,6 +114,10 @@ final class AmapSceneData {
                 JSONObject params = child(source, "param");
                 String title = first(params, "title", "shortTitle", "ticker");
                 String body = first(params, "content");
+                String des = first(params, "des", "desc1");
+                if (!des.isEmpty() && !body.contains(des)) {
+                    body = body.isEmpty() ? des : (body + " · " + des);
+                }
                 return fromText(type, title, body, -1, -1, params.optInt("progress", -1));
             }
             if (type == AmapSceneSource.TRANSIT) {

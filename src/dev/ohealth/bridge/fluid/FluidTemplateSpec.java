@@ -75,6 +75,12 @@ final class FluidTemplateSpec {
     /** 偏航/重新规划路线标记：由 false 转为 true 时震动提醒一次。 */
     boolean navOffRoute;
 
+    /** 打车专属震动判定字段（仅 {@code sceneName == "taxi-2step"} 时有效）：
+     *  "calling" / "approaching" / "arrived" / "in_trip" / "ended"。 */
+    String taxiStage = "";
+    /** 打车当前剩余分钟数（-1 表示未知）。 */
+    int taxiEtaMin = -1;
+
     FluidTemplateSpec(String sceneName, String keyTypes) {
         this.sceneName = sceneName;
         this.keyTypes = keyTypes;
