@@ -1,10 +1,10 @@
-$ErrorActionPreference = 'Continue'
+﻿$ErrorActionPreference = 'Continue'
 $ROOT = $PSScriptRoot
 $T = Join-Path (Split-Path $ROOT) 'analysis\tools'
 $BT = Join-Path $T 'android-sdk\build-tools\34.0.0'
 $AJ = Join-Path $T 'android-sdk\platforms\android-34\android.jar'
 $BUILD = Join-Path $ROOT 'build'
-$OUT = Join-Path $ROOT 'OHealthBridge-v2.93fix.apk'
+$OUT = Join-Path $ROOT 'OHealthBridge-v2.95.apk'
 $KotlinLib = $env:KOTLIN_LIB
 if (-not $KotlinLib) {
     $compiler = Get-ChildItem "$env:USERPROFILE\.gradle\wrapper\dists" -Filter 'kotlin-compiler-embeddable-1.9.23.jar' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
