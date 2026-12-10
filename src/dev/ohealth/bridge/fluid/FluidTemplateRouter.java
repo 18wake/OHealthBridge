@@ -477,6 +477,7 @@ final class FluidTemplateRouter {
         spec.addImage("A1", icon, false);
 
         spec.setGradient(0xFF0A2F52, 0xFF061524);
+        spec.travelNo = number;
         spec.legacyB1 = headline;
         spec.legacyC1 = sub1;
         spec.legacyC2 = sub2;

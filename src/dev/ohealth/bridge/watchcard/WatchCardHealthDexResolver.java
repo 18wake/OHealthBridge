@@ -21,6 +21,7 @@ import java.io.FileOutputStream;
 import java.util.List;
 import java.util.Properties;
 
+import dev.ohealth.bridge.Xp;
 import io.github.libxposed.api.XposedModule;
 
 /**
@@ -31,7 +32,7 @@ import io.github.libxposed.api.XposedModule;
 final class WatchCardHealthDexResolver {
 
     private static final String TAG = "OHealthBridge.WatchCard";
-    private static final String SCHEMA_VERSION = "1";
+    private static final String SCHEMA_VERSION = "2";
     private static final String CACHE_FILE_NAME = "ohealth_bridge_watchcard_health_dexkit.properties";
 
     private static volatile boolean sNativeLoaded;
@@ -61,6 +62,9 @@ final class WatchCardHealthDexResolver {
 
         String findDeviceProtoClass = "";
         String findWatchInfoProtoClass = "";
+        String findMessageEventClass = "";
+        String findSenderClass = "";
+        String findSenderMethod = "";
 
         boolean hasBatteryHooks() {
             return (!batteryBusinessClass.isEmpty() && !batteryOnMessageMethod.isEmpty())
@@ -83,7 +87,9 @@ final class WatchCardHealthDexResolver {
 
         Targets cached = readCache(cacheFile, apkStamp);
         if (cached != null) {
-            Log.i(TAG, "HealthDexKit: loaded cached targets stamp=" + apkStamp);
+            Xp.log(TAG, "HealthDexKit: loaded cached targets stamp=" + apkStamp
+                    + " findSender=" + cached.findSenderClass + "#" + cached.findSenderMethod
+                    + " findMsg=" + cached.findMessageEventClass);
             sCachedTargets = cached;
             return cached;
         }
@@ -260,28 +266,77 @@ final class WatchCardHealthDexResolver {
                 }
             }
 
-            // 6. 可选 FindDeviceProto / FindWatchInfo 结构定位（带 status/action 字段的 Protobuf 消息）
-            MethodData findStatusBuilder = bridge.findMethod(FindMethod.create()
+            // 6. 找手表完整链路（FindWatchPresenter -> FindDeviceProto / MessageEvent / sender）
+            MethodData sendFindMsg = bridge.findMethod(FindMethod.create()
                     .matcher(MethodMatcher.create()
-                            .name("setStatus")
                             .paramTypes(int.class)
-                            .addCaller(MethodMatcher.create()
-                                    .addUsingString("sendFindDeviceMsg")))).singleOrNull();
-            if (findStatusBuilder != null) {
-                MethodDataList buildCallers = findStatusBuilder.getCallers();
-                if (buildCallers != null) {
-                    for (MethodData c : buildCallers) {
-                        MethodDataList inv = c.getInvokes();
-                        if (inv != null) {
-                            for (MethodData i : inv) {
-                                if ("newBuilder".equals(i.getMethodName()) && i.getParamCount() == 0) {
-                                    targets.findDeviceProtoClass = i.getClassName();
+                            .returnType(boolean.class)
+                            .addUsingString("sendFindDeviceMsg() status: "))).singleOrNull();
+            if (sendFindMsg == null) {
+                sendFindMsg = bridge.findMethod(FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                                .paramTypes(int.class)
+                                .returnType(boolean.class)
+                                .addUsingString("sendFindDeviceMsg"))).singleOrNull();
+            }
+            if (sendFindMsg != null) {
+                MethodDataList inv = sendFindMsg.getInvokes();
+                if (inv != null) {
+                    for (MethodData i : inv) {
+                        if ("<init>".equals(i.getMethodName()) && i.getParamCount() == 3) {
+                            List<String> pts = i.getParamTypeNames();
+                            if (pts.size() == 3 && "int".equals(pts.get(0))
+                                    && "int".equals(pts.get(1)) && "byte[]".equals(pts.get(2))) {
+                                targets.findMessageEventClass = i.getClassName();
+                            }
+                        } else if ("newBuilder".equals(i.getMethodName()) && i.getParamCount() == 0) {
+                            targets.findDeviceProtoClass = i.getClassName();
+                        }
+                    }
+                    for (MethodData i : inv) {
+                        if (i.getParamCount() == 1 && "boolean".equals(i.getReturnTypeName())) {
+                            List<String> pts = i.getParamTypeNames();
+                            if (pts.size() == 1) {
+                                String p0 = pts.get(0);
+                                if ((!targets.findMessageEventClass.isEmpty()
+                                        && targets.findMessageEventClass.equals(p0))
+                                        || (targets.findMessageEventClass.isEmpty()
+                                        && p0.endsWith(".MessageEvent"))) {
+                                    targets.findSenderClass = i.getClassName();
+                                    targets.findSenderMethod = i.getMethodName();
+                                    if (targets.findMessageEventClass.isEmpty()) {
+                                        targets.findMessageEventClass = p0;
+                                    }
                                     break;
                                 }
                             }
                         }
-                        if (!targets.findDeviceProtoClass.isEmpty()) {
-                            break;
+                    }
+                }
+            }
+            if (targets.findDeviceProtoClass.isEmpty()) {
+                MethodData findStatusBuilder = bridge.findMethod(FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                                .name("setStatus")
+                                .paramTypes(int.class)
+                                .addCaller(MethodMatcher.create()
+                                        .addUsingString("sendFindDeviceMsg")))).singleOrNull();
+                if (findStatusBuilder != null) {
+                    MethodDataList buildCallers = findStatusBuilder.getCallers();
+                    if (buildCallers != null) {
+                        for (MethodData c : buildCallers) {
+                            MethodDataList inv = c.getInvokes();
+                            if (inv != null) {
+                                for (MethodData i : inv) {
+                                    if ("newBuilder".equals(i.getMethodName()) && i.getParamCount() == 0) {
+                                        targets.findDeviceProtoClass = i.getClassName();
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!targets.findDeviceProtoClass.isEmpty()) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -315,13 +370,16 @@ final class WatchCardHealthDexResolver {
             }
 
             long cost = System.currentTimeMillis() - startMs;
-            Log.i(TAG, "HealthDexKit resolved in " + cost + "ms:"
+            Xp.log(TAG, "HealthDexKit resolved in " + cost + "ms:"
                     + " batteryBiz=" + targets.batteryBusinessClass + "#" + targets.batteryOnMessageMethod
                     + " ext=" + targets.eventExtClass + "#" + targets.isBatteryMethod
                     + " info=" + targets.batteryInfoClass
                     + " udi=" + targets.userDeviceInfoClass
                     + " dm=" + targets.dmHeytapClass
-                    + " msg=" + targets.messageEventClass);
+                    + " msg=" + targets.messageEventClass
+                    + " findSender=" + targets.findSenderClass + "#" + targets.findSenderMethod
+                    + " findMsg=" + targets.findMessageEventClass
+                    + " findProto=" + targets.findDeviceProtoClass);
         } catch (Throwable t) {
             Log.w(TAG, "HealthDexKit scan error: " + t.getMessage(), t);
         }
@@ -362,6 +420,9 @@ final class WatchCardHealthDexResolver {
         t.messageEventGetDataMethod = props.getProperty("messageEventGetDataMethod", "");
         t.findDeviceProtoClass = props.getProperty("findDeviceProtoClass", "");
         t.findWatchInfoProtoClass = props.getProperty("findWatchInfoProtoClass", "");
+        t.findMessageEventClass = props.getProperty("findMessageEventClass", "");
+        t.findSenderClass = props.getProperty("findSenderClass", "");
+        t.findSenderMethod = props.getProperty("findSenderMethod", "");
         return t;
     }
 
@@ -389,6 +450,9 @@ final class WatchCardHealthDexResolver {
             props.setProperty("messageEventGetDataMethod", t.messageEventGetDataMethod);
             props.setProperty("findDeviceProtoClass", t.findDeviceProtoClass);
             props.setProperty("findWatchInfoProtoClass", t.findWatchInfoProtoClass);
+            props.setProperty("findMessageEventClass", t.findMessageEventClass);
+            props.setProperty("findSenderClass", t.findSenderClass);
+            props.setProperty("findSenderMethod", t.findSenderMethod);
             try (FileOutputStream fos = new FileOutputStream(cacheFile)) {
                 props.store(fos, "OHealthBridge WatchCard Health DexKit Cache");
             }

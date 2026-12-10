@@ -67,8 +67,30 @@ public class WatchStateProvider extends ContentProvider {
                     prefs.edit().putString(KEY_MACS, join(macs)).apply();
                 }
                 String safeModel = model == null ? "" : model.replace(':', ' ').trim();
+                if (safeModel.isEmpty()) {
+                    String existing = prefs.getString(PREFIX + mac, "");
+                    String[] exParts = existing.split(":", 3);
+                    if (exParts.length >= 3 && !exParts[2].isEmpty()) {
+                        safeModel = exParts[2];
+                    }
+                }
                 prefs.edit().putString(PREFIX + mac,
                         pct + ":" + System.currentTimeMillis() + ":" + safeModel).apply();
+                out.putBoolean("ok", true);
+                return out;
+            }
+            if ("markOffline".equals(method)) {
+                SharedPreferences.Editor ed = prefs.edit();
+                for (String m : macList()) {
+                    String existing = prefs.getString(PREFIX + m, "");
+                    String[] exParts = existing.split(":", 3);
+                    if (exParts.length >= 1 && !exParts[0].isEmpty()) {
+                        String exModel = exParts.length >= 3 ? exParts[2] : "";
+                        ed.putString(PREFIX + m, exParts[0] + ":0:" + exModel);
+                    }
+                }
+                ed.putString("find_state", "");
+                ed.apply();
                 out.putBoolean("ok", true);
                 return out;
             }
@@ -118,7 +140,8 @@ public class WatchStateProvider extends ContentProvider {
                     out.putBoolean("dedup", true);
                     return out;
                 }
-                String next = "start".equals(cur) ? "stop" : "start";
+                boolean currentlyRinging = "start".equals(cur) && (now - prev) < 180000L;
+                String next = currentlyRinging ? "stop" : "start";
                 prefs.edit().putString("find_state", next).putLong("find_ts", now).apply();
                 out.putBoolean("ok", true);
                 out.putString("state", next);

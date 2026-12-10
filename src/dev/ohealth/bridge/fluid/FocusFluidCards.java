@@ -18,6 +18,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -41,6 +42,8 @@ final class FocusFluidCards {
     private final Map<String, String> lastSig = new HashMap<>();
     private final Map<String, String> keyToCardId = new HashMap<>();
     private final Map<String, String> pickupCodeToCardId = new HashMap<>();
+    private final Map<String, String> travelNoToCardId = new HashMap<>();
+    private final Map<String, Runnable> expiryTasks = new HashMap<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile Set<String> trackedPackages;
 
@@ -89,6 +92,7 @@ final class FocusFluidCards {
         boolean hasFocus = n != null && (hasFocusParam(n.extras)
                 || (VOICE_ASSIST_PROXY.equals(pkg) && HyperOsFocusParser.hasAnyFocusRv(n.extras)));
         if (!hasFocus) {
+            withdrawByKeyIfTracked(context, sbn);
             return false;
         }
 
@@ -173,6 +177,7 @@ final class FocusFluidCards {
                 : FluidNotificationContent.iconPng(context, n.getLargeIcon());
         FluidTemplateSpec spec = FluidTemplateRouter.route(target, title, text, icon, picture, focus);
         if (spec == null) {
+            withdrawByKeyIfTracked(context, sbn);
             return false;
         }
 
@@ -183,6 +188,23 @@ final class FocusFluidCards {
                 if (stable == null) {
                     stable = String.valueOf(0x61000000 | (spec.pickupCode.hashCode() & 0x1fffffff));
                     pickupCodeToCardId.put(spec.pickupCode, stable);
+                }
+                id = stable;
+                keyToCardId.put(sbn.getKey(), stable);
+            }
+        } else if ("travel".equals(spec.sceneName) && !spec.travelNo.isEmpty()) {
+            synchronized (cards) {
+                String stable = travelNoToCardId.get(spec.travelNo);
+                if (stable == null) {
+                    stable = String.valueOf(0x62000000 | (spec.travelNo.hashCode() & 0x1fffffff));
+                    travelNoToCardId.put(spec.travelNo, stable);
+                }
+                Iterator<Map.Entry<String, String>> it = keyToCardId.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry<String, String> entry = it.next();
+                    if (stable.equals(entry.getValue()) && !sbn.getKey().equals(entry.getKey())) {
+                        it.remove();
+                    }
                 }
                 id = stable;
                 keyToCardId.put(sbn.getKey(), stable);
@@ -243,6 +265,12 @@ final class FocusFluidCards {
                     nextPickup1MinAlerted, nextArrivedAlerted, nextTrip3MinAlerted));
         }
         prefs.edit().putString(id, target).apply();
+        if (focus != null && focus.islandTimeoutSec >= 30) {
+            Context appCtx = context.getApplicationContext();
+            scheduleExpiry(appCtx != null ? appCtx : context, id, focus.islandTimeoutSec * 1000L);
+        } else {
+            cancelExpiry(id);
+        }
         if (previous == null && "access-code".equals(spec.sceneName)) {
             schedulePickupImageRefresh(target, title, text, icon, picture, focus, id, cardNumId);
         }
@@ -268,6 +296,18 @@ final class FocusFluidCards {
             }
         }
         clearSig(sbn.getKey());
+        boolean stillReferenced = withdrawByKeyIfTracked(context, sbn);
+        if (PROXY.equals(pkg) || VOICE_ASSIST_PROXY.equals(pkg)) {
+            Xp.log("OHealthBridge.Fluid", "removed_cb pkg=" + pkg
+                    + " id=" + effectiveCardId(sbn) + " stillRef=" + stillReferenced);
+        }
+    }
+
+    private boolean withdrawByKeyIfTracked(Context context, StatusBarNotification sbn)
+            throws ReflectiveOperationException {
+        if (context == null || sbn == null) {
+            return false;
+        }
         String id;
         boolean stillReferenced = false;
         synchronized (cards) {
@@ -281,13 +321,17 @@ final class FocusFluidCards {
                     }
                 }
                 if (!stillReferenced) {
-                    pickupCodeToCardId.values().remove(mapped);
+                    while (pickupCodeToCardId.values().remove(mapped)) {
+                    }
+                    while (travelNoToCardId.values().remove(mapped)) {
+                    }
                 }
             }
         }
         if (!stillReferenced) {
             withdraw(prefs(context), id);
         }
+        return stillReferenced;
     }
 
     private static boolean hasOtherActiveBaiduOngoing(Context context, String removedKey) {
@@ -598,20 +642,81 @@ final class FocusFluidCards {
         return String.valueOf(0x60000000 | (sbn.getKey().hashCode() & 0x1fffffff));
     }
 
-    private void withdraw(SharedPreferences prefs, String id) throws ReflectiveOperationException {
+    private void scheduleExpiry(final Context appCtx, final String id, long delayMs) {
+        if (appCtx == null || id == null || delayMs <= 0L) {
+            return;
+        }
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                synchronized (cards) {
+                    expiryTasks.remove(id);
+                }
+                try {
+                    withdraw(prefs(appCtx), id);
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        synchronized (cards) {
+            Runnable old = expiryTasks.put(id, task);
+            if (old != null) {
+                mainHandler.removeCallbacks(old);
+            }
+        }
+        mainHandler.postDelayed(task, delayMs);
+    }
+
+    private void cancelExpiry(String id) {
+        if (id == null) {
+            return;
+        }
+        Runnable old;
+        synchronized (cards) {
+            old = expiryTasks.remove(id);
+        }
+        if (old != null) {
+            mainHandler.removeCallbacks(old);
+        }
+    }
+
+    private void withdraw(SharedPreferences prefs, final String id) throws ReflectiveOperationException {
+        cancelExpiry(id);
         String pkg = prefs.getString(id, null);
+        Card removedCard;
+        synchronized (cards) {
+            removedCard = cards.remove(id);
+            while (pickupCodeToCardId.values().remove(id)) {
+            }
+            while (travelNoToCardId.values().remove(id)) {
+            }
+        }
+        if (pkg == null && removedCard != null) {
+            pkg = removedCard.pkg;
+        }
         if (pkg == null) {
             return;
         }
-        Bundle payload = new Bundle();
+        final Bundle payload = new Bundle();
         payload.putString("sbn_package", pkg);
         payload.putInt("sbn_id", Integer.parseInt(id));
         remove.invoke(removeTarget, payload);
         prefs.edit().remove(id).apply();
-        synchronized (cards) {
-            cards.remove(id);
-        }
-        record("removed");
+        record("removed pkg=" + pkg + " id=" + id);
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                synchronized (cards) {
+                    if (cards.containsKey(id)) {
+                        return;
+                    }
+                }
+                try {
+                    remove.invoke(removeTarget, payload);
+                } catch (Throwable ignored) {
+                }
+            }
+        }, 600L);
     }
 
     private static boolean supports(ClassLoader cl, String pkg) {

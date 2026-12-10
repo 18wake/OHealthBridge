@@ -87,6 +87,8 @@ final class HyperOsFocusParser {
         String business = "";
         /** 焦点通知原生进度百分比（0..100）；-1 表示本条通知不带进度条。 */
         int progress = -1;
+        /** 超级岛自动超时秒数（0 表示未指定）。 */
+        int islandTimeoutSec = 0;
         /** 多段进度节点数（2 / 3 / 4）；0 表示未指定。 */
         int progressPoints = 0;
         /** 进度条主题色 ARGB；0 表示未指定。 */
@@ -259,6 +261,7 @@ final class HyperOsFocusParser {
                 String islandPicKey = "";
                 final JSONObject island = src.optJSONObject("param_island");
                 if (island != null) {
+                    data.islandTimeoutSec = island.optInt("islandTimeout", 0);
                     if (data.progressColor == 0) {
                         data.progressColor = parseColorSafe(island.optString("highlightColor"));
                     }

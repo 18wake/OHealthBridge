@@ -2,6 +2,8 @@
 package dev.ohealth.bridge.watchcard;
 
 import android.content.pm.ApplicationInfo;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.util.Log;
 
 import java.lang.reflect.Field;
@@ -9,6 +11,8 @@ import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.Map;
 
+import dev.ohealth.bridge.Targets;
+import dev.ohealth.bridge.Xp;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 
@@ -20,9 +24,12 @@ public final class HeytapBattery {
 
     private static final String TAG = "OHealthBridge.WatchCard";
     private static final long REPUBLISH_MS = 60000L;
+    private static final long HEARTBEAT_MS = 15000L;
 
     private static final Map<String, Integer> LAST_PCT = new HashMap<>();
+    private static final Map<String, String> LAST_MODEL = new HashMap<>();
     private static final Map<String, Long> LAST_TS = new HashMap<>();
+    private static volatile String sLastMac = "";
     private static volatile boolean sInstalled;
 
     private HeytapBattery() {
@@ -45,7 +52,77 @@ public final class HeytapBattery {
         if (hookUserDeviceInfo(module, cl, targets)) {
             groups++;
         }
+        if (processName != null && processName.endsWith(":transport")) {
+            startHeartbeatLoop();
+        }
         Log.i(TAG, "HeytapBattery installed proc=" + processName + " groups=" + groups);
+    }
+
+    private static void startHeartbeatLoop() {
+        HandlerThread ht = new HandlerThread("OHealth-WatchHeartbeat");
+        ht.setDaemon(true);
+        ht.start();
+        final Handler handler = new Handler(ht.getLooper());
+        handler.postDelayed(new Runnable() {
+            private boolean wasConnected = false;
+
+            @Override
+            public void run() {
+                try {
+                    boolean connected = Targets.isCurrentConnected();
+                    if (connected) {
+                        String mac = sLastMac;
+                        int pct = -1;
+                        String model = null;
+                        if (mac == null || mac.isEmpty()) {
+                            Object cid = Xp.callMethod(Targets.managerApi(), "getCurrentConnectId");
+                            if (cid instanceof String && !((String) cid).isEmpty()) {
+                                mac = (String) cid;
+                            }
+                        }
+                        synchronized (LAST_PCT) {
+                            if (mac != null && !mac.isEmpty()) {
+                                Integer p = LAST_PCT.get(mac);
+                                if (p != null) {
+                                    pct = p;
+                                }
+                                model = LAST_MODEL.get(mac);
+                            }
+                        }
+                        if (mac == null || mac.isEmpty() || pct < 0) {
+                            WatchState.invalidateCache();
+                            WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(WatchState.context());
+                            if ((mac == null || mac.isEmpty()) && !snap.mac.isEmpty()) {
+                                mac = snap.mac;
+                            }
+                            if (pct < 0 && snap.percent >= 0 && snap.percent <= 100) {
+                                pct = snap.percent;
+                            }
+                            if ((model == null || model.isEmpty()) && !snap.model.isEmpty()) {
+                                model = snap.model;
+                            }
+                        }
+                        if (mac != null && !mac.isEmpty() && pct >= 0 && pct <= 100) {
+                            boolean ok = WatchState.publishBattery(mac, pct, model);
+                            if (ok && !wasConnected) {
+                                WatchState.notifyStateChanged(null);
+                                Xp.log(TAG, "Watch reconnected -> republished battery mac="
+                                        + mac + " pct=" + pct);
+                            }
+                        }
+                        wasConnected = true;
+                    } else {
+                        if (wasConnected || WatchState.batteryFresh(WatchState.context(), 120000L)) {
+                            WatchState.markOffline();
+                            Xp.log(TAG, "Watch disconnected -> marked offline");
+                        }
+                        wasConnected = false;
+                    }
+                } catch (Throwable ignored) {
+                }
+                handler.postDelayed(this, HEARTBEAT_MS);
+            }
+        }, 5000L);
     }
 
     private static boolean hookMessageReceived(final XposedModule module, final ClassLoader cl,
@@ -165,6 +242,9 @@ public final class HeytapBattery {
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
                         Object res = chain.proceed();
                         try {
+                            if (!Targets.isCurrentConnected()) {
+                                return res;
+                            }
                             Object self = chain.getThisObject();
                             int pct = res instanceof Number ? ((Number) res).intValue() : -1;
                             publish(readDeviceMac(self), pct, readStringField(self, "deviceMarketName"));
@@ -187,7 +267,11 @@ public final class HeytapBattery {
             return;
         }
         long now = System.currentTimeMillis();
+        sLastMac = mac;
         synchronized (LAST_PCT) {
+            if (model != null && !model.trim().isEmpty()) {
+                LAST_MODEL.put(mac, model.trim());
+            }
             Integer last = LAST_PCT.get(mac);
             Long ts = LAST_TS.get(mac);
             if (last != null && last == pct && ts != null && now - ts < REPUBLISH_MS) {

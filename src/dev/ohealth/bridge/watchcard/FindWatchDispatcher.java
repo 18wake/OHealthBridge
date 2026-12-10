@@ -16,6 +16,8 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
+import dev.ohealth.bridge.Targets;
+import dev.ohealth.bridge.Xp;
 import io.github.libxposed.api.XposedModule;
 
 /**
@@ -31,6 +33,7 @@ public final class FindWatchDispatcher {
     private static final int CMD_FIND_DEVICE_MCU = 57;
     private static final int SERVICE_ID_FIND_WATCH = 268;
     private static final int CMD_FIND_WATCH_SYNC = 1;
+    private static final long AUTO_STOP_MS = 180000L;
 
     private static final long MIN_TS = System.currentTimeMillis();
 
@@ -39,6 +42,7 @@ public final class FindWatchDispatcher {
     private static Handler sBg;
     private static ClassLoader sLoader;
     private static WatchCardHealthDexResolver.Targets sTargets;
+    private static Runnable sAutoStopTask;
 
     private FindWatchDispatcher() {
     }
@@ -46,6 +50,9 @@ public final class FindWatchDispatcher {
     public static synchronized void install(final XposedModule module, final ClassLoader cl,
                                             final ApplicationInfo appInfo, final String processName) {
         if (sInstalled || module == null || cl == null) {
+            return;
+        }
+        if (processName != null && !processName.endsWith(":transport")) {
             return;
         }
         sInstalled = true;
@@ -137,8 +144,9 @@ public final class FindWatchDispatcher {
         if (ts < MIN_TS - 2000L) {
             return;
         }
-        Object sender = resolveSender();
-        if (sender == null) {
+        if (!Targets.isCurrentConnected() || resolveFindSender() == null) {
+            Xp.log(TAG, "FindWatch skipped: connected=" + Targets.isCurrentConnected()
+                    + " sender=" + (resolveFindSender() != null));
             return;
         }
         if (!WatchState.claimSeed(ctx, "findcmd_" + ts, 60000L)) {
@@ -146,73 +154,151 @@ public final class FindWatchDispatcher {
             return;
         }
         sLastTs = ts;
-        dispatch(sender, "start".equals(state), ts, source);
+        dispatch("start".equals(state), ts, source);
     }
 
-    private static Object resolveSender() {
+    private static Object resolveFindSender() {
+        Object dp = null;
         WatchCardHealthDexResolver.Targets targets = sTargets;
-        if (targets == null || targets.dmHeytapClass.isEmpty() || sLoader == null) {
-            return null;
-        }
-        try {
-            Class<?> dmCls = Class.forName(targets.dmHeytapClass, false, sLoader);
-            Object dp = getStaticField(dmCls, "devicePrimary");
-            if (dp == null) {
-                return null;
+        if (targets != null && !targets.dmHeytapClass.isEmpty() && sLoader != null) {
+            try {
+                Class<?> dmCls = Class.forName(targets.dmHeytapClass, false, sLoader);
+                dp = getStaticField(dmCls, "devicePrimary");
+            } catch (Throwable ignored) {
             }
-            return getField(dp, "messageApi");
-        } catch (Throwable t) {
-            return null;
         }
+        if (dp == null) {
+            try {
+                dp = getStaticField(Targets.dmHolderClass(), "devicePrimary");
+            } catch (Throwable ignored) {
+            }
+        }
+        if (dp != null && targets != null && !targets.findSenderClass.isEmpty()) {
+            for (Class<?> c = dp.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                for (Field f : c.getDeclaredFields()) {
+                    try {
+                        f.setAccessible(true);
+                        Object val = f.get(dp);
+                        if (val != null && (targets.findSenderClass.equals(val.getClass().getName())
+                                || targets.findSenderClass.equals(f.getType().getName()))) {
+                            return val;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+        return Targets.primaryMessageApi();
     }
 
-    private static void dispatch(Object sender, boolean start, long ts, String source) {
+    private static boolean sendEvent(Object event) {
+        if (event == null) {
+            return false;
+        }
+        WatchCardHealthDexResolver.Targets targets = sTargets;
+        Object sender = resolveFindSender();
+        if (sender != null && targets != null && !targets.findSenderMethod.isEmpty()) {
+            try {
+                Method m = sender.getClass().getMethod(targets.findSenderMethod, event.getClass());
+                m.setAccessible(true);
+                Object r = m.invoke(sender, event);
+                return !(r instanceof Boolean) || (Boolean) r;
+            } catch (Throwable t) {
+                for (Class<?> c = sender.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                    for (Method dm : c.getDeclaredMethods()) {
+                        if (!targets.findSenderMethod.equals(dm.getName())) {
+                            continue;
+                        }
+                        Class<?>[] pts = dm.getParameterTypes();
+                        if (pts.length == 1 && pts[0].isAssignableFrom(event.getClass())) {
+                            try {
+                                dm.setAccessible(true);
+                                Object r = dm.invoke(sender, event);
+                                return !(r instanceof Boolean) || (Boolean) r;
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
+                Xp.log(TAG, "FindWatch direct invoke failed ("
+                        + sender.getClass().getName() + "#" + targets.findSenderMethod
+                        + "): " + t.getMessage());
+            }
+        }
+        return Targets.sendMessageToWatch(event);
+    }
+
+    private static synchronized void cancelAutoStop() {
+        if (sBg != null && sAutoStopTask != null) {
+            sBg.removeCallbacks(sAutoStopTask);
+        }
+        sAutoStopTask = null;
+    }
+
+    private static synchronized void scheduleAutoStop() {
+        cancelAutoStop();
+        if (sBg == null) {
+            return;
+        }
+        sAutoStopTask = new Runnable() {
+            @Override
+            public void run() {
+                dispatch(false, System.currentTimeMillis(), "auto-timeout");
+            }
+        };
+        sBg.postDelayed(sAutoStopTask, AUTO_STOP_MS);
+    }
+
+    private static void dispatch(boolean start, long ts, String source) {
+        cancelAutoStop();
         int status = start ? 1 : 0;
         boolean ok = false;
+        WatchCardHealthDexResolver.Targets targets = sTargets;
+        String senderInfo = targets != null && !targets.findSenderClass.isEmpty()
+                ? targets.findSenderClass + "#" + targets.findSenderMethod : "fallback";
         try {
             int cmd = commandId();
             byte[] payload = findDevicePayload(status);
             Object event = newEvent(SERVICE_ID, cmd, payload);
-            Method sendM = findSendMessageMethod(sender.getClass(), event.getClass());
-            if (sendM == null) {
-                return;
-            }
-            Object r = sendM.invoke(sender, event);
-            ok = Boolean.TRUE.equals(r);
-            Log.i(TAG, "FindWatch dispatch start=" + start + " cmd=" + cmd
-                    + " source=" + source + " result=" + r);
+            ok = sendEvent(event);
+            Xp.log(TAG, "FindWatch dispatch start=" + start + " cmd=" + cmd
+                    + " sender=" + senderInfo + " source=" + source + " result=" + ok);
             if (!start) {
                 int alt = cmd == CMD_FIND_DEVICE ? CMD_FIND_DEVICE_MCU : CMD_FIND_DEVICE;
                 Object event2 = newEvent(SERVICE_ID, alt, payload);
-                Object r2 = sendM.invoke(sender, event2);
-                ok = ok || Boolean.TRUE.equals(r2);
+                boolean ok2 = sendEvent(event2);
+                ok = ok || ok2;
             }
         } catch (Throwable t) {
-            Log.w(TAG, "FindWatch channelA failed: " + t.getMessage());
+            Xp.log(TAG, "FindWatch channelA failed: " + t.getMessage());
+        }
+
+        if (start && ok) {
+            scheduleAutoStop();
         }
 
         if (!ok && start) {
             try {
                 byte[] payload = findWatchInfoPayload(1);
                 Object event = newEvent(SERVICE_ID_FIND_WATCH, CMD_FIND_WATCH_SYNC, payload);
-                Method sendM = findSendMessageMethod(sender.getClass(), event.getClass());
-                if (sendM != null) {
-                    sendM.invoke(sender, event);
-                }
+                boolean okB = sendEvent(event);
+                Xp.log(TAG, "FindWatch channelB start=true result=" + okB);
             } catch (Throwable t) {
-                Log.w(TAG, "FindWatch channelB failed: " + t.getMessage());
+                Xp.log(TAG, "FindWatch channelB failed: " + t.getMessage());
             }
         }
     }
 
     private static int commandId() {
-        WatchCardHealthDexResolver.Targets targets = sTargets;
-        if (targets == null || targets.dmHeytapClass.isEmpty() || sLoader == null) {
-            return CMD_FIND_DEVICE;
-        }
         try {
-            Class<?> dmCls = Class.forName(targets.dmHeytapClass, false, sLoader);
-            Object mgr = getStaticField(dmCls, "managerApi");
+            Object mgr = Targets.managerApi();
+            if (mgr == null) {
+                WatchCardHealthDexResolver.Targets targets = sTargets;
+                if (targets != null && !targets.dmHeytapClass.isEmpty() && sLoader != null) {
+                    Class<?> dmCls = Class.forName(targets.dmHeytapClass, false, sLoader);
+                    mgr = getStaticField(dmCls, "managerApi");
+                }
+            }
             if (mgr != null) {
                 Method isStub = mgr.getClass().getMethod("isStubModule");
                 Object stub = isStub.invoke(mgr);
@@ -227,10 +313,13 @@ public final class FindWatchDispatcher {
 
     private static Object newEvent(int svc, int cmd, byte[] payload) throws Exception {
         WatchCardHealthDexResolver.Targets targets = sTargets;
-        if (targets == null || targets.messageEventClass.isEmpty() || sLoader == null) {
+        String clsName = (targets != null && !targets.findMessageEventClass.isEmpty())
+                ? targets.findMessageEventClass
+                : "com.oplus.wearable.linkservice.sdk.common.MessageEvent";
+        if (sLoader == null) {
             throw new IllegalStateException("MessageEvent class not resolved");
         }
-        Class<?> meCls = Class.forName(targets.messageEventClass, false, sLoader);
+        Class<?> meCls = Class.forName(clsName, false, sLoader);
         Constructor<?> ctor = meCls.getDeclaredConstructor(int.class, int.class, byte[].class);
         ctor.setAccessible(true);
         return ctor.newInstance(svc, cmd, payload);
@@ -276,19 +365,6 @@ public final class FindWatchDispatcher {
         return action == 1 ? new byte[]{0x08, 0x01} : new byte[0];
     }
 
-    private static Method findSendMessageMethod(Class<?> senderCls, Class<?> eventCls) {
-        for (Method m : senderCls.getMethods()) {
-            if (!"sendMessage".equals(m.getName())) {
-                continue;
-            }
-            Class<?>[] pts = m.getParameterTypes();
-            if (pts.length == 1 && pts[0].isAssignableFrom(eventCls)) {
-                return m;
-            }
-        }
-        return null;
-    }
-
     private static Object getStaticField(Class<?> cls, String name) {
         Class<?> c = cls;
         while (c != null && c != Object.class) {
@@ -296,22 +372,6 @@ public final class FindWatchDispatcher {
                 Field f = c.getDeclaredField(name);
                 f.setAccessible(true);
                 return f.get(null);
-            } catch (NoSuchFieldException ignored) {
-                c = c.getSuperclass();
-            } catch (Throwable ignored) {
-                return null;
-            }
-        }
-        return null;
-    }
-
-    private static Object getField(Object obj, String name) {
-        Class<?> c = obj.getClass();
-        while (c != null && c != Object.class) {
-            try {
-                Field f = c.getDeclaredField(name);
-                f.setAccessible(true);
-                return f.get(obj);
             } catch (NoSuchFieldException ignored) {
                 c = c.getSuperclass();
             } catch (Throwable ignored) {
