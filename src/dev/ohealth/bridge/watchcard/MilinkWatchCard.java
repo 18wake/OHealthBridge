@@ -1,12 +1,16 @@
 /* Adapted from WatchBridge (酷安@无心者眠) for OHealthBridge. */
 package dev.ohealth.bridge.watchcard;
 
+import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -16,6 +20,7 @@ import org.json.JSONObject;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -26,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 
+import dev.ohealth.bridge.Xp;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 
@@ -61,7 +67,9 @@ public final class MilinkWatchCard {
     private static volatile String sLastCardId;
     private static volatile String sLastNormalizedMac;
     private static volatile boolean sSeeded;
+    private static volatile boolean sOnline;
     private static volatile boolean sClickHookInstalled;
+    private static volatile boolean sStateReceiverRegistered;
     private static int sSeedAttempts;
 
     private static volatile Method sSetCurStatus;
@@ -69,7 +77,12 @@ public final class MilinkWatchCard {
     private static volatile Object sStatusSuccess;
     private static volatile Field sDeviceInfoField;
     private static volatile Field sStatusField;
+    private static final long RING_TIMEOUT_MS = 180000L;
     private static final WeakHashMap<Object, Boolean> sRingingViews = new WeakHashMap<>();
+    private static final WeakHashMap<Object, Long> sRingingTs = new WeakHashMap<>();
+    private static volatile long sLastClickHandledTs = 0L;
+    private static final WeakHashMap<Object, String> sActiveWatchViews = new WeakHashMap<>();
+    private static volatile boolean sForcingNormal;
 
     private static Handler sBg;
     private static ClassLoader sLoader;
@@ -180,12 +193,54 @@ public final class MilinkWatchCard {
         }
     }
 
+    private static void registerStateReceiver(Context ctx) {
+        if (sStateReceiverRegistered || ctx == null) {
+            return;
+        }
+        synchronized (MilinkWatchCard.class) {
+            if (sStateReceiverRegistered) {
+                return;
+            }
+            try {
+                Context appCtx = ctx.getApplicationContext();
+                Context target = appCtx != null ? appCtx : ctx;
+                IntentFilter filter = new IntentFilter(WatchState.ACTION_STATE_CHANGED);
+                BroadcastReceiver receiver = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        WatchState.invalidateCache();
+                        if (sBg != null) {
+                            sBg.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    syncCard("state-changed");
+                                }
+                            });
+                        }
+                    }
+                };
+                if (Build.VERSION.SDK_INT >= 33) {
+                    try {
+                        target.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+                    } catch (Throwable ignored) {
+                        target.registerReceiver(receiver, filter);
+                    }
+                } else {
+                    target.registerReceiver(receiver, filter);
+                }
+                sStateReceiverRegistered = true;
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private static synchronized void syncCard(String reason) {
         Context ctx = sAppContext != null ? sAppContext : WatchState.context();
         if (ctx == null) {
             return;
         }
         sAppContext = ctx;
+        registerStateReceiver(ctx);
         ContentResolver resolver = ctx.getContentResolver();
 
         long now = System.currentTimeMillis();
@@ -202,26 +257,59 @@ public final class MilinkWatchCard {
                 : "[0.00]";
         sBatteryText = text;
 
+        // 电量报文超时或未连上手表：立即撤除手表卡，避免设备中心留下幽灵卡
+        if (!WatchState.batteryFresh(ctx, ONLINE_MAX_AGE_MS) || pct < 0 || normMac.isEmpty()) {
+            sOnline = false;
+            synchronized (sRingingViews) {
+                sRingingViews.clear();
+                sRingingTs.clear();
+            }
+            synchronized (sActiveWatchViews) {
+                sActiveWatchViews.clear();
+            }
+            boolean deletedAny = false;
+            String targetId = sLastCardId;
+            if (targetId != null && !targetId.isEmpty()) {
+                try {
+                    if (resolver.delete(Uri.withAppendedPath(DEVICE_URI, targetId), null, null) > 0) {
+                        deletedAny = true;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            for (Map.Entry<String, String> row : findOurRows(readHealthRows(resolver))) {
+                String rId = row.getValue();
+                if (rId != null && !rId.equals(targetId)) {
+                    try {
+                        if (resolver.delete(Uri.withAppendedPath(DEVICE_URI, rId), null, null) > 0) {
+                            deletedAny = true;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (deletedAny || sSeeded) {
+                try {
+                    resolver.notifyChange(HEALTH_URI, null);
+                    resolver.notifyChange(DEVICE_URI, null);
+                } catch (Throwable ignored) {
+                }
+                Log.i(TAG, "watch offline -> removed card id=" + targetId
+                        + " deleted=" + deletedAny + " reason=" + reason);
+            }
+            sSeeded = false;
+            sLastWrittenBattery = null;
+            sSeedAttempts = 0;
+            return;
+        }
+        sOnline = true;
+
         boolean batteryChanged = !column.equals(sLastWrittenBattery);
-        if (!batteryChanged && sSeeded && now - sLastSyncMs < SYNC_THROTTLE_MS) {
+        if (!batteryChanged && sSeeded && !"state-changed".equals(reason)
+                && now - sLastSyncMs < SYNC_THROTTLE_MS) {
             return;
         }
         sLastSyncMs = now;
-
-        // 电量报文超时或未连上手表：立即撤除手表卡，避免设备中心留下幽灵卡
-        if (!WatchState.batteryFresh(ctx, ONLINE_MAX_AGE_MS) || pct < 0 || normMac.isEmpty()) {
-            String targetId = sLastCardId;
-            if (sSeeded && targetId != null && !targetId.isEmpty()) {
-                try {
-                    resolver.delete(Uri.withAppendedPath(DEVICE_URI, targetId), null, null);
-                    Log.i(TAG, "watch offline -> removed card id=" + targetId + " reason=" + reason);
-                } catch (Throwable ignored) {
-                }
-                sSeeded = false;
-                sLastWrittenBattery = null;
-            }
-            return;
-        }
 
         final String cardId = CARD_ID_PREFIX + normMac.toLowerCase(Locale.US);
         sLastCardId = cardId;
@@ -455,7 +543,7 @@ public final class MilinkWatchCard {
                     @Override
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
                         Object id = chain.getArg(1);
-                        if (id instanceof String && isOurId((String) id)) {
+                        if (sOnline && id instanceof String && isOurId((String) id)) {
                             return Boolean.TRUE;
                         }
                         return chain.proceed();
@@ -465,6 +553,17 @@ public final class MilinkWatchCard {
                 Log.d(TAG, "hook deviceDelete skipped: " + t.getMessage());
             }
         }
+    }
+
+    private static List<Map.Entry<String, String>> findOurRows(List<Map<String, String>> rows) {
+        List<Map.Entry<String, String>> out = new ArrayList<>();
+        for (Map<String, String> r : rows) {
+            String rId = r.get("id");
+            if (isOurId(rId)) {
+                out.add(new java.util.AbstractMap.SimpleEntry<>(rId, rId));
+            }
+        }
+        return out;
     }
 
     private static void installIdGuard(final XposedModule module, String className,
@@ -489,7 +588,12 @@ public final class MilinkWatchCard {
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
                         Object id = chain.getArg(0);
                         if (id instanceof String && isOurId((String) id)) {
-                            return coerce(forced, retType);
+                            if (sOnline) {
+                                return coerce(forced, retType);
+                            }
+                            Object offlineVal = (forced instanceof Boolean)
+                                    ? Boolean.FALSE : Integer.valueOf(0);
+                            return coerce(offlineVal, retType);
                         }
                         return chain.proceed();
                     }
@@ -581,6 +685,38 @@ public final class MilinkWatchCard {
                             sStatusSuccess = statusCls.getField("SUCCESS").get(null);
                         } catch (Throwable ignored) {
                         }
+                        if ((sStatusNormal == null || sStatusSuccess == null) && statusCls.isEnum()) {
+                            Xp.log(TAG, "WatchControlView status enum=" + statusCls.getName()
+                                    + " constants=" + Arrays.toString(statusCls.getEnumConstants()));
+                            Object[] constants = statusCls.getEnumConstants();
+                            if (sStatusNormal == null && constants != null && constants.length > 0) {
+                                sStatusNormal = constants[0];
+                            }
+                        }
+                        module.hook(sSetCurStatus).intercept(new XposedInterface.Hooker() {
+                            @Override
+                            public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                                try {
+                                    Object inst = chain.getThisObject();
+                                    Object arg = chain.getArgs().size() > 0 ? chain.getArg(0) : null;
+                                    if (inst != null) {
+                                        String id = readViewDeviceId(inst, infoCls);
+                                        if (id != null && isOurId(id)) {
+                                            synchronized (sActiveWatchViews) {
+                                                sActiveWatchViews.put(inst, id);
+                                            }
+                                            if (!sForcingNormal) {
+                                                Xp.log(TAG, "FindWatch setMCurStatus status="
+                                                        + enumName(arg) + " id=" + id
+                                                        + " view=" + inst.getClass().getName());
+                                            }
+                                        }
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                                return chain.proceed();
+                            }
+                        });
                         break;
                     }
                 }
@@ -591,26 +727,38 @@ public final class MilinkWatchCard {
                 public Object intercept(XposedInterface.Chain chain) throws Throwable {
                     try {
                         Object inst = chain.getArg(0);
-                        if (inst != null && viewCls.isInstance(inst) && sDeviceInfoField != null) {
-                            Object info = sDeviceInfoField.get(inst);
+                        if (inst != null && viewCls.isInstance(inst)) {
+                            Object info = sDeviceInfoField != null ? sDeviceInfoField.get(inst) : null;
                             String id = readInfoId(info);
+                            if (id == null) {
+                                id = readViewDeviceId(inst, infoCls);
+                            }
                             if (id != null && isOurId(id)) {
                                 Object st = sStatusField != null ? sStatusField.get(inst) : null;
                                 String statusName = enumName(st);
                                 boolean takeover = sSetCurStatus != null
                                         && sStatusNormal != null && sStatusSuccess != null;
-                                boolean start;
-                                if (!takeover) {
-                                    start = "NORMAL".equalsIgnoreCase(statusName);
-                                } else {
-                                    Boolean prev;
-                                    synchronized (sRingingViews) {
-                                        prev = sRingingViews.get(inst);
-                                    }
-                                    start = prev != null ? !prev
-                                            : !("SUCCESS".equals(statusName) || "LOADING".equals(statusName));
+                                long now = System.currentTimeMillis();
+                                Boolean prev;
+                                Long prevTs;
+                                synchronized (sRingingViews) {
+                                    prev = sRingingViews.get(inst);
+                                    prevTs = sRingingTs.get(inst);
                                 }
+                                boolean wasRinging;
+                                if (prev != null && prev && prevTs != null && (now - prevTs) < RING_TIMEOUT_MS) {
+                                    wasRinging = true;
+                                } else if (prev != null && !prev) {
+                                    wasRinging = false;
+                                } else {
+                                    wasRinging = "SUCCESS".equalsIgnoreCase(statusName)
+                                            || "LOADING".equalsIgnoreCase(statusName);
+                                }
+                                boolean start = !wasRinging;
                                 String state = start ? "start" : "stop";
+                                sLastClickHandledTs = now;
+                                Xp.log(TAG, "FindWatch click status=" + statusName
+                                        + " takeover=" + takeover + " prev=" + prev + " start=" + start);
                                 Context c = ((View) inst).getContext();
                                 WatchState.setFind(c, state);
 
@@ -623,6 +771,7 @@ public final class MilinkWatchCard {
                                 }
                                 synchronized (sRingingViews) {
                                     sRingingViews.put(inst, start);
+                                    sRingingTs.put(inst, now);
                                 }
                                 if (takeover) {
                                     return null;
@@ -709,11 +858,17 @@ public final class MilinkWatchCard {
                             } catch (Throwable ignored) {
                             }
                         }
-                        Context c = sAppContext != null ? sAppContext : WatchState.context();
+                        Xp.log(TAG, "FindWatch sportsClient." + name + " clickHook=" + sClickHookInstalled);
+                        if (System.currentTimeMillis() - sLastClickHandledTs >= 1500L) {
+                            Context c = sAppContext != null ? sAppContext : WatchState.context();
+                            if ("stopFindDevice".equals(name)) {
+                                WatchState.setFind(c, "stop");
+                            } else if ("startFindDevice".equals(name)) {
+                                WatchState.setFind(c, "start");
+                            }
+                        }
                         if ("stopFindDevice".equals(name)) {
-                            WatchState.setFind(c, "stop");
-                        } else if ("startFindDevice".equals(name) && !sClickHookInstalled) {
-                            WatchState.toggleFind(c);
+                            resetWatchViewsToNormal((String) id);
                         }
                         return null;
                     }
@@ -721,6 +876,40 @@ public final class MilinkWatchCard {
             }
         } catch (Throwable t) {
             Log.d(TAG, "hook findDevice skipped: " + t.getMessage());
+        }
+    }
+
+    private static void resetWatchViewsToNormal(final String targetId) {
+        if (sSetCurStatus == null || sStatusNormal == null) {
+            return;
+        }
+        final List<View> views = new ArrayList<>();
+        synchronized (sActiveWatchViews) {
+            for (Map.Entry<Object, String> e : sActiveWatchViews.entrySet()) {
+                Object key = e.getKey();
+                String vId = e.getValue();
+                if (key instanceof View && ((vId != null && isOurId(vId))
+                        || (targetId != null && targetId.equalsIgnoreCase(vId)))) {
+                    views.add((View) key);
+                }
+            }
+        }
+        Xp.log(TAG, "FindWatch resetUI views=" + views.size() + " target=" + targetId);
+        for (final View v : views) {
+            Runnable r = new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        sForcingNormal = true;
+                        sSetCurStatus.invoke(v, sStatusNormal);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        sForcingNormal = false;
+                    }
+                }
+            };
+            v.post(r);
+            v.postDelayed(r, 150L);
         }
     }
 
@@ -777,6 +966,55 @@ public final class MilinkWatchCard {
         return null;
     }
 
+    private static String readViewDeviceId(Object inst, Class<?> infoCls) {
+        if (inst == null) {
+            return null;
+        }
+        if (sDeviceInfoField != null) {
+            try {
+                String id = readInfoId(sDeviceInfoField.get(inst));
+                if (id != null && !id.isEmpty()) {
+                    return id;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        String fallbackId = null;
+        Class<?> c = inst.getClass();
+        while (c != null && c != View.class && c != Object.class) {
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                Class<?> ft = f.getType();
+                if (ft.isPrimitive() || ft.isArray() || ft == String.class) {
+                    continue;
+                }
+                String fn = ft.getName();
+                if (fn.startsWith("android.") || fn.startsWith("java.") || fn.startsWith("androidx.")) {
+                    continue;
+                }
+                try {
+                    f.setAccessible(true);
+                    Object val = f.get(inst);
+                    String id = readInfoId(val);
+                    if (id != null && !id.isEmpty()) {
+                        if (isOurId(id)) {
+                            sDeviceInfoField = f;
+                            return id;
+                        }
+                        if (fallbackId == null) {
+                            fallbackId = id;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return fallbackId;
+    }
+
     private static Field findFieldByType(Class<?> cls, Class<?> targetType) {
         Class<?> c = cls;
         while (c != null && c != Object.class) {
@@ -807,6 +1045,9 @@ public final class MilinkWatchCard {
             return forced instanceof Boolean ? forced : Boolean.TRUE;
         }
         if (returnType == int.class || returnType == Integer.class) {
+            if (forced instanceof Boolean) {
+                return ((Boolean) forced) ? 1 : 0;
+            }
             return forced instanceof Number ? ((Number) forced).intValue() : 1;
         }
         if (returnType == long.class || returnType == Long.class) {

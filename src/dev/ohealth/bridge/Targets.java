@@ -348,23 +348,58 @@ public final class Targets {
             }
             Class<?> evtCls = evt.getClass();
             if (gen() == GEN_611) {
-                return Boolean.TRUE.equals(Xp.findMethodExact(api.getClass(), "d", evtCls)
-                        .invoke(api, evt));
+                try {
+                    Object r = Xp.findMethodExact(api.getClass(), "d", evtCls).invoke(api, evt);
+                    return !(r instanceof Boolean) || (Boolean) r;
+                } catch (Throwable ignored) {
+                }
             }
             try {
                 Method m = api.getClass().getMethod("sendMessage", evtCls);
                 Object r = m.invoke(api, evt);
                 return !(r instanceof Boolean) || (Boolean) r;
             } catch (Throwable ignoredName) {
-                for (Method m : api.getClass().getDeclaredMethods()) {
+            }
+            Method best = null;
+            int bestScore = -1;
+            StringBuilder sigs = new StringBuilder();
+            for (Class<?> c = api.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                for (Method m : c.getDeclaredMethods()) {
                     Class<?>[] p = m.getParameterTypes();
-                    if (p.length == 1 && p[0].isAssignableFrom(evtCls)) {
-                        m.setAccessible(true);
-                        Object r = m.invoke(api, evt);
-                        return !(r instanceof Boolean) || (Boolean) r;
+                    if (p.length != 1) {
+                        continue;
+                    }
+                    if (sigs.length() < 300) {
+                        if (sigs.length() > 0) {
+                            sigs.append(", ");
+                        }
+                        sigs.append(m.getName()).append('(').append(p[0].getSimpleName())
+                                .append(")->").append(m.getReturnType().getSimpleName());
+                    }
+                    if (!p[0].isAssignableFrom(evtCls)) {
+                        continue;
+                    }
+                    int score = 1;
+                    if (p[0] == evtCls) {
+                        score += 2;
+                    }
+                    Class<?> rt = m.getReturnType();
+                    if (rt == boolean.class || rt == Boolean.class) {
+                        score += 4;
+                    }
+                    if (score > bestScore) {
+                        bestScore = score;
+                        best = m;
                     }
                 }
             }
+            if (best != null) {
+                best.setAccessible(true);
+                Object r = best.invoke(api, evt);
+                return !(r instanceof Boolean) || (Boolean) r;
+            }
+            Xp.log("OHealthBridge", "sendMessageToWatch no matching method on "
+                    + api.getClass().getName() + " for " + evtCls.getName() + "; 1-arg methods: [" + sigs + "]");
             return false;
         } catch (Throwable t) {
             Xp.log("OHealthBridge", "sendMessageToWatch failed", t);

@@ -19,6 +19,7 @@ public final class WatchState {
     public static final String AUTHORITY = "dev.ohealth.bridge.watch.state";
     public static final Uri STATE_URI = Uri.parse("content://" + AUTHORITY + "/state");
     public static final String ACTION_FIND = "dev.ohealth.bridge.FIND_WATCH";
+    public static final String ACTION_STATE_CHANGED = "dev.ohealth.bridge.WATCH_STATE_CHANGED";
 
     private static final long CACHE_TTL_MS = 2000L;
     private static volatile BatterySnapshot sCached;
@@ -119,6 +120,32 @@ public final class WatchState {
         }
         long age = System.currentTimeMillis() - ts;
         return age >= -5000L && age <= maxAgeMs;
+    }
+
+    public static void invalidateCache() {
+        sCacheTs = 0L;
+        sCached = null;
+    }
+
+    public static boolean markOffline() {
+        invalidateCache();
+        Bundle out = call(null, "markOffline", null, null);
+        boolean ok = out != null && out.getBoolean("ok", false);
+        notifyStateChanged(null);
+        return ok;
+    }
+
+    public static void notifyStateChanged(Context explicitCtx) {
+        try {
+            Context c = explicitCtx != null ? explicitCtx : context();
+            if (c == null) {
+                return;
+            }
+            Intent i = new Intent(ACTION_STATE_CHANGED);
+            i.setPackage("com.milink.service");
+            c.sendBroadcast(i);
+        } catch (Throwable ignored) {
+        }
     }
 
     public static boolean setFind(Context ctx, String state) {

@@ -60,6 +60,8 @@ final class FluidTemplateSpec {
     String defaultC = "";
     /** 取餐码/取件码场景专用：规范化码值，用于多条通知去重合并同一张表端卡片。 */
     String pickupCode = "";
+    /** 出行票务场景专用：车次/航班号，用于合并同车次多条状态通知。 */
+    String travelNo = "";
 
     /** 关键节点震动指纹：指纹变化时才触发一次震动（1），否则静默刷新（0）。 */
     int stateFingerprint;
