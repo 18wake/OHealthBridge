@@ -16,6 +16,7 @@ import java.util.Arrays;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -50,7 +51,7 @@ final class FluidTemplateRouter {
                     + "[A-Z][·•\\-\\s]?[A-Z0-9*]{5,6})");
 
     private static final Pattern TRAIN_NO_PATTERN = Pattern.compile(
-            "\\b([GDCZTKYL]\\d{1,4})\\b");
+            "\\b([GDCZTKYLSN]\\d{1,4})\\b");
 
     private static final Pattern FLIGHT_NO_PATTERN = Pattern.compile(
             "\\b((?:CA|MU|CZ|HU|ZH|MF|3U|SC|9C|HO|GS|FM|KN|EU|TV|GJ|JD|PN|8L|G5|OQ|DR|KY|QW|NS|DZ|RY|BK|GT|UQ|Y8)\\d{3,4})\\b");
@@ -153,12 +154,13 @@ final class FluidTemplateRouter {
         // 2) 航班 / 高铁 / 12306：严格过滤，仅包含真实车次号或航班号的行程信息才走流体云，
         //    其余（如 "购票成功通知 / 您已购票成功"、候补、积分、营销等）返回 null 走普通通知通道。
         if (isTravelApp(pkg)) {
-            if (!hasRealTravelTripInfo(all)) {
+            if (!hasRealTravelTripInfo(all, focus)) {
                 return null;
             }
             return buildTravel(pkg, safeTitle, safeBody, appIcon, focus);
         }
-        if (looksLikeTravelTicket(all)) {
+        if ((focus != null && !cleanRv(focus.rvViews.get("tv_travel_no_train")).isEmpty())
+                || looksLikeTravelTicket(all)) {
             return buildTravel(pkg, safeTitle, safeBody, appIcon, focus);
         }
 
@@ -1471,7 +1473,19 @@ final class FluidTemplateRouter {
      * 必须包含真实的车次号（如 G1234 / Z271）或航班号（如 MU5101 / CA1234）才走流体云，
      * 否则返回 false，让该消息只走普通通知通道。
      */
-    private static boolean hasRealTravelTripInfo(String text) {
+    private static boolean hasRealTravelTripInfo(String text, HyperOsFocusParser.FocusData focus) {
+        if (focus != null && !focus.rvViews.isEmpty()) {
+            if (!cleanRv(focus.rvViews.get("tv_travel_no_train")).isEmpty()) {
+                return true;
+            }
+            for (Map.Entry<String, String> entry : focus.rvViews.entrySet()) {
+                final String k = entry.getKey();
+                if (k != null && (k.contains("travel_no") || k.contains("flight_no"))
+                        && !cleanRv(entry.getValue()).isEmpty()) {
+                    return true;
+                }
+            }
+        }
         if (text == null || text.isEmpty()) {
             return false;
         }
