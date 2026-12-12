@@ -156,6 +156,11 @@ class OppoWatchCameraSession(
                     BridgeLog.d(TAG, "Encoder stream broken/stalled (gen=$gen), closing phone camera & session")
                     stop(closePhoneCamera = true)
                 }
+            },
+            onFrameProduced = {
+                if (sessionGen.get() == gen) {
+                    rcsClient?.onFrameProduced()
+                }
             }
         )
         val inputSurface = enc.start()
@@ -180,7 +185,7 @@ class OppoWatchCameraSession(
                     // 导致 OAF 残留连接，手表下次建连撞 CONNECTION_ALREADY_EXIST(10005)。
                     sendCameraReady(false)
                     Thread({
-                        if (sessionGen.get() == gen) stop(closePhoneCamera = true)
+                        if (sessionGen.get() == gen) stop(closePhoneCamera = false, releaseOaf = true)
                     }, "MiOppoCameraClosed").start()
                 }
             }

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.ohealth.bridge"
-    android:versionCode="99"
-    android:versionName="2.93fix">
+    android:versionCode="100"
+    android:versionName="2.95">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28" />
 
@@ -23,6 +23,12 @@
         <provider
             android:name="dev.ohealth.bridge.ui.CameraSettingsProvider"
             android:authorities="dev.ohealth.bridge.camera.settings"
+            android:exported="true" />
+
+        <!-- 融合设备中心手表卡：OPPO 健康与小米互联服务之间的跨进程状态同步通道（WatchBridge）。 -->
+        <provider
+            android:name="dev.ohealth.bridge.watchcard.WatchStateProvider"
+            android:authorities="dev.ohealth.bridge.watch.state"
             android:exported="true" />
 
         <activity

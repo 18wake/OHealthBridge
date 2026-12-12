@@ -9,6 +9,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.service.notification.StatusBarNotification;
 
 import java.lang.reflect.Method;
@@ -16,6 +18,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -27,6 +30,7 @@ import dev.ohealth.bridge.util.Diag;
 /** 管理扩展流体云卡片，支持小米超级岛双通道分拣与去重。 */
 final class FocusFluidCards {
     private static final String PROXY = "com.miui.personalassistant";
+    private static final String VOICE_ASSIST_PROXY = "com.miui.voiceassist";
     private static final String PREFS = "ohealth_bridge_focus_cards";
 
     private final boolean enabled;
@@ -36,6 +40,11 @@ final class FocusFluidCards {
     private final Method remove;
     private final Map<String, Card> cards = new HashMap<>();
     private final Map<String, String> lastSig = new HashMap<>();
+    private final Map<String, String> keyToCardId = new HashMap<>();
+    private final Map<String, String> pickupCodeToCardId = new HashMap<>();
+    private final Map<String, String> travelNoToCardId = new HashMap<>();
+    private final Map<String, Runnable> expiryTasks = new HashMap<>();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile Set<String> trackedPackages;
 
     FocusFluidCards(boolean enabled, Object postTarget, Method post, Object removeTarget, Method remove) {
@@ -80,7 +89,10 @@ final class FocusFluidCards {
             return false;
         }
         Notification n = sbn.getNotification();
-        if (n == null || !hasFocusParam(n.extras)) {
+        boolean hasFocus = n != null && (hasFocusParam(n.extras)
+                || (VOICE_ASSIST_PROXY.equals(pkg) && HyperOsFocusParser.hasAnyFocusRv(n.extras)));
+        if (!hasFocus) {
+            withdrawByKeyIfTracked(context, sbn);
             return false;
         }
 
@@ -91,7 +103,7 @@ final class FocusFluidCards {
             String quickText = ex != null
                     ? String.valueOf(ex.getCharSequence(Notification.EXTRA_TEXT, "")) : "";
             String quickTicker = n.tickerText != null ? n.tickerText.toString() : "";
-            if (!FluidTemplateRouter.isBaiduTaxiNotification(quickTitle, quickText + " " + quickTicker)) {
+            if (!isBaiduTaxi(ex, quickTitle, quickText + " " + quickTicker)) {
                 return true;
             }
         }
@@ -100,7 +112,7 @@ final class FocusFluidCards {
             return false;
         }
 
-        String id = cardId(sbn);
+        String id = effectiveCardId(sbn);
         SharedPreferences prefs = prefs(context);
         if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0
                 || n.visibility == Notification.VISIBILITY_SECRET) {
@@ -109,9 +121,13 @@ final class FocusFluidCards {
             return false;
         }
 
-        boolean proxy = PROXY.equals(pkg);
+        boolean voiceAssist = VOICE_ASSIST_PROXY.equals(pkg);
+        boolean proxy = PROXY.equals(pkg) || voiceAssist;
         boolean directlyWhitelisted = !proxy && supports(cl, pkg);
         if (!proxy && !directlyWhitelisted) {
+            return false;
+        }
+        if (voiceAssist && isTransientVoiceAssistState(n.extras)) {
             return false;
         }
 
@@ -130,12 +146,24 @@ final class FocusFluidCards {
             return false;
         }
 
-        String target = directlyWhitelisted ? pkg : targetForProxy(cl, title + " " + text);
+        String target;
+        if (directlyWhitelisted) {
+            target = pkg;
+        } else if (voiceAssist) {
+            if (!isVoiceAssistPickup(title, text, focus)) {
+                return false;
+            }
+            target = supports(cl, "com.heytap.health:pickup")
+                    ? "com.heytap.health:pickup" : "com.MobileTicket";
+        } else {
+            target = targetForProxy(cl, title + " " + text);
+        }
         if (target == null) {
             return false;
         }
         if (BaiduTransitHook.BAIDU_MAP_PKG.equals(target)
-                && !FluidTemplateRouter.isBaiduTaxiNotification(title, text)) {
+                && !isBaiduTaxi(n.extras, title, text)
+                && (focus == null || !focus.isCarHailing())) {
             withdraw(prefs, id);
             return true;
         }
@@ -144,15 +172,46 @@ final class FocusFluidCards {
             return true;
         }
 
-        byte[] icon = appIcon(context, target.indexOf(':') < 0 ? target : pkg);
-        byte[] picture = focus != null && focus.mainIconPng != null ? focus.mainIconPng
+        final byte[] icon = appIcon(context, target.indexOf(':') < 0 ? target : pkg);
+        final byte[] picture = focus != null && focus.mainIconPng != null ? focus.mainIconPng
                 : FluidNotificationContent.iconPng(context, n.getLargeIcon());
         FluidTemplateSpec spec = FluidTemplateRouter.route(target, title, text, icon, picture, focus);
         if (spec == null) {
+            withdrawByKeyIfTracked(context, sbn);
             return false;
         }
 
-        int fingerprint = progressFingerprint(focus, new String[]{title, text}, spec, picture);
+        // 取餐码/取件码：按码值合并同一张表端卡片 ID，避免摘要帧与主岛并存造成双卡
+        if ("access-code".equals(spec.sceneName) && !spec.pickupCode.isEmpty()) {
+            synchronized (cards) {
+                String stable = pickupCodeToCardId.get(spec.pickupCode);
+                if (stable == null) {
+                    stable = String.valueOf(0x61000000 | (spec.pickupCode.hashCode() & 0x1fffffff));
+                    pickupCodeToCardId.put(spec.pickupCode, stable);
+                }
+                id = stable;
+                keyToCardId.put(sbn.getKey(), stable);
+            }
+        } else if ("travel".equals(spec.sceneName) && !spec.travelNo.isEmpty()) {
+            synchronized (cards) {
+                String stable = travelNoToCardId.get(spec.travelNo);
+                if (stable == null) {
+                    stable = String.valueOf(0x62000000 | (spec.travelNo.hashCode() & 0x1fffffff));
+                    travelNoToCardId.put(spec.travelNo, stable);
+                }
+                Iterator<Map.Entry<String, String>> it = keyToCardId.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry<String, String> entry = it.next();
+                    if (stable.equals(entry.getValue()) && !sbn.getKey().equals(entry.getKey())) {
+                        it.remove();
+                    }
+                }
+                id = stable;
+                keyToCardId.put(sbn.getKey(), stable);
+            }
+        }
+
+        final int fingerprint = progressFingerprint(focus, new String[]{title, text}, spec, picture);
         Card previous;
         String stored;
         synchronized (cards) {
@@ -166,12 +225,55 @@ final class FocusFluidCards {
         if (stored != null && !target.equals(stored)) {
             withdraw(prefs, id);
         }
-        int alert = shouldAlert(!target.equals(stored), previous, spec) ? 1 : 0;
-        post.invoke(postTarget, FluidCardPayload.build(target, title, text, spec, Integer.parseInt(id), alert));
+        final boolean nextPickup1MinAlerted;
+        final boolean nextArrivedAlerted;
+        final boolean nextTrip3MinAlerted;
+        final int alert;
+        if ("taxi-2step".equals(spec.sceneName) && !spec.taxiStage.isEmpty()) {
+            boolean reset = previous == null || !"taxi-2step".equals(previous.scene)
+                    || "calling".equals(spec.taxiStage);
+            boolean p1 = !reset && previous.taxiPickup1MinAlerted;
+            boolean arr = !reset && previous.taxiArrivedAlerted;
+            boolean t3 = !reset && previous.taxiTrip3MinAlerted;
+            boolean fire = false;
+            if ("approaching".equals(spec.taxiStage)
+                    && spec.taxiEtaMin >= 0 && spec.taxiEtaMin <= 1 && !p1) {
+                p1 = true;
+                fire = true;
+            } else if ("arrived".equals(spec.taxiStage) && !arr) {
+                arr = true;
+                fire = true;
+            } else if ("in_trip".equals(spec.taxiStage)
+                    && spec.taxiEtaMin >= 0 && spec.taxiEtaMin <= 3 && !t3) {
+                t3 = true;
+                fire = true;
+            }
+            nextPickup1MinAlerted = p1;
+            nextArrivedAlerted = arr;
+            nextTrip3MinAlerted = t3;
+            alert = fire ? 1 : 0;
+        } else {
+            nextPickup1MinAlerted = false;
+            nextArrivedAlerted = false;
+            nextTrip3MinAlerted = false;
+            alert = shouldAlert(!target.equals(stored), previous, spec) ? 1 : 0;
+        }
+        final int cardNumId = Integer.parseInt(id);
+        post.invoke(postTarget, FluidCardPayload.build(target, title, text, spec, cardNumId, alert));
         synchronized (cards) {
-            cards.put(id, new Card(target, connection, fingerprint, spec));
+            cards.put(id, new Card(target, connection, fingerprint, spec,
+                    nextPickup1MinAlerted, nextArrivedAlerted, nextTrip3MinAlerted));
         }
         prefs.edit().putString(id, target).apply();
+        if (focus != null && focus.islandTimeoutSec >= 30) {
+            Context appCtx = context.getApplicationContext();
+            scheduleExpiry(appCtx != null ? appCtx : context, id, focus.islandTimeoutSec * 1000L);
+        } else {
+            cancelExpiry(id);
+        }
+        if (previous == null && "access-code".equals(spec.sceneName)) {
+            schedulePickupImageRefresh(target, title, text, icon, picture, focus, id, cardNumId);
+        }
         record("sent " + spec.sceneName);
         return true;
     }
@@ -185,7 +287,8 @@ final class FocusFluidCards {
         if (BaiduTransitHook.BAIDU_MAP_PKG.equals(pkg) && n != null
                 && ((n.flags & Notification.FLAG_ONGOING_EVENT) != 0
                 || (n.flags & Notification.FLAG_FOREGROUND_SERVICE) != 0)) {
-            boolean isTaxi = n.extras != null && FluidTemplateRouter.isBaiduTaxiNotification(
+            boolean isTaxi = n.extras != null && isBaiduTaxi(
+                    n.extras,
                     AmapFluidBridge.clean(n.extras.getCharSequence(Notification.EXTRA_TITLE)),
                     AmapFluidBridge.clean(n.extras.getCharSequence(Notification.EXTRA_TEXT)));
             if (!isTaxi && !hasOtherActiveBaiduOngoing(context, sbn.getKey())) {
@@ -193,7 +296,42 @@ final class FocusFluidCards {
             }
         }
         clearSig(sbn.getKey());
-        withdraw(prefs(context), cardId(sbn));
+        boolean stillReferenced = withdrawByKeyIfTracked(context, sbn);
+        if (PROXY.equals(pkg) || VOICE_ASSIST_PROXY.equals(pkg)) {
+            Xp.log("OHealthBridge.Fluid", "removed_cb pkg=" + pkg
+                    + " id=" + effectiveCardId(sbn) + " stillRef=" + stillReferenced);
+        }
+    }
+
+    private boolean withdrawByKeyIfTracked(Context context, StatusBarNotification sbn)
+            throws ReflectiveOperationException {
+        if (context == null || sbn == null) {
+            return false;
+        }
+        String id;
+        boolean stillReferenced = false;
+        synchronized (cards) {
+            String mapped = keyToCardId.remove(sbn.getKey());
+            id = mapped != null ? mapped : cardId(sbn);
+            if (mapped != null) {
+                for (String otherId : keyToCardId.values()) {
+                    if (mapped.equals(otherId)) {
+                        stillReferenced = true;
+                        break;
+                    }
+                }
+                if (!stillReferenced) {
+                    while (pickupCodeToCardId.values().remove(mapped)) {
+                    }
+                    while (travelNoToCardId.values().remove(mapped)) {
+                    }
+                }
+            }
+        }
+        if (!stillReferenced) {
+            withdraw(prefs(context), id);
+        }
+        return stillReferenced;
     }
 
     private static boolean hasOtherActiveBaiduOngoing(Context context, String removedKey) {
@@ -221,7 +359,8 @@ final class FocusFluidCards {
                         && (on.flags & Notification.FLAG_FOREGROUND_SERVICE) == 0) {
                     continue;
                 }
-                boolean isTaxi = on.extras != null && FluidTemplateRouter.isBaiduTaxiNotification(
+                boolean isTaxi = on.extras != null && isBaiduTaxi(
+                        on.extras,
                         AmapFluidBridge.clean(on.extras.getCharSequence(Notification.EXTRA_TITLE)),
                         AmapFluidBridge.clean(on.extras.getCharSequence(Notification.EXTRA_TEXT)));
                 if (!isTaxi) {
@@ -259,9 +398,15 @@ final class FocusFluidCards {
                 if (!accepts(sbn)) {
                     continue;
                 }
-                String id = cardId(sbn);
+                String id = effectiveCardId(sbn);
                 try {
                     if (tryHandlePosted(context, sbn, connection)) {
+                        synchronized (cards) {
+                            String mapped = keyToCardId.get(sbn.getKey());
+                            if (mapped != null) {
+                                id = mapped;
+                            }
+                        }
                         liveIds.add(id);
                     } else {
                         withdraw(prefs, id);
@@ -278,6 +423,43 @@ final class FocusFluidCards {
         }
     }
 
+    private static boolean isTransientVoiceAssistState(Bundle extras) {
+        if (extras == null) {
+            return false;
+        }
+        String raw = extras.getString("miui.focus.param");
+        if (raw == null || raw.trim().isEmpty()) {
+            raw = extras.getString("miui.focus.param.custom");
+        }
+        if (raw == null || raw.isEmpty()) {
+            return false;
+        }
+        return raw.contains("xiaoai_thinking")
+                || raw.contains("\"autoplay\":true")
+                || raw.contains("\"islandProperty\":0")
+                || raw.contains("\"islandTimeout\":10")
+                || raw.contains("\"记忆中\"");
+    }
+
+    private static boolean isVoiceAssistPickup(String title, String text,
+                                               HyperOsFocusParser.FocusData focus) {
+        String all = (title == null ? "" : title) + " " + (text == null ? "" : text);
+        if (!FluidTemplateRouter.extractPickupCode(all).isEmpty()) {
+            return true;
+        }
+        if (focus != null && !focus.isFoodDelivery()) {
+            String label = PickupCardHelper.extractPickupLabel(
+                    focus.islandLeftText, focus.islandText, title, text);
+            if (label != null) {
+                return PickupCardHelper.looksLikeCode(focus.islandRightText)
+                        || PickupCardHelper.looksLikeCode(focus.highlightTitle)
+                        || PickupCardHelper.looksLikeCode(title)
+                        || !PickupCardHelper.findCodeInText(all).isEmpty();
+            }
+        }
+        return false;
+    }
+
     private static boolean hasFocusParam(Bundle extras) {
         if (extras == null) {
             return false;
@@ -288,6 +470,23 @@ final class FocusFluidCards {
         }
         String custom = extras.getString("miui.focus.param.custom");
         return custom != null && !custom.trim().isEmpty();
+    }
+
+    private static boolean isBaiduTaxi(Bundle extras, String title, String text) {
+        if (FluidTemplateRouter.isBaiduTaxiNotification(title, text)) {
+            return true;
+        }
+        if (extras == null) {
+            return false;
+        }
+        String raw = extras.getString("miui.focus.param");
+        if (raw == null || raw.trim().isEmpty()) {
+            raw = extras.getString("miui.focus.param.custom");
+        }
+        if (raw == null || raw.isEmpty()) {
+            return false;
+        }
+        return raw.contains("\"carHailing\"") || raw.contains("\"business\":\"taxi\"");
     }
 
     private boolean isTrackedPackage(ClassLoader cl, String pkg) {
@@ -305,6 +504,7 @@ final class FocusFluidCards {
     private static Set<String> buildTrackedPackages(ClassLoader cl) {
         Set<String> set = new HashSet<>();
         set.add(PROXY);
+        set.add(VOICE_ASSIST_PROXY);
         try {
             Object def = OHealthCompat.getDefaultApps(cl);
             if (def instanceof Collection) {
@@ -401,24 +601,122 @@ final class FocusFluidCards {
                 && spec.navMeters <= previous.navMeters + 30 && spec.navBucket > previous.navBucket;
     }
 
+    private void schedulePickupImageRefresh(final String target, final String title,
+                                            final String text, final byte[] icon,
+                                            final byte[] picture,
+                                            final HyperOsFocusParser.FocusData focus,
+                                            final String cardIdStr, final int cardNumId) {
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    synchronized (cards) {
+                        if (!cards.containsKey(cardIdStr)) {
+                            return;
+                        }
+                    }
+                    FluidTemplateSpec retrySpec = FluidTemplateRouter.route(
+                            target, title, text, icon, picture, focus);
+                    if (retrySpec != null) {
+                        post.invoke(postTarget,
+                                FluidCardPayload.build(target, title, text, retrySpec, cardNumId, 0));
+                        record("pickup_image_refresh");
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }, 1500L);
+    }
+
+    private String effectiveCardId(StatusBarNotification sbn) {
+        synchronized (cards) {
+            String mapped = keyToCardId.get(sbn.getKey());
+            if (mapped != null) {
+                return mapped;
+            }
+        }
+        return cardId(sbn);
+    }
+
     private static String cardId(StatusBarNotification sbn) {
         return String.valueOf(0x60000000 | (sbn.getKey().hashCode() & 0x1fffffff));
     }
 
-    private void withdraw(SharedPreferences prefs, String id) throws ReflectiveOperationException {
+    private void scheduleExpiry(final Context appCtx, final String id, long delayMs) {
+        if (appCtx == null || id == null || delayMs <= 0L) {
+            return;
+        }
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                synchronized (cards) {
+                    expiryTasks.remove(id);
+                }
+                try {
+                    withdraw(prefs(appCtx), id);
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        synchronized (cards) {
+            Runnable old = expiryTasks.put(id, task);
+            if (old != null) {
+                mainHandler.removeCallbacks(old);
+            }
+        }
+        mainHandler.postDelayed(task, delayMs);
+    }
+
+    private void cancelExpiry(String id) {
+        if (id == null) {
+            return;
+        }
+        Runnable old;
+        synchronized (cards) {
+            old = expiryTasks.remove(id);
+        }
+        if (old != null) {
+            mainHandler.removeCallbacks(old);
+        }
+    }
+
+    private void withdraw(SharedPreferences prefs, final String id) throws ReflectiveOperationException {
+        cancelExpiry(id);
         String pkg = prefs.getString(id, null);
+        Card removedCard;
+        synchronized (cards) {
+            removedCard = cards.remove(id);
+            while (pickupCodeToCardId.values().remove(id)) {
+            }
+            while (travelNoToCardId.values().remove(id)) {
+            }
+        }
+        if (pkg == null && removedCard != null) {
+            pkg = removedCard.pkg;
+        }
         if (pkg == null) {
             return;
         }
-        Bundle payload = new Bundle();
+        final Bundle payload = new Bundle();
         payload.putString("sbn_package", pkg);
         payload.putInt("sbn_id", Integer.parseInt(id));
         remove.invoke(removeTarget, payload);
         prefs.edit().remove(id).apply();
-        synchronized (cards) {
-            cards.remove(id);
-        }
-        record("removed");
+        record("removed pkg=" + pkg + " id=" + id);
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                synchronized (cards) {
+                    if (cards.containsKey(id)) {
+                        return;
+                    }
+                }
+                try {
+                    remove.invoke(removeTarget, payload);
+                } catch (Throwable ignored) {
+                }
+            }
+        }, 600L);
     }
 
     private static boolean supports(ClassLoader cl, String pkg) {
@@ -492,8 +790,12 @@ final class FocusFluidCards {
         final int navMeters;
         final int navBucket;
         final boolean navOffRoute;
+        final boolean taxiPickup1MinAlerted;
+        final boolean taxiArrivedAlerted;
+        final boolean taxiTrip3MinAlerted;
 
-        Card(String pkg, String connection, int fingerprint, FluidTemplateSpec spec) {
+        Card(String pkg, String connection, int fingerprint, FluidTemplateSpec spec,
+             boolean taxiPickup1MinAlerted, boolean taxiArrivedAlerted, boolean taxiTrip3MinAlerted) {
             this.pkg = pkg;
             this.connection = connection;
             this.fingerprint = fingerprint;
@@ -503,6 +805,9 @@ final class FocusFluidCards {
             this.navMeters = spec.navMeters;
             this.navBucket = spec.navBucket;
             this.navOffRoute = spec.navOffRoute;
+            this.taxiPickup1MinAlerted = taxiPickup1MinAlerted;
+            this.taxiArrivedAlerted = taxiArrivedAlerted;
+            this.taxiTrip3MinAlerted = taxiTrip3MinAlerted;
         }
     }
 }

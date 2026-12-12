@@ -19,7 +19,9 @@ import android.util.Log;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 小米澎湃 OS（HyperOS）焦点通知（{@code miui.focus.param} + {@code miui.focus.pics}）解析器。
@@ -62,10 +64,14 @@ final class HyperOsFocusParser {
         boolean cancelled;
         /** 主标题（如 "23米后左转" / "骑手配送中" / "京A·D12345"）。 */
         String title = "";
+        /** 主副标题（如百度打车 {@code baseInfo.subTitle} 中的车型 "白·东风风神E70"）。 */
+        String subTitle = "";
         /** 主正文（如 "到马路斜对面" / "预计12:35送达"）。 */
         String content = "";
         /** 补充副文（如 "剩余2km，约9分钟"）。 */
         String subContent = "";
+        /** 顶层 v1 描述文案（如美团外卖焦点通知中的运输状态 desc1）。 */
+        String desc1 = "";
         /** 高亮主文本（如取餐码 / 车牌 / 剩余分钟）。 */
         String highlightTitle = "";
         /** 高亮副文本。 */
@@ -81,6 +87,8 @@ final class HyperOsFocusParser {
         String business = "";
         /** 焦点通知原生进度百分比（0..100）；-1 表示本条通知不带进度条。 */
         int progress = -1;
+        /** 超级岛自动超时秒数（0 表示未指定）。 */
+        int islandTimeoutSec = 0;
         /** 多段进度节点数（2 / 3 / 4）；0 表示未指定。 */
         int progressPoints = 0;
         /** 进度条主题色 ARGB；0 表示未指定。 */
@@ -91,6 +99,12 @@ final class HyperOsFocusParser {
         byte[] progressIconPng;
         /** 从 {@code miui.focus.rv*} 自定义 RemoteViews 提取的全部可见文本（按界面顺序）。 */
         final List<String> rvTexts = new ArrayList<>();
+        /** 从 {@code miui.focus.rv*} 提取的 控件名 -> 文本 映射。 */
+        final Map<String, String> rvViews = new LinkedHashMap<>();
+        /** 从 {@code miui.focus.pics} / JSON 键名识别的品牌名（如 "蜜雪冰城"）。 */
+        String brandName = "";
+        /** 从 {@code miui.focus.rv*} 提取的原始分辨率商品图 PNG（供 {@code D19} WebP 分片使用）。 */
+        byte[] productRawPng;
 
         boolean hasText() {
             return !title.isEmpty() || !content.isEmpty() || !highlightTitle.isEmpty() || !rvTexts.isEmpty();
@@ -104,6 +118,12 @@ final class HyperOsFocusParser {
             return "foodDelivery".equalsIgnoreCase(scene)
                     || "food_delivery".equalsIgnoreCase(business)
                     || "takeout".equalsIgnoreCase(business);
+        }
+
+        boolean isCarHailing() {
+            return "carHailing".equalsIgnoreCase(scene)
+                    || "taxi".equalsIgnoreCase(business)
+                    || "ride_hailing".equalsIgnoreCase(business);
         }
     }
 
@@ -154,6 +174,7 @@ final class HyperOsFocusParser {
                 final JSONObject baseInfo = src.optJSONObject("baseInfo");
                 if (baseInfo != null) {
                     data.title = firstNonEmpty(data.title, baseInfo.optString("title"));
+                    data.subTitle = firstNonEmpty(data.subTitle, baseInfo.optString("subTitle"));
                     data.content = firstNonEmpty(data.content, baseInfo.optString("content"));
                     data.subContent = firstNonEmpty(data.subContent, baseInfo.optString("subContent"));
                 }
@@ -194,6 +215,7 @@ final class HyperOsFocusParser {
                 data.title = firstNonEmpty(data.title, src.optString("title"), root.optString("title"));
                 data.content = firstNonEmpty(data.content, src.optString("content"), root.optString("content"));
                 data.subContent = firstNonEmpty(data.subContent, src.optString("subTitle"), root.optString("subTitle"));
+                data.desc1 = firstNonEmpty(data.desc1, src.optString("desc1"), root.optString("desc1"));
 
                 if (data.title.isEmpty() && !data.highlightTitle.isEmpty()) {
                     data.title = data.highlightTitle;
@@ -239,6 +261,7 @@ final class HyperOsFocusParser {
                 String islandPicKey = "";
                 final JSONObject island = src.optJSONObject("param_island");
                 if (island != null) {
+                    data.islandTimeoutSec = island.optInt("islandTimeout", 0);
                     if (data.progressColor == 0) {
                         data.progressColor = parseColorSafe(island.optString("highlightColor"));
                     }
@@ -247,6 +270,7 @@ final class HyperOsFocusParser {
                         final JSONObject right = big.optJSONObject("imageTextInfoRight");
                         final JSONObject left = big.optJSONObject("imageTextInfoLeft");
                         final JSONObject digit = big.optJSONObject("fixedWidthDigitInfo");
+                        final JSONObject sameDigit = big.optJSONObject("sameWidthDigitInfo");
                         final JSONObject directText = big.optJSONObject("textInfo");
                         if (right != null) {
                             final JSONObject ti = right.optJSONObject("textInfo");
@@ -268,6 +292,13 @@ final class HyperOsFocusParser {
                         }
                         if (data.islandText.isEmpty() && digit != null) {
                             data.islandText = firstNonEmpty(digit.optString("digit"), digit.optString("content"));
+                        }
+                        if (sameDigit != null) {
+                            final String sd = joinNonEmpty("", sameDigit.optString("digit"), sameDigit.optString("content"));
+                            data.islandRightText = firstNonEmpty(data.islandRightText, sd);
+                            if (data.islandText.isEmpty()) {
+                                data.islandText = firstNonEmpty(sd, sameDigit.optString("digit"), sameDigit.optString("content"));
+                            }
                         }
                         if (left != null) {
                             final JSONObject ti = left.optJSONObject("textInfo");
@@ -315,8 +346,10 @@ final class HyperOsFocusParser {
 
                 // 清理淘宝闪购/饿了么等在 baseInfo.title 里带入的 <font color='...'> 富文本标签
                 data.title = stripHtml(data.title);
+                data.subTitle = stripHtml(data.subTitle);
                 data.content = stripHtml(data.content);
                 data.subContent = stripHtml(data.subContent);
+                data.desc1 = stripHtml(data.desc1);
                 data.highlightTitle = stripHtml(data.highlightTitle);
                 data.highlightContent = stripHtml(data.highlightContent);
                 data.islandText = stripHtml(data.islandText);
@@ -350,6 +383,9 @@ final class HyperOsFocusParser {
                     mainPicKey = firstNonEmpty(islandPicKey, src.optString("tickerPic"),
                             src.optString("pic"), root.optString("pic"));
                 }
+                data.brandName = PickupCardHelper.extractBrandNameFromPics(pics, rawJson);
+            } else if (pics != null) {
+                data.brandName = PickupCardHelper.extractBrandNameFromPics(pics, "");
             }
 
             // 7) 标准 Notification.EXTRA_PROGRESS 兜底
@@ -362,16 +398,25 @@ final class HyperOsFocusParser {
                 }
             }
 
-            // 8) miui.focus.pics 提取图标（若指定 key 没取到，遍历 pics 找最佳转向/主图标兜底）
+            // 8) miui.focus.pics 提取图标（优先 ticker_pic/ado_pic，跳过关闭勾 mark_v2）
             if (pics != null) {
-                if (mainPicKey.isEmpty() && pics.containsKey(KEY_FOCUS_PIC_TICKER)) {
-                    mainPicKey = KEY_FOCUS_PIC_TICKER;
+                if (mainPicKey.isEmpty()) {
+                    if (pics.containsKey(KEY_FOCUS_PIC_TICKER)) {
+                        mainPicKey = KEY_FOCUS_PIC_TICKER;
+                    } else if (pics.containsKey("miui.focus.pic_ado_pic")) {
+                        mainPicKey = "miui.focus.pic_ado_pic";
+                    }
                 }
                 data.mainIconPng = extractPicPng(pics, mainPicKey, ctx, sbn.getPackageName());
                 if (data.mainIconPng == null) {
                     data.mainIconPng = findFallbackFocusPic(pics, progressPicKey, ctx, sbn.getPackageName());
                 }
                 data.progressIconPng = extractPicPng(pics, progressPicKey, ctx, sbn.getPackageName());
+            }
+
+            // 8b) 从超级岛 RemoteViews 提取大尺寸商品实拍图（原始分辨率 PNG，供 D19 WebP 分片）
+            if (!data.isFoodDelivery()) {
+                data.productRawPng = PickupCardHelper.extractIslandProductRawPng(extras, sbn.getNotification());
             }
 
             // 9) 只要存在自定义焦点 RemoteViews（miui.focus.rv / rv.island.expand / rvBar），
@@ -449,7 +494,7 @@ final class HyperOsFocusParser {
                 continue;
             }
             final String low = k.toLowerCase();
-            if (low.contains("bg") || low.contains("app_icon") || low.contains("logo")) {
+            if (low.contains("bg") || low.contains("app_icon") || low.contains("logo") || low.contains("mark")) {
                 continue;
             }
             if (low.contains("turn") || low.contains("arrow") || low.contains("nav")

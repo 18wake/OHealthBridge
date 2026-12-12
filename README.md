@@ -26,8 +26,11 @@ OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 Hy
 - **手机充满电提醒**
   - 手机充满且保持充电时，向手表发送「手机电量已充满」
   - 每轮充电提醒一次，发送失败最多重试 2 分钟
+- **融合设备中心手表卡（小米设备）**
+  - 在小米「融合设备中心」的健康类目显示 OPPO 手表卡片，实时同步真实电量与连接状态（断连超时自动隐藏），并支持卡片内「查找手表」双向控制
+  - 需在 LSPosed 作用域同时勾选「OPPO 健康」与「小米互联服务（`com.milink.service`）」
 - **流体云适配**
-  - 小米超级导转发为 OPPO 的流体云
+  - 小米超级岛转发为 OPPO 的流体云，取餐码/奶茶支持胶囊/球态/大卡三态与商品大图分片展示
   - 对高德地图非超级岛部分适配
 - **手表媒体控制黑名单解除**
   - 使得 B 站等应用可以在手表控制播放、切换、暂停
@@ -93,11 +96,17 @@ cd OHealthBridge && bash build.sh
 
 发送失败后依次间隔 2 秒、5 秒、10 秒重试，之后每 10 秒重试。蓝牙重新连接时会提前复查。拔电立即停止重试，距首次检测到满电超过 2 分钟也会停止，避免手表很久以后才收到旧提醒。
 
+## 融合设备中心手表卡与取餐码三态
+
+- **融合设备中心手表卡**：整合自 **酷安@无心者眠** 的 `WatchBridge` 方案，使用 DexKit 按方法签名、字符串与调用图动态定位 `com.heytap.health` 与 `com.milink.service` 内部逻辑，在小米「融合设备中心」的健康类目实时展示已连接 OPPO 手表的真实电量与型号（断连超时自动撤卡），并支持卡片内「查找手表」响铃/停止控制。使用时需在 LSPosed 作用域勾选「OPPO 健康」与「小米互联服务（`com.milink.service`）」。
+- **取餐码流体云三态**：同样整合自 **酷安@无心者眠** 的 `WatchBridge` 方案，支持小爱记忆（`com.miui.voiceassist`）及主流茶饮/餐饮取餐码在手表端呈胶囊、球态、大卡三态展示，支持品牌 Logo（`A0`/`D1`）、`D19` 大尺寸 WebP 商品实拍图分片下发及像素级防去重。
+
 ## 贡献者
 
 本项目在以下上游作品的基础上合入功能，感谢作者：
 
 - [@edgeofendlessworld](https://github.com/edgeofendlessworld)（酷安@无尽世界的尽头）—— [OHealth Fluid Unlock](https://github.com/edgeofendlessworld/ohealth-fluid-unlock)（多应用流体云的补全）、[MiCamOppoWatchBridge](https://github.com/edgeofendlessworld/MiCamOppoWatchBridge)（手表相机）、[OppoHealthNoMusicBlacklist](https://github.com/edgeofendlessworld/OppoHealthNoMusicBlacklist)（音乐控制兼容）
+- **酷安@无心者眠**（`WatchBridge`）—— 取餐码三态流体云（含 `D19` WebP 商品大图分片与防去重）及小米融合设备中心手表卡（电量同步与查找手表）
 
 第三方依赖：[DexKit](https://github.com/LuckyPray/DexKit)（LGPL-3.0）、[FlatBuffers](https://github.com/google/flatbuffers)（Apache-2.0）。
 

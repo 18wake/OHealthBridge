@@ -16,6 +16,7 @@ import java.util.Arrays;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -47,10 +48,10 @@ final class FluidTemplateRouter {
 
     private static final Pattern PLATE_PATTERN = Pattern.compile(
             "([京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领]"
-                    + "[A-Z][·•\\-\\s]?[A-Z0-9]{5,6})");
+                    + "[A-Z][·•\\-\\s]?[A-Z0-9*]{5,6})");
 
     private static final Pattern TRAIN_NO_PATTERN = Pattern.compile(
-            "\\b([GDCZTKYL]\\d{1,4})\\b");
+            "\\b([GDCZTKYLSN]\\d{1,4})\\b");
 
     private static final Pattern FLIGHT_NO_PATTERN = Pattern.compile(
             "\\b((?:CA|MU|CZ|HU|ZH|MF|3U|SC|9C|HO|GS|FM|KN|EU|TV|GJ|JD|PN|8L|G5|OQ|DR|KY|QW|NS|DZ|RY|BK|GT|UQ|Y8)\\d{3,4})\\b");
@@ -129,21 +130,37 @@ final class FluidTemplateRouter {
             return null;
         }
 
-        // 1) 取餐码 / 取件码（跨 App 识别：麦当劳/瑞幸/美团/饿了么/菜鸟/支付宝/京东/取单码）
-        final String pickupCode = extractPickupCode(all);
+        // 1) 取餐码 / 取件码（跨 App 识别：奶茶/咖啡/麦当劳/瑞幸/菜鸟/小爱记忆取餐码等；外卖配送流程不动）
+        String pickupCode = extractPickupCode(all);
+        if (pickupCode.isEmpty() && focus != null && !focus.isFoodDelivery()) {
+            final String pLabel = PickupCardHelper.extractPickupLabel(
+                    focus.islandLeftText, focus.islandText, safeTitle, safeBody);
+            if (pLabel != null) {
+                if (PickupCardHelper.looksLikeCode(focus.islandRightText)) {
+                    pickupCode = focus.islandRightText.trim();
+                } else if (PickupCardHelper.looksLikeCode(focus.highlightTitle)) {
+                    pickupCode = focus.highlightTitle.trim();
+                } else if (PickupCardHelper.looksLikeCode(safeTitle)) {
+                    pickupCode = safeTitle;
+                } else {
+                    pickupCode = PickupCardHelper.findCodeInText(all);
+                }
+            }
+        }
         if (!pickupCode.isEmpty() || "com.heytap.health:pickup".equals(pkg)) {
-            return buildAccessCode(pkg, safeTitle, safeBody, pickupCode, appIcon);
+            return buildAccessCode(pkg, safeTitle, safeBody, pickupCode, appIcon, notifIcon, focus);
         }
 
         // 2) 航班 / 高铁 / 12306：严格过滤，仅包含真实车次号或航班号的行程信息才走流体云，
         //    其余（如 "购票成功通知 / 您已购票成功"、候补、积分、营销等）返回 null 走普通通知通道。
         if (isTravelApp(pkg)) {
-            if (!hasRealTravelTripInfo(all)) {
+            if (!hasRealTravelTripInfo(all, focus)) {
                 return null;
             }
             return buildTravel(pkg, safeTitle, safeBody, appIcon, focus);
         }
-        if (looksLikeTravelTicket(all)) {
+        if ((focus != null && !cleanRv(focus.rvViews.get("tv_travel_no_train")).isEmpty())
+                || looksLikeTravelTicket(all)) {
             return buildTravel(pkg, safeTitle, safeBody, appIcon, focus);
         }
 
@@ -153,7 +170,8 @@ final class FluidTemplateRouter {
         }
 
         // 4) 打车 / 骑行（2 段进度条；地图 App 自身的骑行导航走导航模板，不抢走）
-        if (isRideHailingApp(pkg) || (!isMapApp(pkg) && looksLikeRideHailing(all))
+        if (isRideHailingApp(pkg) || (focus != null && focus.isCarHailing())
+                || (!isMapApp(pkg) && looksLikeRideHailing(all))
                 || (BaiduTransitHook.BAIDU_MAP_PKG.equals(pkg) && isBaiduTaxiNotification(safeTitle, safeBody))
                 || (isMapApp(pkg) && PLATE_PATTERN.matcher(all).find())) {
             return buildRideHailing(pkg, safeTitle, safeBody, appIcon, focus);
@@ -182,44 +200,125 @@ final class FluidTemplateRouter {
     }
 
     // ------------------------------------------------------------------
-    // 场景 1：取餐码 / 取件码（access-code）
+    // 场景 1：取餐码 / 取件码（access-code 三态，集成自 WatchBridge 酷安@无心者眠）
     // ------------------------------------------------------------------
 
     private static FluidTemplateSpec buildAccessCode(String pkg, String title, String body,
-                                                     String code, byte[] appIcon) {
+                                                     String code, byte[] appIcon,
+                                                     byte[] notifIcon,
+                                                     HyperOsFocusParser.FocusData focus) {
         // 必须带 "center:" 前缀：jg0.f 只放行包含 "center:" 或 "custom:" 的 KEY_TYPES，
         // 否则会重置为 "center:common"；手表侧检查 contains("access-code")。
         final FluidTemplateSpec spec = new FluidTemplateSpec("access-code", "center:access-code");
         final String displayCode = code.isEmpty() ? firstShortToken(title, body) : code;
-        final String cardTitle = title.isEmpty() ? "取码提醒" : title;
-        final String detail = body.isEmpty() ? cardTitle : body;
+        final String pickupLabel = resolvePickupLabel(title, body, focus);
 
-        // 手表 Le6/b0;->d (access-code 分支) 严格映射：
-        //   C1 (hash 2126) -> a1 (第一大号取码文本)
-        //   C2 (hash 2127) -> b1 (第二行副文)
-        //   B1 (hash 2095) -> c1 (第三行标题/来源)
-        //   D20            -> Z0 (取码图标)
-        spec.addText("C1", !displayCode.isEmpty() ? displayCode : cardTitle, 0xFFFFFFFF, 0);
-        spec.addText("C2", detail, 0xCCFFFFFF, 0);
-        spec.addText("B1", cardTitle, 0xFFFFFFFF, 0);
-        if (!displayCode.isEmpty()) {
-            spec.addText("B4", displayCode, 0xFFFFFFFF, 0);
+        // C1（商户名）：pic_key 映射品牌 > 副文提取 > 正文提取 > 同码缓存 > 标签兜底，绝不用「实时活动」
+        String merchantCandidate = (focus != null && !focus.brandName.isEmpty())
+                ? focus.brandName : "";
+        if (merchantCandidate.isEmpty() && focus != null && !focus.subContent.isEmpty()) {
+            merchantCandidate = PickupCardHelper.merchantFromState(focus.subContent);
+        }
+        if (merchantCandidate.isEmpty() && focus != null && !focus.content.isEmpty()) {
+            merchantCandidate = PickupCardHelper.merchantFromState(focus.content);
+        }
+        if (merchantCandidate.isEmpty()) {
+            merchantCandidate = PickupCardHelper.merchantFromState(body);
+        }
+        if (merchantCandidate.isEmpty()) {
+            merchantCandidate = PickupCardHelper.merchantFromState(title);
+        }
+        String merchant = PickupCardHelper.cacheAndResolveMerchant(displayCode, merchantCandidate);
+        if (merchant.isEmpty()) {
+            if (!title.isEmpty() && !"实时活动".equals(title) && !title.equals(displayCode)) {
+                merchant = title;
+            } else {
+                merchant = pickupLabel;
+            }
         }
 
-        spec.indicatorText = displayCode.isEmpty() ? shortSummary(cardTitle, 6) : displayCode;
-        spec.addText("B", spec.indicatorText, 0xFFFFD166, 0);
+        // 码值强调色（B1 & B0）：超级岛主题色 > 品牌映射 > 白色兜底
+        final int focusColor = focus != null ? focus.progressColor : 0;
+        int codeColor = PickupCardHelper.cacheAndResolveColor(displayCode, focusColor);
+        if (codeColor == 0) {
+            codeColor = PickupCardHelper.brandAccentColor(merchant, title + " " + body);
+        }
+        if (codeColor == 0) {
+            codeColor = 0xFFFFFFFF;
+        }
 
-        final byte[] icon = appIcon != null ? appIcon : drawBadgePng("码", 0xFFFF9800, 120);
-        spec.addImage("D20", icon, false);
-        spec.addImage("D1", icon, false);
-        spec.addImage("A1", icon, false);
+        // 手表 Le6/b0;->d (access-code 分支) 严格三槽映射：
+        //   C1 -> a1 (36sp 商户名 #FFE7E7E7)
+        //   C2 -> b1 (24sp 取餐码标签 #FF8F8F8F)
+        //   B1 -> c1 (48sp 大号取餐码，带品牌色)
+        spec.addText("C1", merchant, 0xFFE7E7E7, 0);
+        spec.addText("C2", pickupLabel, 0xFF8F8F8F, 0);
+        spec.addText("B1", !displayCode.isEmpty() ? displayCode : merchant, codeColor, 0);
 
-        spec.setGradient(0xFF472B08, 0xFF1A1105);
-        spec.legacyB1 = displayCode.isEmpty() ? cardTitle : (displayCode + " · " + cardTitle);
-        spec.legacyC1 = detail;
+        // 收起态胶囊：[A0][B0] 布局，留空 B 让 A0 图标靠左，B0 显示「取餐码 B609」
+        final String capsuleRight = !displayCode.isEmpty()
+                ? (pickupLabel + " " + displayCode) : shortSummary(merchant, 8);
+        spec.indicatorText = "";
+        spec.suppressArcIcon = true;
+        spec.addText("B0", capsuleRight, codeColor, 0);
+        spec.indicatorRightText = capsuleRight;
+        spec.indicatorRightColor = codeColor;
+
+        // 槽位铁律（WatchBridge）：access-code 胶囊只发 A0+D1 同一品牌 Logo（绝不发 A1/D20，防止双图），
+        // 展开大卡右侧商品实拍图仅走 D19 大 WebP (>=20KB) 分片。
+        final byte[] rawLogo = (focus != null && focus.mainIconPng != null && focus.mainIconPng.length > 0)
+                ? focus.mainIconPng
+                : (notifIcon != null && notifIcon.length > 0 ? notifIcon : appIcon);
+        byte[] logo = PickupCardHelper.cacheAndResolveLogo(displayCode, rawLogo);
+        if (logo == null || logo.length == 0) {
+            logo = drawBadgePng("码", 0xFFFF9800, 120);
+        }
+        if (logo != null && logo.length > 0) {
+            final byte[] logoNonced = PickupCardHelper.pngWithNonce(logo, PickupCardHelper.nextPngNonce());
+            spec.addImage("A0", logoNonced, false);
+            spec.addImage("D1", logoNonced, false);
+        }
+
+        final byte[] rawProduct = PickupCardHelper.cacheAndResolveProductRaw(
+                displayCode, focus != null ? focus.productRawPng : null);
+        if (rawProduct != null && rawProduct.length > 0) {
+            final byte[] pngSrc = PickupCardHelper.pngWithNonce(
+                    rawProduct, PickupCardHelper.nextPngNonce());
+            byte[] webp19 = PickupCardHelper.toWebPForBigCard(rawProduct);
+            if (webp19 != null) {
+                webp19 = PickupCardHelper.webpWithNonce(webp19, PickupCardHelper.nextWebpNonce());
+            }
+            final String md519 = (webp19 == null) ? null : (FluidCardPayload.md5Hex(webp19) + "_webp");
+            spec.addWebpImage("D19", pngSrc, webp19, md519, 130);
+        }
+
+        spec.setGradient(0xFF2B2B2E, 0xFF141416);
+        spec.pickupCode = displayCode;
+        spec.legacyB1 = displayCode.isEmpty() ? merchant : (displayCode + " · " + merchant);
+        spec.legacyC1 = pickupLabel;
         spec.defaultC = spec.legacyB1;
-        spec.stateFingerprint = ("code:" + displayCode).hashCode();
+        // 震动指纹基于业务内容，不含图片 nonce，避免延迟静默重推时误震动
+        spec.stateFingerprint = ("code:" + displayCode + "|" + merchant + "|" + pickupLabel).hashCode();
         return spec;
+    }
+
+    private static String resolvePickupLabel(String title, String body,
+                                             HyperOsFocusParser.FocusData focus) {
+        final String found = PickupCardHelper.extractPickupLabel(
+                focus != null ? focus.islandLeftText : null,
+                focus != null ? focus.islandText : null,
+                title,
+                body);
+        if (found == null) {
+            return "取餐码";
+        }
+        if ("取餐".equals(found)) {
+            return "取餐码";
+        }
+        if ("取件".equals(found)) {
+            return "取件码";
+        }
+        return found;
     }
 
     // ------------------------------------------------------------------
@@ -231,27 +330,92 @@ final class FluidTemplateRouter {
                                                  HyperOsFocusParser.FocusData focus) {
         final FluidTemplateSpec spec = new FluidTemplateSpec("travel", "custom:travel");
         final String all = title + " " + body;
+        final boolean is12306 = "com.MobileTicket".equals(pkg)
+                || "com.crgt.ilife".equals(pkg)
+                || (focus != null && ("train".equalsIgnoreCase(focus.business)
+                || focus.rvViews.containsKey("tv_travel_no_train")));
 
-        final String number = extractFirstGroup(TRAIN_NO_PATTERN, all,
+        String number = extractFirstGroup(TRAIN_NO_PATTERN, all,
                 extractFirstGroup(FLIGHT_NO_PATTERN, all, ""));
         final String[] stations = extractStationPair(all, focus);
         final String[] times = extractTimes(all);
-        final String date = extractFirstGroup(DATE_PATTERN, all, "");
-        final String gate = extractFirstGroup(GATE_PATTERN, all, "");
-        final String seat = extractFirstGroup(SEAT_PATTERN, all, "");
+        String depStation = stations[0];
+        String arrStation = stations[1];
+        String depTime = times[0];
+        String arrTime = times[1];
+        String date = extractFirstGroup(DATE_PATTERN, all, "");
+        String gate = extractFirstGroup(GATE_PATTERN, all, "");
+        String seat = extractFirstGroup(SEAT_PATTERN, all, "");
+        String trainStatus = "";
 
-        final String depStation = stations[0];
-        final String arrStation = stations[1];
-        final String depTime = times[0];
-        final String arrTime = times[1];
+        if (is12306 && focus != null && !focus.rvViews.isEmpty()) {
+            final String rvNo = cleanRv(focus.rvViews.get("tv_travel_no_train"));
+            if (!rvNo.isEmpty()) {
+                number = rvNo;
+            }
+            final String rvStatus = cleanRv(focus.rvViews.get("tv_status_train"));
+            if (!rvStatus.isEmpty()) {
+                trainStatus = rvStatus;
+            }
+            final String rvDep = cleanRv(focus.rvViews.get("tv_dept_station_train"));
+            if (!rvDep.isEmpty()) {
+                depStation = rvDep;
+            }
+            final String rvArr = cleanRv(focus.rvViews.get("tv_arrival_station_train"));
+            if (!rvArr.isEmpty()) {
+                arrStation = rvArr;
+            }
+            final String rvDepTime = cleanRv(focus.rvViews.get("tv_dept_time_train"));
+            if (!rvDepTime.isEmpty()) {
+                depTime = rvDepTime;
+            }
+            final String rvArrTime = cleanRv(focus.rvViews.get("tv_arrival_time_train"));
+            if (!rvArrTime.isEmpty()) {
+                arrTime = rvArrTime;
+            }
+            final String rvDate = cleanRv(focus.rvViews.get("tv_travel_date_train"));
+            if (!rvDate.isEmpty()) {
+                date = rvDate;
+            }
+            final String rvCpName = cleanRv(focus.rvViews.get("tv_cp_name_train"));
+            final String rvCpVal = cleanRv(focus.rvViews.get("tv_cp_value_train"));
+            if (!rvCpName.isEmpty() || !rvCpVal.isEmpty()) {
+                gate = rvCpName.isEmpty() ? ("检票口 " + rvCpVal)
+                        : (rvCpVal.isEmpty() ? rvCpName : (rvCpName + " " + rvCpVal));
+            }
+            final String rvSeat = cleanRv(focus.rvViews.get("tv_seat_num_train"));
+            if (!rvSeat.isEmpty()) {
+                seat = rvSeat;
+            }
+        }
+        if (is12306 && trainStatus.isEmpty() && focus != null) {
+            final String ir = cleanRv(focus.islandRightText);
+            if (!ir.isEmpty() && !ir.equals(number)
+                    && !ir.equals(depStation) && !ir.equals(arrStation)) {
+                trainStatus = ir;
+            }
+        }
+        if (is12306 && !date.isEmpty()) {
+            date = compactTrainDate(date);
+        }
 
         // 手表 e6/w.l 专属 travel 槽位
         final String displayTitle = !number.isEmpty()
                 ? (title.contains(number) ? title : (number + " " + (title.isEmpty() ? "行程提醒" : title)))
                 : (title.isEmpty() ? "出行行程" : title);
-        spec.addText("title", displayTitle);
-        if (!number.isEmpty()) {
-            spec.addText("number", number, 0xFF66C7FF, 0);
+        if (is12306 && !trainStatus.isEmpty()) {
+            final String bigTitle = !number.isEmpty() ? number : displayTitle;
+            final int statusColor = (trainStatus.contains("退票")
+                    || trainStatus.contains("取消") || trainStatus.contains("晚点")
+                    || trainStatus.contains("停运"))
+                    ? 0xFFFF7A7A : 0xFF66C7FF;
+            spec.addText("title", bigTitle);
+            spec.addText("number", trainStatus, statusColor, 0);
+        } else {
+            spec.addText("title", displayTitle);
+            if (!number.isEmpty()) {
+                spec.addText("number", number, 0xFF66C7FF, 0);
+            }
         }
         if (!date.isEmpty()) {
             spec.addText("date", date, 0xCCFFFFFF, 0);
@@ -272,7 +436,7 @@ final class FluidTemplateRouter {
         final String sub2 = !seat.isEmpty() ? seat : "";
         spec.addText("subTitle1", sub1, 0xFFFFD166, 0);
         if (!sub2.isEmpty() && !sub2.equals(sub1)) {
-            spec.addText("subTitle2", sub2, 0xCCFFFFFF, 0);
+            spec.addText("subTitle2", " " + sub2, 0xCCFFFFFF, 0);
         }
 
         // 12306 / 航旅桌面详细弧形视窗：左侧显示检票口/登机口，右侧显示座位/航站楼（缺失时依次回退车次/出发时间）；
@@ -303,6 +467,8 @@ final class FluidTemplateRouter {
         spec.addText("B", leftArc, 0xFFFFFFFF, 0);
         if (!rightArc.isEmpty() && !rightArc.equals(leftArc)) {
             spec.addText("B0", rightArc, 0xFFFFD166, 0);
+            spec.indicatorRightText = rightArc;
+            spec.indicatorRightColor = 0xFFFFD166;
         }
 
         final byte[] icon = appIcon != null ? appIcon : drawBadgePng("行", 0xFF0088FF, 120);
@@ -311,12 +477,30 @@ final class FluidTemplateRouter {
         spec.addImage("A1", icon, false);
 
         spec.setGradient(0xFF0A2F52, 0xFF061524);
+        spec.travelNo = number;
         spec.legacyB1 = headline;
         spec.legacyC1 = sub1;
         spec.legacyC2 = sub2;
         spec.defaultC = headline;
-        spec.stateFingerprint = ("travel:" + number + "|" + depStation + "|" + arrStation + "|" + gate + "|" + depTime).hashCode();
+        spec.stateFingerprint = ("travel:" + number + "|" + trainStatus + "|" + depStation + "|"
+                + arrStation + "|" + gate + "|" + depTime).hashCode();
         return spec;
+    }
+
+    private static String cleanRv(String raw) {
+        return raw == null ? "" : raw.trim();
+    }
+
+    private static String compactTrainDate(String raw) {
+        final Matcher m = Pattern.compile("(\\d{4})[/\\-](\\d{1,2})[/\\-](\\d{1,2})").matcher(raw);
+        if (m.find()) {
+            final int month = safeInt(m.group(2), -1);
+            final int day = safeInt(m.group(3), -1);
+            if (month > 0 && day > 0) {
+                return month + "月" + day + "日";
+            }
+        }
+        return raw;
     }
 
     // ------------------------------------------------------------------
@@ -635,6 +819,8 @@ final class FluidTemplateRouter {
                 || "com.taobao.taobao".equals(pkg)
                 || all.contains("快递") || all.contains("揽收") || all.contains("驿站")
                 || all.contains("签收") || all.contains("运单") || all.contains("快件"));
+        final boolean isMeituanDelivery = ("com.sankuai.meituan".equals(pkg)
+                || "com.sankuai.meituan.takeoutnew".equals(pkg)) && !isExpress;
 
         final String[] nodes = isExpress
                 ? new String[]{"揽收", "运输", "派送"}
@@ -642,7 +828,11 @@ final class FluidTemplateRouter {
 
         final String focusTitle = (focus != null && !focus.title.isEmpty()) ? focus.title.trim() : "";
         final String focusIsland = focus != null ? focus.islandText.trim() : "";
-        final String statusAll = focusTitle + " " + focusIsland + " " + all;
+        final String meituanDesc1 = (isMeituanDelivery && focus != null && !focus.desc1.isEmpty())
+                ? focus.desc1.trim() : "";
+        final String statusAll = focusTitle
+                + (meituanDesc1.isEmpty() ? "" : (" " + meituanDesc1))
+                + " " + focusIsland + " " + all;
 
         final int step;
         final int percent;
@@ -678,8 +868,6 @@ final class FluidTemplateRouter {
         final boolean isTaobaoFlash = "me.ele".equals(pkg)
                 && focus != null && focus.progressColor == 0xFFFF6200;
         final boolean isJdDelivery = "com.jingdong.app.mall".equals(pkg) && !isExpress;
-        final boolean isMeituanDelivery = ("com.sankuai.meituan".equals(pkg)
-                || "com.sankuai.meituan.takeoutnew".equals(pkg)) && !isExpress;
         final boolean useCustomTakeoutStyle = isTaobaoFlash || isJdDelivery || isMeituanDelivery;
         final int accentColor;
         final int gradStart;
@@ -717,9 +905,14 @@ final class FluidTemplateRouter {
         final String etaMin = extractFirstGroup(ETA_MIN_PATTERN, statusAll, "");
         final String etaClock = extractFirstGroup(ETA_CLOCK_PATTERN, statusAll, "");
         final String dist = distanceText(title, body);
-        // 优先跟随 miui.focus.param 的 title（如「预计5分钟后接单」「骑手已到店」「取货中」「配送中」）
-        final String mainText = !focusTitle.isEmpty() ? focusTitle
-                : (title.isEmpty() ? stageTag : title);
+        final boolean useMeituanDesc1Title = !meituanDesc1.isEmpty()
+                && !meituanDesc1.contains("用餐愉快")
+                && !(focus.progress >= 100 && !focusTitle.isEmpty() && !focusTitle.contains("预计"));
+        // 美团外卖优先用 desc1 作为大卡标题（如「商家已接单」「校外骑手正赶往商家」「校内骑手正在送货」）；
+        // 其余应用及美团送达完成态仍沿用 focusTitle。
+        final String mainText = useMeituanDesc1Title ? meituanDesc1
+                : (!focusTitle.isEmpty() ? focusTitle
+                : (title.isEmpty() ? stageTag : title));
         final String focusContent = (focus != null && !focus.content.isEmpty()) ? focus.content.trim() : "";
         final String focusSub = (focus != null && !focus.subContent.isEmpty()) ? focus.subContent.trim() : "";
         final String subText;
@@ -886,95 +1079,199 @@ final class FluidTemplateRouter {
                                                       byte[] appIcon,
                                                       HyperOsFocusParser.FocusData focus) {
         final String all = title + " " + body;
+        final String focusLeft = focus != null ? focus.islandLeftText : "";
+        final String focusRight = focus != null ? focus.islandRightText : "";
+        final String focusIsland = focus != null ? focus.islandText : "";
+        final String focusDesc1 = focus != null ? focus.desc1 : "";
         final boolean isBike = "com.jingyao.easybike".equals(pkg)
                 || all.contains("单车") || all.contains("助力车") || all.contains("骑行");
-        final String plate = extractFirstGroup(PLATE_PATTERN, all, "");
-        final String etaMin = extractFirstGroup(ETA_MIN_PATTERN, all, "");
-        final String dist = distanceText(title, body);
 
-        final int step;
-        final int percent;
-        final String stageTag;
-        if (all.contains("已到达") || all.contains("已上车点") || all.contains("请上车")) {
-            step = 2;
-            percent = 100;
-            stageTag = "已到达";
-        } else if (all.contains("行程中") || all.contains("前往目的地") || all.contains("骑行中")) {
-            step = 2;
-            percent = 65;
-            stageTag = isBike ? "骑行中" : "行程中";
-        } else if (all.contains("即将到达") || all.contains("距离您")) {
-            step = 1;
-            percent = 75;
-            stageTag = "即将到达";
-        } else if (all.contains("正在呼叫") || all.contains("派单中") || all.contains("排队")) {
-            step = 1;
-            percent = 18;
-            stageTag = "呼叫中";
-        } else {
-            step = 1;
-            percent = 45;
-            stageTag = isBike ? "骑行" : "接驾中";
+        String plate = extractFirstGroup(PLATE_PATTERN, all, "");
+        if (plate.isEmpty() && !focusRight.isEmpty()) {
+            plate = extractFirstGroup(PLATE_PATTERN, focusRight, "");
+        }
+        if (plate.isEmpty() && !focusIsland.isEmpty()) {
+            plate = extractFirstGroup(PLATE_PATTERN, focusIsland, "");
+        }
+        final String cleanPlate = plate.replace(" ", "");
+
+        String etaMinStr = extractFirstGroup(ETA_MIN_PATTERN, all, "");
+        if (etaMinStr.isEmpty() && !focusLeft.isEmpty()) {
+            etaMinStr = extractFirstGroup(ETA_MIN_PATTERN, focusLeft, "");
+        }
+        final int etaMinInt = etaMinStr.isEmpty() ? -1 : safeInt(etaMinStr, -1);
+
+        String dist = distanceText(title, body);
+        if (dist.isEmpty()) {
+            dist = distanceText(focusRight, focusIsland);
+        }
+        if (dist.isEmpty() && !focusDesc1.isEmpty()) {
+            dist = distanceText(focusDesc1, "");
         }
 
-        final int accentColor = isBike ? 0xFF00A6FF : 0xFFFF7A00;
-        final int gradStart = isBike ? 0xFF072D4A : 0xFF452306;
-        final int gradEnd = isBike ? 0xFF041320 : 0xFF1A0E04;
+        final String rawStage;
+        final String stageTag;
+        if (all.contains("行程结束") || all.contains("已结束")
+                || focusLeft.contains("行程结束") || focusRight.contains("已结束")
+                || (focus != null && focus.progress >= 100)) {
+            rawStage = "ended";
+            stageTag = "行程结束";
+        } else if (all.contains("已到达") || all.contains("已上车点") || all.contains("请上车")
+                || focusLeft.contains("司机到达")) {
+            rawStage = "arrived";
+            stageTag = "已到达";
+        } else if (all.contains("行程中") || all.contains("前往目的地") || all.contains("骑行中")
+                || all.contains("距目的地") || all.contains("行程已开始")
+                || focusRight.contains("前往目的地")
+                || (focus != null && focus.progress > 50)) {
+            rawStage = "in_trip";
+            stageTag = isBike ? "骑行中" : "行程中";
+        } else if (all.contains("正在为您叫车") || all.contains("叫车中") || all.contains("正在呼叫")
+                || all.contains("派单中") || all.contains("排队") || focusLeft.contains("叫车中")) {
+            rawStage = "calling";
+            stageTag = "叫车中";
+        } else {
+            rawStage = "approaching";
+            stageTag = isBike ? "骑行" : (all.contains("即将到达") ? "即将到达" : "接驾中");
+        }
+
+        final boolean isBaidu = BaiduTransitHook.BAIDU_MAP_PKG.equals(pkg);
+        final boolean isAmap = "com.autonavi.minimap".equals(pkg);
+        final int accentColor;
+        final int gradStart;
+        final int gradEnd;
+        final int subTextColor;
+        final int trackBgColor;
+        if (isBike) {
+            accentColor = 0xFF00A6FF;
+            gradStart = 0xFF072D4A;
+            gradEnd = 0xFF041320;
+            subTextColor = 0xCCFFFFFF;
+            trackBgColor = 0x33FFFFFF;
+        } else if (isBaidu) {
+            accentColor = 0xFF2AD6A8;
+            gradStart = 0xFF0A3D31;
+            gradEnd = 0xFF051A16;
+            subTextColor = 0xD9D8F5EC;
+            trackBgColor = 0x3357D9B6;
+        } else if (isAmap) {
+            accentColor = 0xFF3883FD;
+            gradStart = 0xFF0B2E5C;
+            gradEnd = 0xFF06152B;
+            subTextColor = 0xD9D6E8FF;
+            trackBgColor = 0x333883FD;
+        } else {
+            accentColor = 0xFFFF7A00;
+            gradStart = 0xFF452306;
+            gradEnd = 0xFF1A0E04;
+            subTextColor = 0xCCFFFFFF;
+            trackBgColor = 0x33FFFFFF;
+        }
 
         final FluidTemplateSpec spec = new FluidTemplateSpec(
                 isBike ? "bike-2step" : "taxi-2step", "center:common");
+        spec.taxiStage = isBike ? "" : rawStage;
+        spec.taxiEtaMin = etaMinInt;
 
-        final String mainText = title.isEmpty() ? stageTag : title;
+        String mainText = title.isEmpty() ? stageTag : title;
+        if (focus != null && !focus.subTitle.isEmpty() && !mainText.contains(focus.subTitle)) {
+            mainText = mainText + " " + focus.subTitle;
+        }
         final String subText = body.isEmpty() ? mainText : body;
 
-        // 若识别到车牌号，在 B1 中用高对比度车牌胶囊高亮（新能源绿牌 / 普通蓝牌）
-        if (!plate.isEmpty()) {
-            final String cleanPlate = plate.replace(" ", "");
-            final boolean isEv = cleanPlate.replace("·", "").replace("•", "")
-                    .replace("-", "").length() >= 8;
-            final int plateBg = isEv ? 0xFF00C853 : 0xFF1E88E5;
-            final int plateFg = isEv ? 0xFF0E1A12 : 0xFFFFFFFF;
-            spec.addSpanText("B1", cleanPlate + " " + mainText, Arrays.asList(
-                    new FluidTemplateSpec.SpanItem(" " + cleanPlate + " ", plateFg, plateBg),
-                    new FluidTemplateSpec.SpanItem(" " + stageTag, 0xFFFFFFFF, 0)
-            ));
-        } else {
-            spec.addText("B1", mainText, 0xFFFFFFFF, 0);
-        }
-        spec.addText("C1", subText, 0xCCFFFFFF, 0);
-        spec.addText("C2", subText, 0xCCFFFFFF, 0);
+        spec.addText("B1", mainText, 0xFFFFFFFF, 0);
+        spec.addText("C1", subText, subTextColor, 0);
+        spec.addText("C2", subText, subTextColor, 0);
 
-        final int effPercent = (focus != null && focus.hasProgress()) ? focus.progress : percent;
-        final int effStep = (focus != null && focus.hasProgress())
-                ? (effPercent >= 90 ? 2 : 1) : step;
         final int effColor = (focus != null && focus.progressColor != 0)
                 ? focus.progressColor : accentColor;
         final byte[] d12 = (focus != null && focus.progressIconPng != null)
                 ? focus.progressIconPng
                 : drawProgressDotPng(effColor, isBike ? "车" : "驾");
-        spec.process = new FluidTemplateSpec.ProcessSpec(
-                2, effStep, effPercent, 0x33FFFFFF, effColor, d12, null);
 
-        final String focusIsland = focus != null ? focus.islandText : "";
-        final String rightMetric = !etaMin.isEmpty() ? (etaMin + "分")
-                : (!dist.isEmpty() ? dist : (!focusIsland.isEmpty() ? shortSummary(focusIsland, 7) : ""));
-        final String leftLabel = !plate.isEmpty() ? shortSummary(plate.replace(" ", ""), 7) : stageTag;
-        spec.indicatorText = !rightMetric.isEmpty() ? rightMetric : leftLabel;
-        spec.addText("B", leftLabel, 0xFFFFFFFF, 0);
-        if (!rightMetric.isEmpty() && !rightMetric.equals(leftLabel)) {
-            spec.addText("B0", rightMetric, effColor, 0);
+        final boolean skipCallingProgress = "calling".equals(rawStage)
+                && (focus == null || !focus.hasProgress());
+        if (!skipCallingProgress) {
+            final int effStep;
+            final int effPercent;
+            if ("ended".equals(rawStage)) {
+                effStep = 2;
+                effPercent = 100;
+            } else if ("arrived".equals(rawStage)) {
+                effStep = 2;
+                effPercent = 0;
+            } else if ("in_trip".equals(rawStage)) {
+                effStep = 2;
+                if (focus != null && focus.hasProgress()) {
+                    final int rawP = focus.progress;
+                    if (rawP >= 100) {
+                        effPercent = 100;
+                    } else if (rawP >= 50) {
+                        effPercent = Math.min(99, (rawP - 50) * 2);
+                    } else {
+                        effPercent = Math.max(0, Math.min(99, rawP));
+                    }
+                } else {
+                    effPercent = 50;
+                }
+            } else {
+                if (focus != null && focus.hasProgress()) {
+                    final int rawP = focus.progress;
+                    if (rawP >= 50) {
+                        effStep = 2;
+                        effPercent = Math.min(100, (rawP - 50) * 2);
+                    } else {
+                        effStep = 1;
+                        effPercent = Math.max(0, Math.min(99, rawP * 2));
+                    }
+                } else {
+                    effStep = 1;
+                    effPercent = 45;
+                }
+            }
+            spec.process = new FluidTemplateSpec.ProcessSpec(
+                    2, effStep, effPercent, trackBgColor, effColor, d12,
+                    isBike ? null : new String[]{"接单", "上车点", "目的地"});
         }
 
-        final byte[] icon = (focus != null && focus.mainIconPng != null) ? focus.mainIconPng
-                : (appIcon != null ? appIcon : drawBadgePng(isBike ? "骑" : "车", effColor, 120));
+        final String leftInd;
+        final String rightInd;
+        if ("arrived".equals(rawStage)) {
+            leftInd = "已到达";
+            rightInd = !cleanPlate.isEmpty() ? cleanPlate : "";
+        } else if ("in_trip".equals(rawStage)) {
+            leftInd = !dist.isEmpty() ? dist : stageTag;
+            rightInd = !etaMinStr.isEmpty() ? (etaMinStr + "分钟") : "";
+        } else if ("calling".equals(rawStage)) {
+            leftInd = "叫车中";
+            rightInd = "";
+        } else if ("ended".equals(rawStage)) {
+            leftInd = "行程结束";
+            rightInd = "";
+        } else {
+            leftInd = !cleanPlate.isEmpty() ? cleanPlate : stageTag;
+            rightInd = !etaMinStr.isEmpty() ? (etaMinStr + "分钟") : dist;
+        }
+        spec.indicatorText = leftInd;
+        spec.addText("B", leftInd, 0xFFFFFFFF, 0);
+        if (!rightInd.isEmpty() && !rightInd.equals(leftInd)) {
+            spec.indicatorRightText = rightInd;
+            spec.indicatorRightColor = effColor;
+            spec.addText("B0", rightInd, effColor, 0);
+        }
+
+        final byte[] icon = appIcon != null ? appIcon
+                : ((focus != null && focus.mainIconPng != null) ? focus.mainIconPng
+                : drawBadgePng(isBike ? "骑" : "车", effColor, 120));
         spec.addImage("D1", icon, false);
         spec.addImage("A1", icon, false);
 
         spec.setGradient(gradStart, gradEnd);
-        spec.legacyB1 = plate.isEmpty() ? mainText : (plate + " · " + stageTag);
+        spec.legacyB1 = (cleanPlate.isEmpty() || mainText.contains(cleanPlate))
+                ? mainText : (cleanPlate + " · " + stageTag);
         spec.legacyC1 = subText;
         spec.defaultC = spec.legacyB1;
-        spec.stateFingerprint = 2000 + step * 31 + plate.hashCode();
+        spec.stateFingerprint = 2000 + rawStage.hashCode() * 31 + cleanPlate.hashCode();
         return spec;
     }
 
@@ -1177,7 +1474,19 @@ final class FluidTemplateRouter {
      * 必须包含真实的车次号（如 G1234 / Z271）或航班号（如 MU5101 / CA1234）才走流体云，
      * 否则返回 false，让该消息只走普通通知通道。
      */
-    private static boolean hasRealTravelTripInfo(String text) {
+    private static boolean hasRealTravelTripInfo(String text, HyperOsFocusParser.FocusData focus) {
+        if (focus != null && !focus.rvViews.isEmpty()) {
+            if (!cleanRv(focus.rvViews.get("tv_travel_no_train")).isEmpty()) {
+                return true;
+            }
+            for (Map.Entry<String, String> entry : focus.rvViews.entrySet()) {
+                final String k = entry.getKey();
+                if (k != null && (k.contains("travel_no") || k.contains("flight_no"))
+                        && !cleanRv(entry.getValue()).isEmpty()) {
+                    return true;
+                }
+            }
+        }
         if (text == null || text.isEmpty()) {
             return false;
         }
@@ -1229,7 +1538,8 @@ final class FluidTemplateRouter {
                 || all.contains("出租车") || all.contains("顺风车")
                 || all.contains("接驾") || all.contains("上车点")
                 || all.contains("司机") || all.contains("已接单")
-                || all.contains("派单") || all.contains("拼车");
+                || all.contains("派单") || all.contains("拼车")
+                || all.contains("叫车") || all.contains("行程结束");
     }
 
     static boolean hasRidePlate(String text) {
@@ -1304,8 +1614,9 @@ final class FluidTemplateRouter {
         }
         // 排除焦点卡片常见的非站名中文标签
         final String[] noise = {
-                "购票成功", "退票成功", "改签成功", "乘车码", "检票口", "登机口",
-                "候车室", "中国铁路", "提供服务",
+                "购票成功", "订票成功", "退票成功", "改签成功", "候补成功", "出票成功",
+                "乘车码", "订票", "退票", "改签", "候补", "详情", "查看",
+                "检票口", "登机口", "候车室", "中国铁路", "提供服务",
                 "行程提醒", "购票通知", "车票信息", "查看详情",
         };
         for (String n : noise) {

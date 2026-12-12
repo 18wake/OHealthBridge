@@ -337,6 +337,11 @@ public final class AmapFluidBridge {
     }
 
     private void applyTripCard(AmapSceneData trip, String notificationKey) throws ReflectiveOperationException {
+        applyTripCard(trip, notificationKey, null);
+    }
+
+    private void applyTripCard(AmapSceneData trip, String notificationKey,
+                               HyperOsFocusParser.FocusData focusData) throws ReflectiveOperationException {
         int id = AmapSceneData.isTaxi(trip.type) ? TAXI_CARD_ID : TRANSIT_CARD_ID;
         if (trip.end) {
             withdrawTrip(id, true);
@@ -362,22 +367,48 @@ public final class AmapFluidBridge {
         byte[] logo = readAppIcon();
         FluidTemplateSpec spec;
         if (id == TAXI_CARD_ID) {
-            HyperOsFocusParser.FocusData progress = null;
-            if (trip.percent >= 0 && trip.percent <= 100) {
-                progress = new HyperOsFocusParser.FocusData();
-                progress.progress = trip.percent;
+            HyperOsFocusParser.FocusData effectiveFocus = focusData;
+            if (effectiveFocus == null && trip.percent >= 0 && trip.percent <= 100) {
+                effectiveFocus = new HyperOsFocusParser.FocusData();
+                effectiveFocus.progress = trip.percent;
             }
-            spec = FluidTemplateRouter.buildRideHailing(AMAP, trip.title, trip.body, logo, progress);
-            if (progress == null) {
+            spec = FluidTemplateRouter.buildRideHailing(AMAP, trip.title, trip.body, logo, effectiveFocus);
+            if (effectiveFocus == null) {
                 spec.process = null;
             }
         } else {
             spec = FluidTemplateRouter.buildPublicTransit(AMAP, trip.title, trip.body, logo,
                     trip.transitNodes, trip.transitIndex);
         }
-        post.invoke(postTarget, FluidCardPayload.build(AMAP, trip.title, trip.body, spec, id, previous == null ? 1 : 0));
+        boolean p1 = false;
+        boolean arr = false;
+        boolean t3 = false;
+        final int alert;
+        if ("taxi-2step".equals(spec.sceneName) && !spec.taxiStage.isEmpty()) {
+            boolean reset = previous == null || "calling".equals(spec.taxiStage);
+            p1 = !reset && previous.taxiPickup1MinAlerted;
+            arr = !reset && previous.taxiArrivedAlerted;
+            t3 = !reset && previous.taxiTrip3MinAlerted;
+            boolean fire = false;
+            if ("approaching".equals(spec.taxiStage)
+                    && spec.taxiEtaMin >= 0 && spec.taxiEtaMin <= 1 && !p1) {
+                p1 = true;
+                fire = true;
+            } else if ("arrived".equals(spec.taxiStage) && !arr) {
+                arr = true;
+                fire = true;
+            } else if ("in_trip".equals(spec.taxiStage)
+                    && spec.taxiEtaMin >= 0 && spec.taxiEtaMin <= 3 && !t3) {
+                t3 = true;
+                fire = true;
+            }
+            alert = fire ? 1 : 0;
+        } else {
+            alert = previous == null ? 1 : 0;
+        }
+        post.invoke(postTarget, FluidCardPayload.build(AMAP, trip.title, trip.body, spec, id, alert));
         String sourceKey = notificationKey == null && previous != null ? previous.notificationKey : notificationKey;
-        tripCards.put(id, new TripCard(trip, sourceKey, connection, sentTripTime));
+        tripCards.put(id, new TripCard(trip, sourceKey, connection, sentTripTime, p1, arr, t3));
         if (previous == null) {
             scheduleTripExpiry(id, TRIP_TIMEOUT_MS);
         }
@@ -439,12 +470,24 @@ public final class AmapFluidBridge {
         final String connection;
         String notificationKey;
         long updated;
+        final boolean taxiPickup1MinAlerted;
+        final boolean taxiArrivedAlerted;
+        final boolean taxiTrip3MinAlerted;
 
         TripCard(AmapSceneData trip, String notificationKey, String connection, long updated) {
+            this(trip, notificationKey, connection, updated, false, false, false);
+        }
+
+        TripCard(AmapSceneData trip, String notificationKey, String connection, long updated,
+                 boolean taxiPickup1MinAlerted, boolean taxiArrivedAlerted,
+                 boolean taxiTrip3MinAlerted) {
             this.trip = trip;
             this.notificationKey = notificationKey;
             this.connection = connection;
             this.updated = updated;
+            this.taxiPickup1MinAlerted = taxiPickup1MinAlerted;
+            this.taxiArrivedAlerted = taxiArrivedAlerted;
+            this.taxiTrip3MinAlerted = taxiTrip3MinAlerted;
         }
     }
 
@@ -685,6 +728,26 @@ public final class AmapFluidBridge {
         String body = clean(extras.getCharSequence(Notification.EXTRA_TEXT));
         if (body.isEmpty()) {
             body = clean(extras.getCharSequence(Notification.EXTRA_BIG_TEXT));
+        }
+        if (extras.containsKey(FOCUS_PARAM)) {
+            HyperOsFocusParser.FocusData focusData = HyperOsFocusParser.parse(sbn, null);
+            if (focusData != null && focusData.isCarHailing()) {
+                cancelPendingFocus();
+                withdrawNavigation(key);
+                if (focusData.cancelled) {
+                    withdrawTrip(TAXI_CARD_ID, true);
+                    return;
+                }
+                String taxiTitle = focusData.title.isEmpty() ? title : focusData.title;
+                String taxiBody = focusData.content.isEmpty() ? body : focusData.content;
+                if (!focusData.desc1.isEmpty() && !taxiBody.contains(focusData.desc1)) {
+                    taxiBody = taxiBody.isEmpty() ? focusData.desc1 : (taxiBody + " · " + focusData.desc1);
+                }
+                AmapSceneData taxiTrip = new AmapSceneData(
+                        AmapSceneSource.TAXI, false, taxiTitle, taxiBody, -1, -1, focusData.progress);
+                applyTripCard(taxiTrip, key, focusData);
+                return;
+            }
         }
         String channel = notification.getChannelId();
         AmapSceneData ordinary = AmapSceneData.fromNotification(title, body,

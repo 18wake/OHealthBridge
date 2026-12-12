@@ -172,8 +172,10 @@ object OafDexResolver {
     }
 
     private fun saveToCache(cacheFile: File, fingerprint: String, targets: OafResolvedTargets) {
+        val parent = cacheFile.parentFile
+        val tmpFile = File(parent, "${cacheFile.name}.${android.os.Process.myPid()}.tmp")
         try {
-            cacheFile.parentFile?.mkdirs()
+            parent?.mkdirs()
             val props = Properties().apply {
                 setProperty("fingerprint", fingerprint)
                 setProperty("endpointInfoClass", targets.endpointInfoClass)
@@ -182,8 +184,17 @@ object OafDexResolver {
                 setProperty("capexFullParamsClass", targets.capexFullParamsClass)
                 setProperty("capexUpdateParamsClass", targets.capexUpdateParamsClass)
             }
-            FileOutputStream(cacheFile).use { props.store(it, "MiOppoWatchBridge OAF DexKit cache") }
+            FileOutputStream(tmpFile).use { props.store(it, "MiOppoWatchBridge OAF DexKit cache") }
+            if (!tmpFile.renameTo(cacheFile)) {
+                if (cacheFile.exists() && cacheFile.delete()) {
+                    tmpFile.renameTo(cacheFile)
+                }
+            }
         } catch (_: Throwable) {
+        } finally {
+            if (tmpFile.exists()) {
+                tmpFile.delete()
+            }
         }
     }
 }

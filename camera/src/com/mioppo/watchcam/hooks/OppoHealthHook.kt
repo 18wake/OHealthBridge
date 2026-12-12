@@ -69,6 +69,8 @@ object OppoHealthHook {
     private var cameraSessionActive: Boolean = false
 
     private val activeStreamAgentId = ThreadLocal<String?>()
+    private val inRegistration = ThreadLocal<Boolean>()
+    private val registerLock = Any()
 
     /** 已成功注册相机 profile 的 FrameworkService 实例（服务重建后需重新注册）。 */
     @Volatile
@@ -214,7 +216,12 @@ object OppoHealthHook {
             if (setProductId != null) {
                 module.hook(setProductId).intercept { chain ->
                     val orig = chain.args[0] as? String
-                    if (!orig.isNullOrEmpty() && !orig.equals("PKB110", ignoreCase = true)) {
+                    val isWatchValue = orig != null && (
+                        orig.equals("PKB110", ignoreCase = true) ||
+                            orig.equals("oppo", ignoreCase = true) ||
+                            orig.startsWith("OW", ignoreCase = true)
+                        )
+                    if (!orig.isNullOrEmpty() && !isWatchValue) {
                         BridgeLog.d(TAG, "EndpointInfoParams.productId($orig -> PKB110)")
                         return@intercept chain.proceed(arrayOf<Any>("PKB110"))
                     }
@@ -335,6 +342,7 @@ object OppoHealthHook {
                 }?.apply { isAccessible = true } ?: continue
 
                 val appName = appNameField.get(rec) as? String ?: ""
+                if (appName == "65535" || !appName.contains('.')) continue
                 val agents = agentsField.get(rec) as? MutableList<Any> ?: continue
                 if (appName == "com.oplus.camera" || appName == "com.oppo.camera") {
                     if (agents.any { ag ->
@@ -448,33 +456,14 @@ object OppoHealthHook {
 
         module.hook(startApps).intercept { chain ->
             val res = chain.proceed()
-            // 以服务实例为粒度去重：同实例重复调用跳过，新实例（服务重建）必须重新注册。
+            // 以服务实例为粒度去重：同实例保留已有状态，新实例（服务重建）清空旧缓存后重新校验注册。
             val instance = chain.thisObject
-            val alreadyDone = instance != null && instance === lastRegisteredServiceInstance
-            if (!alreadyDone) {
-                try {
-                    // 服务重建重新注册前先清空旧缓存，避免残留过期的 agentId / desc。
-                    cameraAgentIds.clear()
-                    cameraServiceDesc = null
-                    val xmlBytes = CAMERA_PROVIDER_XML.toByteArray(StandardCharsets.UTF_8)
-                    val ok = registerDynamic.invoke(null, CAMERA_PROVIDER_PACKAGE, xmlBytes)
-                    if (instance != null) {
-                        lastRegisteredServiceInstance = instance
-                    }
-                    refreshCameraAgentIds(cl)
-                    BridgeLog.i(
-                        TAG,
-                        "Registered camera provider profile (ok=$ok, agents=$cameraAgentIds, " +
-                            "serviceRebuilt=${profileRegisterCount.get() > 0})"
-                    )
-                    profileRegisterCount.incrementAndGet()
-                } catch (t: Throwable) {
-                    // 不置位任何标志，下次 startRegisteredApps 会再次尝试
-                    BridgeLog.e(TAG, "registerServiceProfileDynamic failed: ${t.message}", t)
-                }
-            } else {
-                BridgeLog.d(TAG, "Camera profile already registered for this FrameworkService instance")
+            if (instance != null && instance !== lastRegisteredServiceInstance) {
+                cameraAgentIds.clear()
+                cameraServiceDesc = null
+                lastRegisteredServiceInstance = instance
             }
+            ensureCameraProfileRegistered(cl, "startRegisteredApps.exit")
             res
         }
         BridgeLog.i(TAG, "Hooked FrameworkService.startRegisteredApps for camera profile injection")
@@ -486,6 +475,38 @@ object OppoHealthHook {
                     extractCameraAgentIdFromDesc(ret)
                     ret
                 }
+            }
+        }
+    }
+
+    private fun ensureCameraProfileRegistered(cl: ClassLoader, source: String) {
+        if (inRegistration.get() == true) return
+        synchronized(registerLock) {
+            if (inRegistration.get() == true) return
+            inRegistration.set(true)
+            try {
+                if (refreshCameraAgentIds(cl)) {
+                    BridgeLog.d(TAG, "ensureCameraProfileRegistered($source): already in SDP DB ($cameraAgentIds)")
+                    return
+                }
+                val fwkClass = loadClassOrNull(cl, "com.heytap.accessory.platform.services.FrameworkService") ?: return
+                val registerDynamic = fwkClass.getDeclaredMethod(
+                    "registerServiceProfileDynamic",
+                    String::class.java,
+                    ByteArray::class.java
+                ).apply { isAccessible = true }
+                val xmlBytes = CAMERA_PROVIDER_XML.toByteArray(StandardCharsets.UTF_8)
+                val ok = registerDynamic.invoke(null, CAMERA_PROVIDER_PACKAGE, xmlBytes)
+                val present = refreshCameraAgentIds(cl)
+                val count = profileRegisterCount.incrementAndGet()
+                BridgeLog.i(
+                    TAG,
+                    "Registered camera provider profile via $source (ok=$ok, present=$present, agents=$cameraAgentIds, count=$count)"
+                )
+            } catch (t: Throwable) {
+                BridgeLog.e(TAG, "ensureCameraProfileRegistered($source) failed: ${t.message}", t)
+            } finally {
+                inRegistration.remove()
             }
         }
     }
@@ -524,42 +545,46 @@ object OppoHealthHook {
         }
     }
 
-    private fun refreshCameraAgentIds(cl: ClassLoader) {
+    private fun refreshCameraAgentIds(cl: ClassLoader): Boolean {
         try {
             val sdpClsName = resolvedTargets?.sdpManagerClass ?: "com.heytap.accessory.sdp.service.b"
-            val sdpClass = loadClassOrNull(cl, sdpClsName) ?: return
+            val sdpClass = loadClassOrNull(cl, sdpClsName) ?: return false
 
             val getInstance = sdpClass.declaredMethods.firstOrNull { m ->
                 Modifier.isStatic(m.modifiers) &&
                     m.parameterTypes.isEmpty() &&
                     m.returnType == sdpClass
-            }?.apply { isAccessible = true } ?: return
-            val sdpInstance = getInstance.invoke(null) ?: return
+            }?.apply { isAccessible = true } ?: return false
+            val sdpInstance = getInstance.invoke(null) ?: return false
 
-            val listAllMethod = sdpClass.declaredMethods.firstOrNull { m ->
-                !Modifier.isStatic(m.modifiers) &&
-                    !Modifier.isAbstract(m.modifiers) &&
-                    m.parameterTypes.isEmpty() &&
-                    List::class.java.isAssignableFrom(m.returnType)
-            }?.apply { isAccessible = true }
+            var allDescs: List<*>? = null
+            for (m in sdpClass.declaredMethods) {
+                if (Modifier.isStatic(m.modifiers) || Modifier.isAbstract(m.modifiers)) continue
+                val pts = m.parameterTypes
+                if (pts.size == 1 && pts[0] == String::class.java && List::class.java.isAssignableFrom(m.returnType)) {
+                    m.isAccessible = true
+                    val candidate = runCatching { m.invoke(sdpInstance, CAMERA_PROVIDER_PACKAGE) as? List<*> }.getOrNull()
+                    if (!candidate.isNullOrEmpty() && candidate.any { item ->
+                            item != null && item !is String &&
+                                (item.toString().contains("FrameworkServiceDescription") || item.toString().contains("profileId="))
+                        }
+                    ) {
+                        allDescs = candidate
+                        break
+                    }
+                }
+            }
 
-            val allDescs = runCatching {
-                listAllMethod?.invoke(sdpInstance) as? List<*>
-            }.getOrNull() ?: runCatching {
-                val byPkg = sdpClass.declaredMethods.firstOrNull { m ->
-                    !Modifier.isStatic(m.modifiers) &&
-                        m.parameterTypes.size == 1 &&
-                        m.parameterTypes[0] == String::class.java &&
-                        List::class.java.isAssignableFrom(m.returnType)
-                }?.apply { isAccessible = true }
-                byPkg?.invoke(sdpInstance, "com.heytap.health") as? List<*>
-            }.getOrNull() ?: return
+            if (allDescs == null) return cameraAgentIds.isNotEmpty()
 
+            cameraAgentIds.clear()
             for (desc in allDescs) {
                 extractCameraAgentIdFromDesc(desc)
             }
+            return cameraAgentIds.isNotEmpty()
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "refreshCameraAgentIds failed: ${t.message}")
+            return cameraAgentIds.isNotEmpty()
         }
     }
 
@@ -615,6 +640,33 @@ object OppoHealthHook {
                 }
             } else {
                 BridgeLog.e(TAG, "SDP (String,String)->FrameworkServiceDescription method not found in ${sdpClass.name}")
+            }
+
+            // Ensure camera provider profile survives oaf-bg asynchronous SDP rebuilds before CapEx reads it
+            for (m in sdpClass.declaredMethods) {
+                if (Modifier.isStatic(m.modifiers) || Modifier.isAbstract(m.modifiers)) continue
+                val pts = m.parameterTypes
+                val isZeroArgList = List::class.java.isAssignableFrom(m.returnType) && pts.isEmpty()
+                val isPkgArgList = List::class.java.isAssignableFrom(m.returnType) && pts.size == 1 && pts[0] == String::class.java
+                if (isZeroArgList) {
+                    module.hook(m).intercept { chain ->
+                        if (inRegistration.get() != true) {
+                            ensureCameraProfileRegistered(cl, "SdpManager.${m.name}.pre")
+                        }
+                        chain.proceed()
+                    }
+                } else if (isPkgArgList) {
+                    module.hook(m).intercept { chain ->
+                        val ret = chain.proceed() as? List<*>
+                        if (inRegistration.get() != true && chain.args.getOrNull(0) == CAMERA_PROVIDER_PACKAGE) {
+                            val hasCam = ret?.any { it?.toString()?.contains("camera.helper", ignoreCase = true) == true } == true
+                            if (!hasCam && (ret?.size ?: 0) >= 10) {
+                                ensureCameraProfileRegistered(cl, "SdpManager.${m.name}.postWipe")
+                            }
+                        }
+                        ret
+                    }
+                }
             }
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "SDP camera override hook failed: ${t.message}")
