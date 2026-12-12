@@ -66,7 +66,7 @@ adb logcat -s OHealthBridge
 
 ## 构建
 
-免 Gradle，Windows + JDK 17 + Android SDK（platform-34 / build-tools 34）：
+免 Gradle，Windows + JDK 17 + Android SDK（platform-34 / build-tools 36.0.0，请设置 `ANDROID_HOME`）：
 
 ```bash
 cd OHealthBridge && bash build.sh
