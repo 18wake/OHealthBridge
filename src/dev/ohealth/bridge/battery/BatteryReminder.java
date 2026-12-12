@@ -1,5 +1,6 @@
 package dev.ohealth.bridge.battery;
 
+import android.bluetooth.BluetoothDevice;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -8,6 +9,7 @@ import android.content.SharedPreferences;
 import android.os.BatteryManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import dev.ohealth.bridge.Targets;
 import dev.ohealth.bridge.Xp;
@@ -17,45 +19,93 @@ import dev.ohealth.bridge.Config;
 public final class BatteryReminder {
     private static final Handler HANDLER = new Handler(Looper.getMainLooper());
     private static boolean installed;
-    private static boolean chargingFull;
-    private static SharedPreferences preferences;
+    private final Context app;
+    private final SharedPreferences preferences;
+    private final ChargeCycle cycle;
+    private final IntentFilter batteryFilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
 
-    private static final Runnable SEND = new Runnable() {
-        @Override public void run() {
-            if (!chargingFull || preferences.getBoolean("sent", false)) return;
-            if (send()) {
-                preferences.edit().putBoolean("sent", true).apply();
-            } else {
-                HANDLER.postDelayed(this, 15000L);
-            }
-        }
-    };
-
-    private BatteryReminder() {}
-
-    public static synchronized void install(Context context) {
-        if (installed || context == null) return;
-        Context app = context.getApplicationContext();
-        if (app == null) app = context;
+    private BatteryReminder(Context app) {
+        this.app = app;
         preferences = app.getSharedPreferences("bridge_phone_charge", Context.MODE_PRIVATE);
         String generation = Config.get().batteryGeneration;
         if (!generation.equals(preferences.getString("generation", "0"))) {
             preferences.edit().putBoolean("sent", false).putString("generation", generation).apply();
         }
+        cycle = new ChargeCycle(preferences.getBoolean("sent", false));
+    }
+
+    public static synchronized void install(Context context) {
+        if (installed || context == null) return;
+        Context app = context.getApplicationContext();
+        new BatteryReminder(app == null ? context : app).listen();
+        installed = true;
+    }
+
+    private void listen() {
+        IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+        filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
         app.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
-                int plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
-                int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
-                int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-                int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
-                chargingFull = plugged != 0 && (status == BatteryManager.BATTERY_STATUS_FULL
-                        || (level >= 0 && scale > 0 && level >= scale));
-                HANDLER.removeCallbacks(SEND);
-                if (!chargingFull) preferences.edit().putBoolean("sent", false).apply();
-                if (chargingFull) HANDLER.post(SEND);
+                update(intent, false);
             }
-        }, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        installed = true;
+        }, filter);
+        try {
+            app.registerReceiver(new BroadcastReceiver() {
+                @Override public void onReceive(Context context, Intent intent) {
+                    if (cycle.reconnect(SystemClock.elapsedRealtime())) check.run();
+                }
+            }, new IntentFilter(BluetoothDevice.ACTION_ACL_CONNECTED));
+        } catch (RuntimeException e) {
+            Xp.log("OHealthBridge", "charge reconnect listener unavailable", e);
+        }
+    }
+
+    private final Runnable check = new Runnable() {
+        private int misses;
+
+        @Override public void run() {
+            // 每次发送前重新查询系统快照，不使用上次广播缓存的满电状态。
+            Intent current = null;
+            try {
+                current = app.registerReceiver(null, batteryFilter);
+            } catch (RuntimeException e) {
+                Xp.log("OHealthBridge", "charge snapshot unavailable", e);
+            }
+            if (current == null) {
+                HANDLER.removeCallbacks(this);
+                if (++misses <= 2) HANDLER.postDelayed(this, 1000L);
+                else misses = 0;
+                return;
+            }
+            misses = 0;
+            update(current, true);
+        }
+    };
+
+    private void update(Intent intent, boolean verified) {
+        HANDLER.removeCallbacks(check);
+        int plugged = Intent.ACTION_POWER_DISCONNECTED.equals(intent.getAction())
+                ? 0 : intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1);
+        int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+        boolean before = cycle.consumed();
+        long delay = cycle.sample(SystemClock.elapsedRealtime(), plugged, status, level, scale);
+        if (verified && delay == 0) {
+            Config config = Config.get();
+            if (!config.enabled || !config.batteryReminder) return;
+            boolean accepted = send();
+            delay = cycle.result(SystemClock.elapsedRealtime(), accepted);
+            Xp.log("OHealthBridge", "phone charge full notification sent=" + accepted
+                    + " level=" + level + "/" + scale + " status=" + status + " plugged=" + plugged);
+        } else if (!before && cycle.consumed()) {
+            Xp.log("OHealthBridge", "charge already full or expired, skip level=" + level
+                    + "/" + scale + " status=" + status + " plugged=" + plugged);
+        }
+        if (before != cycle.consumed()) {
+            preferences.edit().putBoolean("sent", cycle.consumed()).apply();
+        }
+        if (delay != ChargeCycle.IDLE) HANDLER.postDelayed(check, delay);
     }
 
     private static boolean send() {
@@ -77,9 +127,7 @@ public final class BatteryReminder {
             Object event = eventClass.getConstructor(int.class, int.class, byte[].class)
                     .newInstance(2, 200, data);
             Xp.callMethod(event, "setEncryptOption", 2);
-            boolean sent = Targets.sendMessageToWatch(event);
-            Xp.log("OHealthBridge", "phone charge full notification sent=" + sent);
-            return sent;
+            return Targets.sendMessageToWatch(event);
         } catch (Throwable error) {
             Xp.log("OHealthBridge", "phone charge full notification failed", error);
             return false;
