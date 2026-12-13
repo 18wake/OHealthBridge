@@ -361,7 +361,7 @@ final class FluidTemplateRouter {
         String date = extractFirstGroup(DATE_PATTERN, all, "");
         String gate = extractFirstGroup(GATE_PATTERN, all, "");
         String seat = extractFirstGroup(SEAT_PATTERN, all, "");
-        String trainStatus = "";
+        String travelStatus = "";
 
         if (is12306 && focus != null && !focus.rvViews.isEmpty()) {
             final String rvNo = cleanRv(focus.rvViews.get("tv_travel_no_train"));
@@ -370,7 +370,7 @@ final class FluidTemplateRouter {
             }
             final String rvStatus = cleanRv(focus.rvViews.get("tv_status_train"));
             if (!rvStatus.isEmpty()) {
-                trainStatus = rvStatus;
+                travelStatus = rvStatus;
             }
             final String rvDep = cleanRv(focus.rvViews.get("tv_dept_station_train"));
             if (!rvDep.isEmpty()) {
@@ -395,42 +395,61 @@ final class FluidTemplateRouter {
             final String rvCpName = cleanRv(focus.rvViews.get("tv_cp_name_train"));
             final String rvCpVal = cleanRv(focus.rvViews.get("tv_cp_value_train"));
             if (!rvCpName.isEmpty() || !rvCpVal.isEmpty()) {
-                gate = rvCpName.isEmpty() ? ("检票口 " + rvCpVal)
-                        : (rvCpVal.isEmpty() ? rvCpName : (rvCpName + " " + rvCpVal));
+                gate = rvCpName.isEmpty() ? ("检票口" + rvCpVal)
+                        : (rvCpVal.isEmpty() ? rvCpName : (rvCpName + rvCpVal));
             }
             final String rvSeat = cleanRv(focus.rvViews.get("tv_seat_num_train"));
             if (!rvSeat.isEmpty()) {
                 seat = rvSeat;
             }
         }
-        if (is12306 && trainStatus.isEmpty() && focus != null) {
+        if (travelStatus.isEmpty() && focus != null && !focus.rvViews.isEmpty()) {
+            final String rvFlightStatus = cleanRv(focus.rvViews.get("tv_status_flight"));
+            if (!rvFlightStatus.isEmpty()) {
+                travelStatus = rvFlightStatus;
+            } else {
+                for (Map.Entry<String, String> entry : focus.rvViews.entrySet()) {
+                    final String key = entry.getKey();
+                    if (key != null && key.toLowerCase(Locale.ROOT).contains("status")) {
+                        final String val = cleanRv(entry.getValue());
+                        if (!val.isEmpty()) {
+                            travelStatus = val;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (travelStatus.isEmpty() && focus != null) {
             final String ir = cleanRv(focus.islandRightText);
             if (!ir.isEmpty() && !ir.equals(number)
-                    && !ir.equals(depStation) && !ir.equals(arrStation)) {
-                trainStatus = ir;
+                    && !ir.equals(depStation) && !ir.equals(arrStation)
+                    && !ir.equals(depTime) && !ir.equals(arrTime)) {
+                travelStatus = ir;
+            } else {
+                final String ft = cleanRv(focus.title);
+                if (!ft.isEmpty() && !"智能助理".equals(ft) && !"出行通知".equals(ft)
+                        && !"行程提醒".equals(ft) && !ft.equals(number)
+                        && !ft.equals(depStation) && !ft.equals(arrStation)) {
+                    travelStatus = ft;
+                }
             }
         }
         if (is12306 && !date.isEmpty()) {
             date = compactTrainDate(date);
         }
 
-        // 手表 e6/w.l 专属 travel 槽位
+        // 手表 e6/w.l 专属 travel 槽位：标题显示带色彩的火车/飞机状态，下方 number 槽位显示无色车次/航班号
         final String displayTitle = !number.isEmpty()
                 ? (title.contains(number) ? title : (number + " " + (title.isEmpty() ? "行程提醒" : title)))
                 : (title.isEmpty() ? "出行行程" : title);
-        if (is12306 && !trainStatus.isEmpty()) {
-            final String bigTitle = !number.isEmpty() ? number : displayTitle;
-            final int statusColor = (trainStatus.contains("退票")
-                    || trainStatus.contains("取消") || trainStatus.contains("晚点")
-                    || trainStatus.contains("停运"))
-                    ? 0xFFFF7A7A : 0xFF66C7FF;
-            spec.addText("title", bigTitle);
-            spec.addText("number", trainStatus, statusColor, 0);
-        } else {
-            spec.addText("title", displayTitle);
-            if (!number.isEmpty()) {
-                spec.addText("number", number, 0xFF66C7FF, 0);
-            }
+        final String bigTitle = !travelStatus.isEmpty() ? travelStatus : displayTitle;
+        final int titleColor = (bigTitle.contains("退票") || bigTitle.contains("取消")
+                || bigTitle.contains("晚点") || bigTitle.contains("停运"))
+                ? 0xFFFF7A7A : 0xFF4DA3FF;
+        spec.addText("title", bigTitle, titleColor, 0);
+        if (!number.isEmpty()) {
+            spec.addText("number", number, 0xCCFFFFFF, 0);
         }
         if (!date.isEmpty()) {
             spec.addText("date", date, 0xCCFFFFFF, 0);
@@ -447,16 +466,29 @@ final class FluidTemplateRouter {
         if (!arrTime.isEmpty()) {
             spec.addText("arrivalTime", arrTime, 0xCCFFFFFF, 0);
         }
-        final String sub1 = !gate.isEmpty() ? gate : (!depTime.isEmpty() ? (depTime + " 出发") : body);
-        final String sub2 = !seat.isEmpty() ? seat : "";
-        spec.addText("subTitle1", sub1, 0xFFFFD166, 0);
-        if (!sub2.isEmpty() && !sub2.equals(sub1)) {
-            spec.addText("subTitle2", " " + sub2, 0xCCFFFFFF, 0);
+        final String seatLabel = seat.isEmpty() ? ""
+                : (seat.startsWith("座位") ? seat : ("座位" + seat));
+        final String sub1;
+        final String sub2;
+        if (!seatLabel.isEmpty()) {
+            sub1 = seatLabel;
+            sub2 = !gate.isEmpty() ? gate : "";
+            if (!sub2.isEmpty() && !sub2.equals(sub1)) {
+                spec.addText("subTitle1", sub1 + " ", 0xCCFFFFFF, 0);
+                spec.addText("subTitle2", sub2, 0xFF66C7FF, 0);
+            } else {
+                spec.addText("subTitle1", sub1, 0xCCFFFFFF, 0);
+            }
+        } else {
+            sub1 = !gate.isEmpty() ? gate : (!depTime.isEmpty() ? (depTime + " 出发") : body);
+            sub2 = "";
+            spec.addText("subTitle1", sub1, !gate.isEmpty() ? 0xFF66C7FF : 0xCCFFFFFF, 0);
         }
 
-        // 12306 / 航旅桌面详细弧形视窗：左侧显示检票口/登机口，右侧显示座位/航站楼（缺失时依次回退车次/出发时间）；
+        // 12306 / 航旅桌面详细弧形视窗：左侧仅显示检票口/登机口编号（去掉"检票口"前缀），右侧显示座位/出发时间；
         // 不写 compatLeftIcon 与 A（suppressArcIcon=true），简略视窗通过 A1 保留应用 logo。
-        final String leftArc = !gate.isEmpty() ? shortSummary(gate, 10)
+        final String arcGate = stripGatePrefix(gate);
+        final String leftArc = !arcGate.isEmpty() ? shortSummary(arcGate, 10)
                 : (!number.isEmpty() ? number : shortSummary(displayTitle, 8));
         final String rightArc = !seat.isEmpty() ? shortSummary(seat, 10)
                 : (!depTime.isEmpty() ? depTime : "");
@@ -472,9 +504,9 @@ final class FluidTemplateRouter {
                 ? (depStation + " → " + arrStation)
                 : displayTitle;
         spec.addText("B1", headline);
-        spec.addText("C1", sub1, 0xFFFFD166, 0);
-        if (!sub2.isEmpty()) {
-            spec.addText("C2", sub2, 0xCCFFFFFF, 0);
+        spec.addText("C1", sub1, !seatLabel.isEmpty() ? 0xCCFFFFFF : (!gate.isEmpty() ? 0xFF66C7FF : 0xCCFFFFFF), 0);
+        if (!sub2.isEmpty() && !sub2.equals(sub1)) {
+            spec.addText("C2", sub2, 0xFF66C7FF, 0);
         }
 
         spec.suppressArcIcon = true;
@@ -496,13 +528,27 @@ final class FluidTemplateRouter {
         spec.legacyC1 = sub1;
         spec.legacyC2 = sub2;
         spec.defaultC = headline;
-        spec.stateFingerprint = ("travel:" + number + "|" + trainStatus + "|" + depStation + "|"
+        spec.stateFingerprint = ("travel:" + number + "|" + travelStatus + "|" + depStation + "|"
                 + arrStation + "|" + gate + "|" + depTime).hashCode();
         return spec;
     }
 
     private static String cleanRv(String raw) {
         return raw == null ? "" : raw.trim();
+    }
+
+    private static String stripGatePrefix(String gate) {
+        if (gate == null || gate.isEmpty()) {
+            return "";
+        }
+        String s = gate.trim();
+        if (s.startsWith("检票口")) {
+            s = s.substring(3).trim();
+            while (!s.isEmpty() && (s.charAt(0) == ':' || s.charAt(0) == '：')) {
+                s = s.substring(1).trim();
+            }
+        }
+        return s;
     }
 
     private static String compactTrainDate(String raw) {
