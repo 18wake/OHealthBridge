@@ -204,6 +204,9 @@ public class HookEntry extends XposedModule {
                 HeytapBattery.install(this, cl, appInfo, sProcessName);
                 FindWatchDispatcher.install(this, cl, appInfo, sProcessName);
             }
+            if (Config.get().hourlyCharts && TARGET_PKG.equals(sProcessName)) {
+                dev.ohealth.bridge.chart.HourlyChartUnlock.install(this, cl, appInfo);
+            }
             Diag.record("audio_bridge_enabled", String.valueOf(Config.get().audioBridge));
             installUiGateHooks();
             // v2.14: DND 类一律延迟到 Application.onCreate 之后安装, 早期绝不触碰
