@@ -29,7 +29,6 @@ public final class HeytapBattery {
     private static final Map<String, Integer> LAST_PCT = new HashMap<>();
     private static final Map<String, String> LAST_MODEL = new HashMap<>();
     private static final Map<String, Long> LAST_TS = new HashMap<>();
-    private static volatile String sLastMac = "";
     private static volatile boolean sInstalled;
 
     private HeytapBattery() {
@@ -64,59 +63,25 @@ public final class HeytapBattery {
         ht.start();
         final Handler handler = new Handler(ht.getLooper());
         handler.postDelayed(new Runnable() {
-            private boolean wasConnected = false;
+            private String onlineMac;
 
             @Override
             public void run() {
                 try {
-                    boolean connected = Targets.isCurrentConnected();
-                    if (connected) {
-                        String mac = sLastMac;
-                        int pct = -1;
-                        String model = null;
-                        if (mac == null || mac.isEmpty()) {
-                            Object cid = Xp.callMethod(Targets.managerApi(), "getCurrentConnectId");
-                            if (cid instanceof String && !((String) cid).isEmpty()) {
-                                mac = (String) cid;
-                            }
-                        }
-                        synchronized (LAST_PCT) {
-                            if (mac != null && !mac.isEmpty()) {
-                                Integer p = LAST_PCT.get(mac);
-                                if (p != null) {
-                                    pct = p;
-                                }
-                                model = LAST_MODEL.get(mac);
-                            }
-                        }
-                        if (mac == null || mac.isEmpty() || pct < 0) {
-                            WatchState.invalidateCache();
-                            WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(WatchState.context());
-                            if ((mac == null || mac.isEmpty()) && !snap.mac.isEmpty()) {
-                                mac = snap.mac;
-                            }
-                            if (pct < 0 && snap.percent >= 0 && snap.percent <= 100) {
-                                pct = snap.percent;
-                            }
-                            if ((model == null || model.isEmpty()) && !snap.model.isEmpty()) {
-                                model = snap.model;
-                            }
-                        }
-                        if (mac != null && !mac.isEmpty() && pct >= 0 && pct <= 100) {
-                            boolean ok = WatchState.publishBattery(mac, pct, model);
-                            if (ok && !wasConnected) {
-                                WatchState.notifyStateChanged(null);
-                                Xp.log(TAG, "Watch reconnected -> republished battery mac="
-                                        + mac + " pct=" + pct);
-                            }
-                        }
-                        wasConnected = true;
+                    String current = currentMac();
+                    WatchState.invalidateCache();
+                    WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(WatchState.context());
+                    // 心跳只同步连接状态。只有新电量报文可以更新采样时间。
+                    if (WatchPolicy.online(current, snap.mac, snap.percent, snap.ts, System.currentTimeMillis())) {
+                        if (!current.equals(onlineMac)) WatchState.notifyStateChanged(null);
+                        onlineMac = current;
                     } else {
-                        if (wasConnected || WatchState.batteryFresh(WatchState.context(), 120000L)) {
-                            WatchState.markOffline();
-                            Xp.log(TAG, "Watch disconnected -> marked offline");
+                        onlineMac = null;
+                        if (snap.ts > 0L) WatchState.markOffline(snap);
+                        synchronized (LAST_PCT) {
+                            LAST_PCT.clear();
+                            LAST_TS.clear();
                         }
-                        wasConnected = false;
                     }
                 } catch (Throwable ignored) {
                 }
@@ -143,10 +108,13 @@ public final class HeytapBattery {
                 return false;
             }
 
-            final Method isBatM = findOneArgMethod(extCls, targets.isBatteryMethod);
+            Class<?> eventCls = Class.forName(targets.messageEventClass, false, cl);
+            final Method isBatM = findStaticOneArgMethod(extCls, targets.isBatteryMethod, eventCls);
             final Method parseFromM = findStaticOneArgMethod(infoCls, targets.batteryParseFromMethod, byte[].class);
             final Method getPctM = findZeroArgMethod(infoCls, targets.batteryGetPercentMethod);
-            if (isBatM == null || parseFromM == null || getPctM == null) {
+            if (isBatM == null || isBatM.getReturnType() != boolean.class
+                    || parseFromM == null || parseFromM.getReturnType() != infoCls
+                    || getPctM == null || getPctM.getReturnType() != int.class) {
                 return false;
             }
 
@@ -159,7 +127,7 @@ public final class HeytapBattery {
                     continue;
                 }
                 Class<?>[] pts = m.getParameterTypes();
-                if (pts.length < 2 || pts[0] != String.class) {
+                if (pts.length != 2 || pts[0] != String.class || pts[1] != eventCls) {
                     continue;
                 }
                 m.setAccessible(true);
@@ -209,7 +177,8 @@ public final class HeytapBattery {
             final String setName = targets.udiSetCapacityMethod.isEmpty()
                     ? "setCapacityPercent" : targets.udiSetCapacityMethod;
             for (Method m : udiCls.getDeclaredMethods()) {
-                if (!setName.equals(m.getName())) {
+                if (!setName.equals(m.getName()) || m.getParameterCount() != 1
+                        || m.getParameterTypes()[0] != int.class || m.getReturnType() != void.class) {
                     continue;
                 }
                 m.setAccessible(true);
@@ -233,7 +202,7 @@ public final class HeytapBattery {
             final String getName = targets.udiGetCapacityMethod.isEmpty()
                     ? "getCapacityPercent" : targets.udiGetCapacityMethod;
             for (Method m : udiCls.getDeclaredMethods()) {
-                if (!getName.equals(m.getName()) || m.getParameterTypes().length != 0) {
+                if (!getName.equals(m.getName()) || m.getParameterCount() != 0 || m.getReturnType() != int.class) {
                     continue;
                 }
                 m.setAccessible(true);
@@ -242,12 +211,15 @@ public final class HeytapBattery {
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
                         Object res = chain.proceed();
                         try {
-                            if (!Targets.isCurrentConnected()) {
-                                return res;
-                            }
+                            // 读取本地缓存不代表收到新电量，只补充设备型号。
                             Object self = chain.getThisObject();
-                            int pct = res instanceof Number ? ((Number) res).intValue() : -1;
-                            publish(readDeviceMac(self), pct, readStringField(self, "deviceMarketName"));
+                            String mac = WatchPolicy.normalize(readDeviceMac(self));
+                            String model = readStringField(self, "deviceMarketName");
+                            if (mac != null && model != null && !model.trim().isEmpty()) {
+                                synchronized (LAST_PCT) {
+                                    LAST_MODEL.put(mac, model.trim());
+                                }
+                            }
                         } catch (Throwable ignored) {
                         }
                         return res;
@@ -262,25 +234,35 @@ public final class HeytapBattery {
         }
     }
 
+    private static String currentMac() {
+        if (!Targets.isCurrentConnected()) return null;
+        Object id = Xp.callMethod(Targets.managerApi(), "getCurrentConnectId");
+        return id instanceof String ? WatchPolicy.normalize((String) id) : null;
+    }
+
     private static void publish(String mac, int pct, String model) {
-        if (mac == null || mac.isEmpty() || pct < 0 || pct > 100) {
+        mac = WatchPolicy.normalize(mac);
+        if (mac == null || pct < 0 || pct > 100 || !mac.equals(currentMac())) {
             return;
         }
         long now = System.currentTimeMillis();
-        sLastMac = mac;
         synchronized (LAST_PCT) {
             if (model != null && !model.trim().isEmpty()) {
                 LAST_MODEL.put(mac, model.trim());
             }
+            model = LAST_MODEL.get(mac);
             Integer last = LAST_PCT.get(mac);
             Long ts = LAST_TS.get(mac);
-            if (last != null && last == pct && ts != null && now - ts < REPUBLISH_MS) {
+            if (last != null && last == pct && ts != null && now >= ts && now - ts < REPUBLISH_MS) {
                 return;
             }
-            LAST_PCT.put(mac, pct);
-            LAST_TS.put(mac, now);
         }
-        WatchState.publishBattery(mac, pct, model);
+        if (WatchState.publishBattery(mac, pct, model)) {
+            synchronized (LAST_PCT) {
+                LAST_PCT.put(mac, pct);
+                LAST_TS.put(mac, now);
+            }
+        }
     }
 
     private static String readDeviceMac(Object obj) {
@@ -322,19 +304,10 @@ public final class HeytapBattery {
         return null;
     }
 
-    private static Method findOneArgMethod(Class<?> cls, String name) {
-        for (Method m : cls.getDeclaredMethods()) {
-            if (name.equals(m.getName()) && m.getParameterTypes().length == 1) {
-                m.setAccessible(true);
-                return m;
-            }
-        }
-        return null;
-    }
-
     private static Method findStaticOneArgMethod(Class<?> cls, String name, Class<?> paramType) {
         try {
             Method m = cls.getDeclaredMethod(name, paramType);
+            if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())) return null;
             m.setAccessible(true);
             return m;
         } catch (NoSuchMethodException ignored) {

@@ -13,6 +13,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
 
@@ -47,7 +48,6 @@ public final class MilinkWatchCard {
     private static final String AUTHORITY = "com.milink.service.device";
     private static final String CATEGORY_HEALTH = "health";
     private static final String DEVICE_TYPE_WATCH = "watch";
-    private static final String CARD_ID_PREFIX = "ohealth_watch_";
 
     private static final Uri DEVICE_URI = Uri.parse("content://" + AUTHORITY + "/device");
     private static final Uri HEALTH_URI = Uri.parse("content://" + AUTHORITY + "/category/health");
@@ -57,15 +57,19 @@ public final class MilinkWatchCard {
 
     private static final long SYNC_THROTTLE_MS = 2000L;
     private static final long PERIODIC_SYNC_MS = 15000L;
-    private static final long ONLINE_MAX_AGE_MS = 120000L;
+    private static volatile boolean sReadingHealth;
+    private static final Runnable QUERY_SYNC = new Runnable() {
+        @Override
+        public void run() {
+            syncCard("health-query");
+        }
+    };
 
     private static volatile boolean sInstalled;
     private static volatile Context sAppContext;
     private static volatile String sBatteryText = "0";
     private static volatile long sLastSyncMs = 0L;
-    private static volatile String sLastWrittenBattery;
     private static volatile String sLastCardId;
-    private static volatile String sLastNormalizedMac;
     private static volatile boolean sSeeded;
     private static volatile boolean sOnline;
     private static volatile boolean sClickHookInstalled;
@@ -173,16 +177,11 @@ public final class MilinkWatchCard {
                     @Override
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
                         Object u = chain.getArg(0);
-                        if (u instanceof Uri && CATEGORY_HEALTH.equals(((Uri) u).getLastPathSegment())) {
-                            if (sAppContext == null) {
-                                sAppContext = WatchState.context();
-                            }
-                            sBg.post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    syncCard("health-query");
-                                }
-                            });
+                        if (HEALTH_URI.equals(u) && WatchPolicy.allowQuerySync(sReadingHealth,
+                                SystemClock.elapsedRealtime(), sLastSyncMs, SYNC_THROTTLE_MS)) {
+                            if (sAppContext == null) sAppContext = WatchState.context();
+                            sBg.removeCallbacks(QUERY_SYNC);
+                            sBg.post(QUERY_SYNC);
                         }
                         return chain.proceed();
                     }
@@ -243,13 +242,13 @@ public final class MilinkWatchCard {
         registerStateReceiver(ctx);
         ContentResolver resolver = ctx.getContentResolver();
 
-        long now = System.currentTimeMillis();
+        long now = SystemClock.elapsedRealtime();
+        if ("health-query".equals(reason)
+                && !WatchPolicy.allowQuerySync(sReadingHealth, now, sLastSyncMs, SYNC_THROTTLE_MS)) return;
+        sLastSyncMs = now;
         WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(ctx);
         int pct = snap.percent;
-        String normMac = snap.mac;
-        if (!normMac.isEmpty()) {
-            sLastNormalizedMac = normMac;
-        }
+        String normMac = WatchPolicy.normalize(snap.mac);
 
         String text = pct >= 0 ? String.valueOf(pct) : "0";
         String column = pct >= 0
@@ -258,7 +257,7 @@ public final class MilinkWatchCard {
         sBatteryText = text;
 
         // 电量报文超时或未连上手表：立即撤除手表卡，避免设备中心留下幽灵卡
-        if (!WatchState.batteryFresh(ctx, ONLINE_MAX_AGE_MS) || pct < 0 || normMac.isEmpty()) {
+        if (!WatchPolicy.online(normMac, snap.mac, pct, snap.ts, System.currentTimeMillis())) {
             sOnline = false;
             synchronized (sRingingViews) {
                 sRingingViews.clear();
@@ -269,7 +268,7 @@ public final class MilinkWatchCard {
             }
             boolean deletedAny = false;
             String targetId = sLastCardId;
-            if (targetId != null && !targetId.isEmpty()) {
+            if (isOurId(targetId)) {
                 try {
                     if (resolver.delete(Uri.withAppendedPath(DEVICE_URI, targetId), null, null) > 0) {
                         deletedAny = true;
@@ -277,9 +276,9 @@ public final class MilinkWatchCard {
                 } catch (Throwable ignored) {
                 }
             }
-            for (Map.Entry<String, String> row : findOurRows(readHealthRows(resolver))) {
-                String rId = row.getValue();
-                if (rId != null && !rId.equals(targetId)) {
+            for (Map<String, String> row : readHealthRows(resolver)) {
+                String rId = row.get("id");
+                if (isOurId(rId) && !rId.equals(targetId)) {
                     try {
                         if (resolver.delete(Uri.withAppendedPath(DEVICE_URI, rId), null, null) > 0) {
                             deletedAny = true;
@@ -297,21 +296,14 @@ public final class MilinkWatchCard {
                 Log.i(TAG, "watch offline -> removed card id=" + targetId
                         + " deleted=" + deletedAny + " reason=" + reason);
             }
+            sLastCardId = null;
             sSeeded = false;
-            sLastWrittenBattery = null;
             sSeedAttempts = 0;
             return;
         }
         sOnline = true;
 
-        boolean batteryChanged = !column.equals(sLastWrittenBattery);
-        if (!batteryChanged && sSeeded && !"state-changed".equals(reason)
-                && now - sLastSyncMs < SYNC_THROTTLE_MS) {
-            return;
-        }
-        sLastSyncMs = now;
-
-        final String cardId = CARD_ID_PREFIX + normMac.toLowerCase(Locale.US);
+        final String cardId = WatchPolicy.CARD_PREFIX + normMac.toLowerCase(Locale.US);
         sLastCardId = cardId;
         final String watchTitle = !snap.model.isEmpty() ? snap.model : "OPPO Watch";
         final String formattedMac = WatchState.formatMac(normMac);
@@ -330,7 +322,6 @@ public final class MilinkWatchCard {
                 && DEVICE_TYPE_WATCH.equals(ours.get("deviceType"))
                 && isWatchShape(ours.get("privateData"))) {
             sSeeded = true;
-            sLastWrittenBattery = column;
             return;
         }
 
@@ -406,7 +397,6 @@ public final class MilinkWatchCard {
 
         if (inserted > 0) {
             sSeeded = true;
-            sLastWrittenBattery = column;
             sSeedAttempts = 0;
             try {
                 resolver.notifyChange(HEALTH_URI, null);
@@ -450,9 +440,12 @@ public final class MilinkWatchCard {
     private static List<Map<String, String>> readHealthRows(ContentResolver resolver) {
         List<Map<String, String>> rows = new ArrayList<>();
         Cursor c = null;
+        sReadingHealth = true;
         try {
             c = resolver.query(HEALTH_URI, null, null, null, null);
         } catch (Throwable ignored) {
+        } finally {
+            sReadingHealth = false;
         }
         if (c == null) {
             return rows;
@@ -555,17 +548,6 @@ public final class MilinkWatchCard {
         }
     }
 
-    private static List<Map.Entry<String, String>> findOurRows(List<Map<String, String>> rows) {
-        List<Map.Entry<String, String>> out = new ArrayList<>();
-        for (Map<String, String> r : rows) {
-            String rId = r.get("id");
-            if (isOurId(rId)) {
-                out.add(new java.util.AbstractMap.SimpleEntry<>(rId, rId));
-            }
-        }
-        return out;
-    }
-
     private static void installIdGuard(final XposedModule module, String className,
                                        String methodName, final Object forced) {
         if (className.isEmpty() || methodName.isEmpty()) {
@@ -582,18 +564,16 @@ public final class MilinkWatchCard {
                     continue;
                 }
                 m.setAccessible(true);
-                final Class<?> retType = m.getReturnType();
+                if (m.getReturnType() != (forced instanceof Boolean ? boolean.class : int.class)) continue;
                 module.hook(m).intercept(new XposedInterface.Hooker() {
                     @Override
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
                         Object id = chain.getArg(0);
                         if (id instanceof String && isOurId((String) id)) {
                             if (sOnline) {
-                                return coerce(forced, retType);
+                                return forced;
                             }
-                            Object offlineVal = (forced instanceof Boolean)
-                                    ? Boolean.FALSE : Integer.valueOf(0);
-                            return coerce(offlineVal, retType);
+                            return forced instanceof Boolean ? Boolean.FALSE : Integer.valueOf(0);
                         }
                         return chain.proceed();
                     }
@@ -614,7 +594,7 @@ public final class MilinkWatchCard {
                     continue;
                 }
                 Class<?>[] ps = m.getParameterTypes();
-                if (ps.length != 1 || ps[0] != String.class) {
+                if (ps.length != 1 || ps[0] != String.class || m.getReturnType() != String.class) {
                     continue;
                 }
                 m.setAccessible(true);
@@ -641,6 +621,7 @@ public final class MilinkWatchCard {
             Class<?> cls = Class.forName(className, false, sLoader);
             Class<?> infoCls = Class.forName(sTargets.deviceInfoClass, false, sLoader);
             Method m = cls.getDeclaredMethod(methodName, infoCls);
+            if (m.getReturnType() != String.class) return;
             m.setAccessible(true);
             module.hook(m).intercept(new XposedInterface.Hooker() {
                 @Override
@@ -675,7 +656,9 @@ public final class MilinkWatchCard {
             // 按 setMCurStatus 参数枚举类型动态定位当前状态字段
             if (!sTargets.setCurStatusMethod.isEmpty()) {
                 for (Method m : viewCls.getDeclaredMethods()) {
-                    if (sTargets.setCurStatusMethod.equals(m.getName()) && m.getParameterTypes().length == 1) {
+                    if (sTargets.setCurStatusMethod.equals(m.getName()) && m.getParameterCount() == 1
+                            && m.getParameterTypes()[0].isEnum() && m.getReturnType() == void.class
+                            && !Modifier.isStatic(m.getModifiers())) {
                         Class<?> statusCls = m.getParameterTypes()[0];
                         m.setAccessible(true);
                         sSetCurStatus = m;
@@ -684,14 +667,6 @@ public final class MilinkWatchCard {
                             sStatusNormal = statusCls.getField("NORMAL").get(null);
                             sStatusSuccess = statusCls.getField("SUCCESS").get(null);
                         } catch (Throwable ignored) {
-                        }
-                        if ((sStatusNormal == null || sStatusSuccess == null) && statusCls.isEnum()) {
-                            Xp.log(TAG, "WatchControlView status enum=" + statusCls.getName()
-                                    + " constants=" + Arrays.toString(statusCls.getEnumConstants()));
-                            Object[] constants = statusCls.getEnumConstants();
-                            if (sStatusNormal == null && constants != null && constants.length > 0) {
-                                sStatusNormal = constants[0];
-                            }
                         }
                         module.hook(sSetCurStatus).intercept(new XposedInterface.Hooker() {
                             @Override
@@ -928,22 +903,7 @@ public final class MilinkWatchCard {
     }
 
     private static boolean isOurId(String id) {
-        if (id == null || id.isEmpty()) {
-            return false;
-        }
-        if (id.startsWith(CARD_ID_PREFIX)) {
-            return true;
-        }
-        String lastId = sLastCardId;
-        if (lastId != null && lastId.equalsIgnoreCase(id)) {
-            return true;
-        }
-        String lastMac = sLastNormalizedMac;
-        if (lastMac != null && !lastMac.isEmpty()) {
-            String norm = id.replaceAll("[^0-9A-Fa-f]", "").toUpperCase(Locale.US);
-            return lastMac.equals(norm);
-        }
-        return false;
+        return WatchPolicy.ownsCard(id);
     }
 
     private static String readInfoId(Object info) {
@@ -979,47 +939,30 @@ public final class MilinkWatchCard {
             } catch (Throwable ignored) {
             }
         }
-        String fallbackId = null;
-        Class<?> c = inst.getClass();
-        while (c != null && c != View.class && c != Object.class) {
+        // 只认解析出的设备类型，避免把视图中其他业务对象的 id 当成手表。
+        if (infoCls == null) return null;
+        for (Class<?> c = inst.getClass(); c != null && c != View.class; c = c.getSuperclass()) {
             for (Field f : c.getDeclaredFields()) {
-                if (Modifier.isStatic(f.getModifiers())) {
-                    continue;
-                }
-                Class<?> ft = f.getType();
-                if (ft.isPrimitive() || ft.isArray() || ft == String.class) {
-                    continue;
-                }
-                String fn = ft.getName();
-                if (fn.startsWith("android.") || fn.startsWith("java.") || fn.startsWith("androidx.")) {
-                    continue;
-                }
+                if (Modifier.isStatic(f.getModifiers()) || !infoCls.isAssignableFrom(f.getType())) continue;
                 try {
                     f.setAccessible(true);
-                    Object val = f.get(inst);
-                    String id = readInfoId(val);
-                    if (id != null && !id.isEmpty()) {
-                        if (isOurId(id)) {
-                            sDeviceInfoField = f;
-                            return id;
-                        }
-                        if (fallbackId == null) {
-                            fallbackId = id;
-                        }
+                    String id = readInfoId(f.get(inst));
+                    if (isOurId(id)) {
+                        sDeviceInfoField = f;
+                        return id;
                     }
                 } catch (Throwable ignored) {
                 }
             }
-            c = c.getSuperclass();
         }
-        return fallbackId;
+        return null;
     }
 
     private static Field findFieldByType(Class<?> cls, Class<?> targetType) {
         Class<?> c = cls;
         while (c != null && c != Object.class) {
             for (Field f : c.getDeclaredFields()) {
-                if (targetType.isAssignableFrom(f.getType())) {
+                if (!Modifier.isStatic(f.getModifiers()) && targetType.isAssignableFrom(f.getType())) {
                     f.setAccessible(true);
                     return f;
                 }
@@ -1038,24 +981,5 @@ public final class MilinkWatchCard {
         } catch (Throwable ignored) {
             return String.valueOf(st);
         }
-    }
-
-    private static Object coerce(Object forced, Class<?> returnType) {
-        if (returnType == boolean.class || returnType == Boolean.class) {
-            return forced instanceof Boolean ? forced : Boolean.TRUE;
-        }
-        if (returnType == int.class || returnType == Integer.class) {
-            if (forced instanceof Boolean) {
-                return ((Boolean) forced) ? 1 : 0;
-            }
-            return forced instanceof Number ? ((Number) forced).intValue() : 1;
-        }
-        if (returnType == long.class || returnType == Long.class) {
-            return forced instanceof Number ? ((Number) forced).longValue() : 1L;
-        }
-        if (returnType == String.class) {
-            return String.valueOf(forced);
-        }
-        return forced;
     }
 }

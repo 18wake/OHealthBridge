@@ -75,9 +75,9 @@ final class HookAlertNotifier {
 
             final int notifId = NOTIF_ID_BASE + (Math.abs(pkg.hashCode()) % 100);
             nm.notify(notifId, nb.build());
-            Xp.log(TAG, "[ALERT] posted hook failure notification: " + title + " -> " + detail);
+            Xp.log(TAG, "[ALERT] posted hook failure notification, count=" + failedHooks.size());
         } catch (Throwable t) {
-            Xp.log(TAG, "[ALERT] failed to post notification: " + t);
+            Xp.log(TAG, "[ALERT] failed to post notification: " + t.getClass().getSimpleName());
         }
     }
 

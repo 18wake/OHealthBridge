@@ -353,7 +353,9 @@ public final class AmapFluidBridge {
         }
         TripCard previous = tripCards.get(id);
         long sentTripTime = SystemClock.elapsedRealtime();
+        int focusFingerprint = focusData == null ? 0 : focusData.contentFingerprint();
         if (previous != null && connection.equals(previous.connection)
+                && previous.focusFingerprint == focusFingerprint && trip.type == previous.trip.type
                 && trip.title.equals(previous.trip.title) && trip.body.equals(previous.trip.body)
                 && trip.percent == previous.trip.percent
                 && trip.transitNodes.equals(previous.trip.transitNodes)
@@ -408,7 +410,7 @@ public final class AmapFluidBridge {
         }
         post.invoke(postTarget, FluidCardPayload.build(AMAP, trip.title, trip.body, spec, id, alert));
         String sourceKey = notificationKey == null && previous != null ? previous.notificationKey : notificationKey;
-        tripCards.put(id, new TripCard(trip, sourceKey, connection, sentTripTime, p1, arr, t3));
+        tripCards.put(id, new TripCard(trip, sourceKey, connection, sentTripTime, focusFingerprint, p1, arr, t3));
         if (previous == null) {
             scheduleTripExpiry(id, TRIP_TIMEOUT_MS);
         }
@@ -474,13 +476,12 @@ public final class AmapFluidBridge {
         final boolean taxiArrivedAlerted;
         final boolean taxiTrip3MinAlerted;
 
-        TripCard(AmapSceneData trip, String notificationKey, String connection, long updated) {
-            this(trip, notificationKey, connection, updated, false, false, false);
-        }
+        final int focusFingerprint;
 
         TripCard(AmapSceneData trip, String notificationKey, String connection, long updated,
-                 boolean taxiPickup1MinAlerted, boolean taxiArrivedAlerted,
+                 int focusFingerprint, boolean taxiPickup1MinAlerted, boolean taxiArrivedAlerted,
                  boolean taxiTrip3MinAlerted) {
+            this.focusFingerprint = focusFingerprint;
             this.trip = trip;
             this.notificationKey = notificationKey;
             this.connection = connection;

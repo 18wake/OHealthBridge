@@ -265,20 +265,9 @@ final class DexKitResolver {
         }
         try {
             final Class<?> cls = Class.forName(tm.className, false, cl);
-            if (paramTypes != null && paramTypes.length > 0) {
-                try {
-                    final Method m = cls.getDeclaredMethod(tm.methodName, paramTypes);
-                    m.setAccessible(true);
-                    return m;
-                } catch (NoSuchMethodException ignored) {
-                }
-            }
-            for (Method m : cls.getDeclaredMethods()) {
-                if (m.getName().equals(tm.methodName)) {
-                    m.setAccessible(true);
-                    return m;
-                }
-            }
+            Method method = cls.getDeclaredMethod(tm.methodName, paramTypes);
+            method.setAccessible(true);
+            return method;
         } catch (Throwable ignored) {
         }
         return null;

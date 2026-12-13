@@ -23,13 +23,9 @@ import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Field;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Set;
-
-import dev.ohealth.bridge.Xp;
 
 final class FluidNotificationContent {
     private static final int MAX_ICON_SIZE = 96;
@@ -114,22 +110,11 @@ final class FluidNotificationContent {
             }
             RemoteViews rv = (RemoteViews) value;
             Context pkgCtx = resolvePackageContext(context, rv, pkg);
-            List<String> viewDump = new ArrayList<>();
-            List<String> actionDump = new ArrayList<>();
-            Throwable[] errOut = new Throwable[1];
-            boolean ok = readRemoteViews(pkgCtx, rv, data, viewDump, errOut);
-            if (errOut[0] != null || viewDump.isEmpty()) {
-                if (readRemoteViewsActions(rv, pkgCtx, data, actionDump)) {
-                    ok = true;
-                }
+            int before = data.rvTexts.size();
+            boolean ok = readRemoteViews(pkgCtx, rv, data);
+            if (!ok || data.rvTexts.size() == before) {
+                ok |= readRemoteViewsActions(rv, pkgCtx, data);
             }
-            String inflateState = errOut[0] == null ? "ok"
-                    : ("err:" + errOut[0].getClass().getSimpleName() + ":" + errOut[0].getMessage());
-            Xp.log("OHealthBridge.Fluid", "rv_dump pkg=" + pkg + " key=" + key
-                    + " inflate=" + inflateState
-                    + " rvTexts=" + data.rvTexts
-                    + " views=" + viewDump
-                    + " actions=" + actionDump);
             if (ok) {
                 if (!data.rvTexts.isEmpty()) {
                     if (data.title.isEmpty()) {
@@ -155,8 +140,8 @@ final class FluidNotificationContent {
         Notification n = sbn.getNotification();
         HyperOsFocusParser.FocusData data = new HyperOsFocusParser.FocusData();
         String pkg = sbn.getPackageName();
-        if (readRemoteViews(resolvePackageContext(context, n.bigContentView, pkg), n.bigContentView, data, null, null)
-                || readRemoteViews(resolvePackageContext(context, n.contentView, pkg), n.contentView, data, null, null)) {
+        if (readRemoteViews(resolvePackageContext(context, n.bigContentView, pkg), n.bigContentView, data)
+                || readRemoteViews(resolvePackageContext(context, n.contentView, pkg), n.contentView, data)) {
             if (!data.rvTexts.isEmpty()) {
                 data.title = data.rvTexts.get(0);
             }
@@ -183,24 +168,20 @@ final class FluidNotificationContent {
     }
 
     private static boolean readRemoteViews(Context pkgCtx, RemoteViews views,
-                                           HyperOsFocusParser.FocusData data,
-                                           List<String> viewDump, Throwable[] errOut) {
+                                           HyperOsFocusParser.FocusData data) {
         if (views == null || pkgCtx == null) {
             return false;
         }
         try {
-            readViews(views.apply(pkgCtx, new FrameLayout(pkgCtx)), pkgCtx, data, viewDump, 0);
+            readViews(views.apply(pkgCtx, new FrameLayout(pkgCtx)), pkgCtx, data, 0);
             return data.hasText() || data.hasProgress() || data.mainIconPng != null;
         } catch (Throwable t) {
-            if (errOut != null && errOut.length > 0) {
-                errOut[0] = t;
-            }
             return false;
         }
     }
 
     private static void readViews(View view, Context pkgCtx, HyperOsFocusParser.FocusData data,
-                                  List<String> viewDump, int depth) {
+                                  int depth) {
         if (view.getVisibility() != View.VISIBLE || depth > 16 || data.rvTexts.size() >= MAX_TEXTS) {
             return;
         }
@@ -214,9 +195,6 @@ final class FluidNotificationContent {
                 if (!"no_id".equals(idName) && !idName.startsWith("0x")
                         && !data.rvViews.containsKey(idName)) {
                     data.rvViews.put(idName, text);
-                }
-                if (viewDump != null) {
-                    viewDump.add(idName + "=" + text);
                 }
             }
         } else if (view instanceof ProgressBar && !data.hasProgress()) {
@@ -232,14 +210,13 @@ final class FluidNotificationContent {
         } else if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
             for (int i = 0; i < group.getChildCount(); i++) {
-                readViews(group.getChildAt(i), pkgCtx, data, viewDump, depth + 1);
+                readViews(group.getChildAt(i), pkgCtx, data, depth + 1);
             }
         }
     }
 
     private static boolean readRemoteViewsActions(RemoteViews rv, Context pkgCtx,
-                                                  HyperOsFocusParser.FocusData data,
-                                                  List<String> actionDump) {
+                                                  HyperOsFocusParser.FocusData data) {
         if (rv == null) {
             return false;
         }
@@ -262,7 +239,6 @@ final class FluidNotificationContent {
                 if (valueObj instanceof CharSequence) {
                     String text = AmapFluidBridge.clean((CharSequence) valueObj);
                     if (!text.isEmpty()) {
-                        actionDump.add(idName + ":" + methodName + "=" + text);
                         if (("setText".equals(methodName) || "setContentDescription".equals(methodName))) {
                             if (data.rvTexts.size() < MAX_TEXTS && !data.rvTexts.contains(text)) {
                                 data.rvTexts.add(text);
@@ -274,8 +250,6 @@ final class FluidNotificationContent {
                             }
                         }
                     }
-                } else if (!methodName.isEmpty() && valueObj != null) {
-                    actionDump.add(idName + ":" + methodName + "=" + valueObj.getClass().getSimpleName());
                 }
             }
         } catch (Throwable ignored) {

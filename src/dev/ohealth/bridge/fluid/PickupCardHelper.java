@@ -14,10 +14,8 @@ import android.widget.RemoteViews;
 import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -30,7 +28,7 @@ import java.util.regex.Pattern;
  *   <li>从超级岛 {@code miui.focus.rv*} 提取大尺寸商品实拍图并编码为 &ge; 20KB WebP（{@code D19} 分片通道）；</li>
  *   <li>对 PNG / WebP 做人眼不可见的中心像素微扰（{@code pngWithNonce} / {@code webpWithNonce}），
  *       绕过 OPPO 健康 {@code ConverterWorker} 的同图 MD5 去重；</li>
- *   <li>从 {@code miui.focus.pics} / 文案中提取真实品牌名与品牌强调色，并按取码号缓存，
+ *   <li>从 {@code miui.focus.pics} / 文案中提取真实品牌名与品牌强调色，并在同一张卡片内缓存，
  *       避免小爱记忆摘要帧（"实时活动"）覆盖品牌图、商品图与商户名。</li>
  * </ol>
  */
@@ -70,19 +68,32 @@ final class PickupCardHelper {
 
     private static final Pattern CODE_AFTER_LABEL_RE = Pattern.compile(
             "(?:取餐码|取单码|取件码|提货码|自提码|取货码|取票码|凭证码|核销码|凭码)"
-                    + "[：:\\s#为是]*([A-Za-z0-9]{1,5}(?:-[A-Za-z0-9]{1,5}){0,3})");
+                    + "[：:\\s#为是]*([A-Za-z0-9-]{2,12})(?![A-Za-z0-9_-]|[:：][0-9])");
 
     private static final Pattern CODE_TOKEN_RE = Pattern.compile(
-            "(?<![A-Za-z0-9\\-])([A-Za-z0-9\\-]{3,8})(?![A-Za-z0-9\\-])");
+            "(?<![A-Za-z0-9_-])([A-Za-z0-9-]{3,8})(?![A-Za-z0-9_-]|[:：][0-9])");
 
     private static final AtomicInteger sPngNonce = new AtomicInteger(0);
     private static final AtomicInteger sWebpNonce = new AtomicInteger(0);
 
-    private static final Object CACHE_LOCK = new Object();
-    private static final Map<String, String> sCachedMerchant = new HashMap<>();
-    private static final Map<String, Integer> sCachedColor = new HashMap<>();
-    private static final Map<String, byte[]> sCachedLogo = new HashMap<>();
-    private static final Map<String, byte[]> sCachedProductRaw = new HashMap<>();
+    /** 仅由对应的通知卡片持有，撤卡或换码时一并丢弃。 */
+    static final class Assets {
+        final String code;
+        String merchant = "";
+        int color;
+        byte[] logo;
+        byte[] product;
+
+        Assets(String code, Assets previous) {
+            this.code = code;
+            if (!code.isEmpty() && previous != null && code.equals(previous.code)) {
+                merchant = previous.merchant;
+                color = previous.color;
+                logo = previous.logo;
+                product = previous.product;
+            }
+        }
+    }
 
     private PickupCardHelper() {
     }
@@ -120,24 +131,26 @@ final class PickupCardHelper {
         if (t.length() < 2 || t.length() > 12) {
             return false;
         }
-        return t.matches("[\\dA-Za-z\\-]+") && !t.matches("\\d{1,2}[:：]\\d{1,2}");
+        return t.matches("[A-Za-z0-9]+(?:-[A-Za-z0-9]+){0,3}") && t.matches(".*[0-9].*");
+    }
+
+    static String labeledCode(String text) {
+        if (text == null) return "";
+        Matcher matcher = CODE_AFTER_LABEL_RE.matcher(text);
+        while (matcher.find()) {
+            if (looksLikeCode(matcher.group(1))) return matcher.group(1);
+        }
+        return "";
     }
 
     static String findCodeInText(String text) {
-        if (text == null || text.isEmpty()) {
-            return "";
-        }
-        final Matcher labelM = CODE_AFTER_LABEL_RE.matcher(text);
-        if (labelM.find() && looksLikeCode(labelM.group(1))) {
-            return labelM.group(1).trim();
-        }
+        if (text == null || text.isEmpty()) return "";
+        String labeled = labeledCode(text);
+        if (!labeled.isEmpty()) return labeled;
         final Matcher tokenM = CODE_TOKEN_RE.matcher(text);
         while (tokenM.find()) {
             final String token = tokenM.group(1);
             if (!looksLikeCode(token)) {
-                continue;
-            }
-            if (!token.matches(".*\\d.*")) {
                 continue;
             }
             if (token.matches("20\\d{2}") || token.matches("\\d{1,2}")) {
@@ -228,73 +241,6 @@ final class PickupCardHelper {
             return 0xFF00704A;
         }
         return 0;
-    }
-
-    static String cacheAndResolveMerchant(String code, String candidate) {
-        if (code == null || code.isEmpty()) {
-            return candidate == null ? "" : candidate;
-        }
-        synchronized (CACHE_LOCK) {
-            if (candidate != null && !candidate.isEmpty()
-                    && !"实时活动".equals(candidate) && !candidate.equals(code)) {
-                trimIfNeeded(sCachedMerchant);
-                sCachedMerchant.put(code, candidate);
-                return candidate;
-            }
-            final String cached = sCachedMerchant.get(code);
-            return cached != null ? cached : "";
-        }
-    }
-
-    static int cacheAndResolveColor(String code, int candidate) {
-        final boolean isValid = candidate != 0 && (candidate & 0xFFFFFF) != 0xFFFFFF
-                && (candidate & 0xFFFFFF) != 0x3482FF;
-        if (code == null || code.isEmpty()) {
-            return isValid ? candidate : 0;
-        }
-        synchronized (CACHE_LOCK) {
-            if (isValid) {
-                trimIfNeeded(sCachedColor);
-                sCachedColor.put(code, candidate);
-                return candidate;
-            }
-            final Integer cached = sCachedColor.get(code);
-            return cached != null ? cached : 0;
-        }
-    }
-
-    static byte[] cacheAndResolveLogo(String code, byte[] candidate) {
-        if (code == null || code.isEmpty()) {
-            return candidate;
-        }
-        synchronized (CACHE_LOCK) {
-            if (candidate != null && candidate.length > 0) {
-                trimIfNeeded(sCachedLogo);
-                sCachedLogo.put(code, candidate);
-                return candidate;
-            }
-            return sCachedLogo.get(code);
-        }
-    }
-
-    static byte[] cacheAndResolveProductRaw(String code, byte[] candidate) {
-        if (code == null || code.isEmpty()) {
-            return candidate;
-        }
-        synchronized (CACHE_LOCK) {
-            if (candidate != null && candidate.length > 0) {
-                trimIfNeeded(sCachedProductRaw);
-                sCachedProductRaw.put(code, candidate);
-                return candidate;
-            }
-            return sCachedProductRaw.get(code);
-        }
-    }
-
-    private static <K, V> void trimIfNeeded(Map<K, V> map) {
-        if (map.size() > 32) {
-            map.clear();
-        }
     }
 
     /**

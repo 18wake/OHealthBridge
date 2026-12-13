@@ -42,10 +42,6 @@ final class FluidTemplateRouter {
 
     // ---- 正则模式 ----
 
-    private static final Pattern PICKUP_CODE_PATTERN = Pattern.compile(
-            "(?:取餐码|取单码|取件码|取货码|提货码|取票码|凭证码|核销码|凭码)"
-                    + "[：:\\s#为是]*([A-Za-z0-9]{1,5}(?:-[A-Za-z0-9]{1,5}){0,3})");
-
     private static final Pattern PLATE_PATTERN = Pattern.compile(
             "([京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领]"
                     + "[A-Z][·•\\-\\s]?[A-Z0-9*]{5,6})");
@@ -120,6 +116,12 @@ final class FluidTemplateRouter {
     static FluidTemplateSpec route(String pkg, String title, String body,
                                    byte[] appIcon, byte[] notifIcon,
                                    HyperOsFocusParser.FocusData focus) {
+        return route(pkg, title, body, appIcon, notifIcon, focus, null);
+    }
+
+    static FluidTemplateSpec route(String pkg, String title, String body,
+                                   byte[] appIcon, byte[] notifIcon,
+                                   HyperOsFocusParser.FocusData focus, PickupCardHelper.Assets previous) {
         final String safeTitle = title == null ? "" : title.trim();
         final String safeBody = body == null ? "" : body.trim();
         final String all = safeTitle + " " + safeBody;
@@ -148,7 +150,7 @@ final class FluidTemplateRouter {
             }
         }
         if (!pickupCode.isEmpty() || "com.heytap.health:pickup".equals(pkg)) {
-            return buildAccessCode(pkg, safeTitle, safeBody, pickupCode, appIcon, notifIcon, focus);
+            return buildAccessCode(pkg, safeTitle, safeBody, pickupCode, appIcon, notifIcon, focus, previous);
         }
 
         // 2) 航班 / 高铁 / 12306：严格过滤，仅包含真实车次号或航班号的行程信息才走流体云，
@@ -206,13 +208,16 @@ final class FluidTemplateRouter {
     private static FluidTemplateSpec buildAccessCode(String pkg, String title, String body,
                                                      String code, byte[] appIcon,
                                                      byte[] notifIcon,
-                                                     HyperOsFocusParser.FocusData focus) {
+                                                     HyperOsFocusParser.FocusData focus,
+                                                     PickupCardHelper.Assets previous) {
         // 必须带 "center:" 前缀：jg0.f 只放行包含 "center:" 或 "custom:" 的 KEY_TYPES，
         // 否则会重置为 "center:common"；手表侧检查 contains("access-code")。
         final FluidTemplateSpec spec = new FluidTemplateSpec("access-code", "center:access-code");
-        final String displayCode = code.isEmpty() ? firstShortToken(title, body) : code;
+        final String displayCode = code.isEmpty() ? PickupCardHelper.findCodeInText(title + " " + body) : code;
         final String pickupLabel = resolvePickupLabel(title, body, focus);
 
+        PickupCardHelper.Assets assets = new PickupCardHelper.Assets(displayCode, previous);
+        spec.pickupAssets = assets;
         // C1（商户名）：pic_key 映射品牌 > 副文提取 > 正文提取 > 同码缓存 > 标签兜底，绝不用「实时活动」
         String merchantCandidate = (focus != null && !focus.brandName.isEmpty())
                 ? focus.brandName : "";
@@ -228,7 +233,11 @@ final class FluidTemplateRouter {
         if (merchantCandidate.isEmpty()) {
             merchantCandidate = PickupCardHelper.merchantFromState(title);
         }
-        String merchant = PickupCardHelper.cacheAndResolveMerchant(displayCode, merchantCandidate);
+        if (!merchantCandidate.isEmpty() && !"实时活动".equals(merchantCandidate)
+                && !merchantCandidate.equals(displayCode)) {
+            assets.merchant = merchantCandidate;
+        }
+        String merchant = assets.merchant;
         if (merchant.isEmpty()) {
             if (!title.isEmpty() && !"实时活动".equals(title) && !title.equals(displayCode)) {
                 merchant = title;
@@ -239,7 +248,11 @@ final class FluidTemplateRouter {
 
         // 码值强调色（B1 & B0）：超级岛主题色 > 品牌映射 > 白色兜底
         final int focusColor = focus != null ? focus.progressColor : 0;
-        int codeColor = PickupCardHelper.cacheAndResolveColor(displayCode, focusColor);
+        if (focusColor != 0 && (focusColor & 0xFFFFFF) != 0xFFFFFF
+                && (focusColor & 0xFFFFFF) != 0x3482FF) {
+            assets.color = focusColor;
+        }
+        int codeColor = assets.color;
         if (codeColor == 0) {
             codeColor = PickupCardHelper.brandAccentColor(merchant, title + " " + body);
         }
@@ -269,7 +282,8 @@ final class FluidTemplateRouter {
         final byte[] rawLogo = (focus != null && focus.mainIconPng != null && focus.mainIconPng.length > 0)
                 ? focus.mainIconPng
                 : (notifIcon != null && notifIcon.length > 0 ? notifIcon : appIcon);
-        byte[] logo = PickupCardHelper.cacheAndResolveLogo(displayCode, rawLogo);
+        if (rawLogo != null && rawLogo.length > 0) assets.logo = rawLogo;
+        byte[] logo = assets.logo;
         if (logo == null || logo.length == 0) {
             logo = drawBadgePng("码", 0xFFFF9800, 120);
         }
@@ -279,8 +293,10 @@ final class FluidTemplateRouter {
             spec.addImage("D1", logoNonced, false);
         }
 
-        final byte[] rawProduct = PickupCardHelper.cacheAndResolveProductRaw(
-                displayCode, focus != null ? focus.productRawPng : null);
+        if (focus != null && focus.productRawPng != null && focus.productRawPng.length > 0) {
+            assets.product = focus.productRawPng;
+        }
+        final byte[] rawProduct = assets.product;
         if (rawProduct != null && rawProduct.length > 0) {
             final byte[] pngSrc = PickupCardHelper.pngWithNonce(
                     rawProduct, PickupCardHelper.nextPngNonce());
@@ -293,7 +309,6 @@ final class FluidTemplateRouter {
         }
 
         spec.setGradient(0xFF2B2B2E, 0xFF141416);
-        spec.pickupCode = displayCode;
         spec.legacyB1 = displayCode.isEmpty() ? merchant : (displayCode + " · " + merchant);
         spec.legacyC1 = pickupLabel;
         spec.defaultC = spec.legacyB1;
@@ -477,7 +492,6 @@ final class FluidTemplateRouter {
         spec.addImage("A1", icon, false);
 
         spec.setGradient(0xFF0A2F52, 0xFF061524);
-        spec.travelNo = number;
         spec.legacyB1 = headline;
         spec.legacyC1 = sub1;
         spec.legacyC2 = sub2;
@@ -1566,7 +1580,7 @@ final class FluidTemplateRouter {
     // ------------------------------------------------------------------
 
     static String extractPickupCode(String text) {
-        return extractFirstGroup(PICKUP_CODE_PATTERN, text, "");
+        return PickupCardHelper.labeledCode(text);
     }
 
     private static String extractFirstGroup(Pattern p, String text, String fallback) {
@@ -1888,11 +1902,6 @@ final class FluidTemplateRouter {
             default:
                 return 0;
         }
-    }
-
-    private static String firstShortToken(String title, String body) {
-        final Matcher m = Pattern.compile("\\b([A-Za-z]?\\d{2,6})\\b").matcher(title + " " + body);
-        return m.find() ? m.group(1) : "";
     }
 
     private static String shortSummary(String s, int maxLen) {

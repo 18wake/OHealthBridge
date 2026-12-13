@@ -18,7 +18,6 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -39,10 +38,6 @@ final class FocusFluidCards {
     private final Object removeTarget;
     private final Method remove;
     private final Map<String, Card> cards = new HashMap<>();
-    private final Map<String, String> lastSig = new HashMap<>();
-    private final Map<String, String> keyToCardId = new HashMap<>();
-    private final Map<String, String> pickupCodeToCardId = new HashMap<>();
-    private final Map<String, String> travelNoToCardId = new HashMap<>();
     private final Map<String, Runnable> expiryTasks = new HashMap<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile Set<String> trackedPackages;
@@ -75,7 +70,7 @@ final class FocusFluidCards {
      * @return {@code true} 表示已被流体云通道接管（调用方应跳过原普通通知通道，避免双推送）；
      *         {@code false} 表示应放行给 OPPO 健康原生普通通知通道。
      */
-    boolean tryHandlePosted(Context context, StatusBarNotification sbn, String connection)
+    synchronized boolean tryHandlePosted(Context context, StatusBarNotification sbn, String connection)
             throws ReflectiveOperationException {
         if (!accepts(sbn) || context == null) {
             return false;
@@ -92,7 +87,7 @@ final class FocusFluidCards {
         boolean hasFocus = n != null && (hasFocusParam(n.extras)
                 || (VOICE_ASSIST_PROXY.equals(pkg) && HyperOsFocusParser.hasAnyFocusRv(n.extras)));
         if (!hasFocus) {
-            withdrawByKeyIfTracked(context, sbn);
+            withdraw(prefs(context), cardId(sbn.getKey()));
             return false;
         }
 
@@ -112,12 +107,11 @@ final class FocusFluidCards {
             return false;
         }
 
-        String id = effectiveCardId(sbn);
+        String id = cardId(sbn.getKey());
         SharedPreferences prefs = prefs(context);
         if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0
                 || n.visibility == Notification.VISIBILITY_SECRET) {
             withdraw(prefs, id);
-            clearSig(sbn.getKey());
             return false;
         }
 
@@ -134,7 +128,6 @@ final class FocusFluidCards {
         HyperOsFocusParser.FocusData focus = HyperOsFocusParser.parse(sbn, context);
         if (focus != null && focus.cancelled) {
             withdraw(prefs, id);
-            clearSig(sbn.getKey());
             return true;
         }
 
@@ -168,63 +161,28 @@ final class FocusFluidCards {
             return true;
         }
 
-        if (isDuplicate(sbn, title, text)) {
-            return true;
+        // 只有成功发送的卡片参与去重。撤卡同时丢弃指纹和该通知的取餐图片。
+        Card previous = cards.get(id);
+        String stored = prefs.getString(id, null);
+        if (stored != null && !target.equals(stored)) {
+            withdraw(prefs, id);
+            previous = null;
         }
-
-        final byte[] icon = appIcon(context, target.indexOf(':') < 0 ? target : pkg);
         final byte[] picture = focus != null && focus.mainIconPng != null ? focus.mainIconPng
                 : FluidNotificationContent.iconPng(context, n.getLargeIcon());
-        FluidTemplateSpec spec = FluidTemplateRouter.route(target, title, text, icon, picture, focus);
+        int fingerprint = Objects.hash(title, text, focus == null ? 0 : focus.contentFingerprint(),
+                Arrays.hashCode(picture));
+        if (previous != null && previous.matches(target, connection, fingerprint)) {
+            return true;
+        }
+        final byte[] icon = appIcon(context, target.indexOf(':') < 0 ? target : pkg);
+        FluidTemplateSpec spec = FluidTemplateRouter.route(target, title, text, icon, picture, focus,
+                previous == null ? null : previous.pickupAssets);
         if (spec == null) {
-            withdrawByKeyIfTracked(context, sbn);
+            withdraw(prefs, id);
             return false;
         }
 
-        // 取餐码/取件码：按码值合并同一张表端卡片 ID，避免摘要帧与主岛并存造成双卡
-        if ("access-code".equals(spec.sceneName) && !spec.pickupCode.isEmpty()) {
-            synchronized (cards) {
-                String stable = pickupCodeToCardId.get(spec.pickupCode);
-                if (stable == null) {
-                    stable = String.valueOf(0x61000000 | (spec.pickupCode.hashCode() & 0x1fffffff));
-                    pickupCodeToCardId.put(spec.pickupCode, stable);
-                }
-                id = stable;
-                keyToCardId.put(sbn.getKey(), stable);
-            }
-        } else if ("travel".equals(spec.sceneName) && !spec.travelNo.isEmpty()) {
-            synchronized (cards) {
-                String stable = travelNoToCardId.get(spec.travelNo);
-                if (stable == null) {
-                    stable = String.valueOf(0x62000000 | (spec.travelNo.hashCode() & 0x1fffffff));
-                    travelNoToCardId.put(spec.travelNo, stable);
-                }
-                Iterator<Map.Entry<String, String>> it = keyToCardId.entrySet().iterator();
-                while (it.hasNext()) {
-                    Map.Entry<String, String> entry = it.next();
-                    if (stable.equals(entry.getValue()) && !sbn.getKey().equals(entry.getKey())) {
-                        it.remove();
-                    }
-                }
-                id = stable;
-                keyToCardId.put(sbn.getKey(), stable);
-            }
-        }
-
-        final int fingerprint = progressFingerprint(focus, new String[]{title, text}, spec, picture);
-        Card previous;
-        String stored;
-        synchronized (cards) {
-            previous = cards.get(id);
-            if (previous != null && target.equals(previous.pkg) && connection.equals(previous.connection)
-                    && fingerprint == previous.fingerprint) {
-                return true;
-            }
-            stored = prefs.getString(id, null);
-        }
-        if (stored != null && !target.equals(stored)) {
-            withdraw(prefs, id);
-        }
         final boolean nextPickup1MinAlerted;
         final boolean nextArrivedAlerted;
         final boolean nextTrip3MinAlerted;
@@ -260,10 +218,9 @@ final class FocusFluidCards {
         }
         final int cardNumId = Integer.parseInt(id);
         post.invoke(postTarget, FluidCardPayload.build(target, title, text, spec, cardNumId, alert));
-        synchronized (cards) {
-            cards.put(id, new Card(target, connection, fingerprint, spec,
-                    nextPickup1MinAlerted, nextArrivedAlerted, nextTrip3MinAlerted));
-        }
+        Card sent = new Card(sbn.getKey(), target, connection, fingerprint, spec,
+                nextPickup1MinAlerted, nextArrivedAlerted, nextTrip3MinAlerted);
+        cards.put(id, sent);
         prefs.edit().putString(id, target).apply();
         if (focus != null && focus.islandTimeoutSec >= 30) {
             Context appCtx = context.getApplicationContext();
@@ -272,7 +229,7 @@ final class FocusFluidCards {
             cancelExpiry(id);
         }
         if (previous == null && "access-code".equals(spec.sceneName)) {
-            schedulePickupImageRefresh(target, title, text, icon, picture, focus, id, cardNumId);
+            schedulePickupImageRefresh(target, title, text, icon, picture, focus, id, cardNumId, sent);
         }
         record("sent " + spec.sceneName);
         return true;
@@ -295,43 +252,9 @@ final class FocusFluidCards {
                 BaiduTransitBridge.onBaiduOngoingNotificationRemoved(context.getClassLoader());
             }
         }
-        clearSig(sbn.getKey());
-        boolean stillReferenced = withdrawByKeyIfTracked(context, sbn);
-        if (PROXY.equals(pkg) || VOICE_ASSIST_PROXY.equals(pkg)) {
-            Xp.log("OHealthBridge.Fluid", "removed_cb pkg=" + pkg
-                    + " id=" + effectiveCardId(sbn) + " stillRef=" + stillReferenced);
+        synchronized (this) {
+            withdraw(prefs(context), cardId(sbn.getKey()));
         }
-    }
-
-    private boolean withdrawByKeyIfTracked(Context context, StatusBarNotification sbn)
-            throws ReflectiveOperationException {
-        if (context == null || sbn == null) {
-            return false;
-        }
-        String id;
-        boolean stillReferenced = false;
-        synchronized (cards) {
-            String mapped = keyToCardId.remove(sbn.getKey());
-            id = mapped != null ? mapped : cardId(sbn);
-            if (mapped != null) {
-                for (String otherId : keyToCardId.values()) {
-                    if (mapped.equals(otherId)) {
-                        stillReferenced = true;
-                        break;
-                    }
-                }
-                if (!stillReferenced) {
-                    while (pickupCodeToCardId.values().remove(mapped)) {
-                    }
-                    while (travelNoToCardId.values().remove(mapped)) {
-                    }
-                }
-            }
-        }
-        if (!stillReferenced) {
-            withdraw(prefs(context), id);
-        }
-        return stillReferenced;
     }
 
     private static boolean hasOtherActiveBaiduOngoing(Context context, String removedKey) {
@@ -372,15 +295,12 @@ final class FocusFluidCards {
         return false;
     }
 
-    void removeBaiduNavigationCards(Context context) throws ReflectiveOperationException {
+    synchronized void removeBaiduNavigationCards(Context context) throws ReflectiveOperationException {
         if (context == null) {
             return;
         }
         SharedPreferences prefs = prefs(context);
-        Map<String, Card> snapshot;
-        synchronized (cards) {
-            snapshot = new HashMap<>(cards);
-        }
+        Map<String, Card> snapshot = new HashMap<>(cards);
         for (Map.Entry<String, Card> entry : snapshot.entrySet()) {
             Card card = entry.getValue();
             if (BaiduTransitHook.BAIDU_MAP_PKG.equals(card.pkg) && !"taxi-2step".equals(card.scene)) {
@@ -389,7 +309,7 @@ final class FocusFluidCards {
         }
     }
 
-    void replay(Context context, StatusBarNotification[] active, String connection)
+    synchronized void replay(Context context, StatusBarNotification[] active, String connection)
             throws ReflectiveOperationException {
         SharedPreferences prefs = prefs(context);
         Set<String> liveIds = new HashSet<>();
@@ -398,15 +318,9 @@ final class FocusFluidCards {
                 if (!accepts(sbn)) {
                     continue;
                 }
-                String id = effectiveCardId(sbn);
+                String id = cardId(sbn.getKey());
                 try {
                     if (tryHandlePosted(context, sbn, connection)) {
-                        synchronized (cards) {
-                            String mapped = keyToCardId.get(sbn.getKey());
-                            if (mapped != null) {
-                                id = mapped;
-                            }
-                        }
                         liveIds.add(id);
                     } else {
                         withdraw(prefs, id);
@@ -539,53 +453,6 @@ final class FocusFluidCards {
         return set;
     }
 
-    private boolean isDuplicate(StatusBarNotification sbn, String title, String body) {
-        String key = sbn.getKey();
-        Bundle extras = sbn.getNotification() != null ? sbn.getNotification().extras : null;
-        String focusRaw = extras != null ? extras.getString("miui.focus.param") : null;
-        String focusCustom = extras != null ? extras.getString("miui.focus.param.custom") : null;
-        String focusTicker = extras != null ? extras.getString("miui.focus.ticker") : null;
-        Bundle focusPics = extras != null ? extras.getBundle("miui.focus.pics") : null;
-        int picsSig = focusPicsSig(focusPics);
-        String sig = title + '\u0001' + body
-                + '\u0001' + (focusRaw == null ? "" : focusRaw.hashCode())
-                + '\u0001' + (focusCustom == null ? "" : focusCustom.hashCode())
-                + '\u0001' + (focusTicker == null ? "" : focusTicker)
-                + '\u0001' + picsSig;
-        synchronized (lastSig) {
-            if (sig.equals(lastSig.get(key))) {
-                return true;
-            }
-            if (lastSig.size() > 256) {
-                lastSig.clear();
-            }
-            lastSig.put(key, sig);
-        }
-        return false;
-    }
-
-    private void clearSig(String key) {
-        if (key == null) {
-            return;
-        }
-        synchronized (lastSig) {
-            lastSig.remove(key);
-        }
-    }
-
-    private static int focusPicsSig(Bundle pics) {
-        if (pics == null || pics.isEmpty()) {
-            return 0;
-        }
-        int h = 1;
-        for (String k : pics.keySet()) {
-            Object v = pics.get(k);
-            h = 31 * h + (k == null ? 0 : k.hashCode());
-            h = 31 * h + (v == null ? 0 : System.identityHashCode(v));
-        }
-        return h;
-    }
-
     private static boolean shouldAlert(boolean first, Card previous, FluidTemplateSpec spec) {
         if (first || previous == null) {
             return first;
@@ -605,22 +472,20 @@ final class FocusFluidCards {
                                             final String text, final byte[] icon,
                                             final byte[] picture,
                                             final HyperOsFocusParser.FocusData focus,
-                                            final String cardIdStr, final int cardNumId) {
+                                            final String cardIdStr, final int cardNumId, final Card expected) {
         mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
                 try {
-                    synchronized (cards) {
-                        if (!cards.containsKey(cardIdStr)) {
-                            return;
+                    synchronized (FocusFluidCards.this) {
+                        if (cards.get(cardIdStr) != expected) return;
+                        FluidTemplateSpec retrySpec = FluidTemplateRouter.route(
+                                target, title, text, icon, picture, focus, expected.pickupAssets);
+                        if (retrySpec != null) {
+                            post.invoke(postTarget,
+                                    FluidCardPayload.build(target, title, text, retrySpec, cardNumId, 0));
+                            record("pickup_image_refresh");
                         }
-                    }
-                    FluidTemplateSpec retrySpec = FluidTemplateRouter.route(
-                            target, title, text, icon, picture, focus);
-                    if (retrySpec != null) {
-                        post.invoke(postTarget,
-                                FluidCardPayload.build(target, title, text, retrySpec, cardNumId, 0));
-                        record("pickup_image_refresh");
                     }
                 } catch (Throwable ignored) {
                 }
@@ -628,18 +493,21 @@ final class FocusFluidCards {
         }, 1500L);
     }
 
-    private String effectiveCardId(StatusBarNotification sbn) {
-        synchronized (cards) {
-            String mapped = keyToCardId.get(sbn.getKey());
-            if (mapped != null) {
-                return mapped;
-            }
-        }
-        return cardId(sbn);
+    // 通知 key 含用户、来源包、通知 ID 和 tag。同码或同车次不能证明属于同一订单。
+    private String cardId(String key) {
+        return cardId(cards, key);
     }
 
-    private static String cardId(StatusBarNotification sbn) {
-        return String.valueOf(0x60000000 | (sbn.getKey().hashCode() & 0x1fffffff));
+    static String cardId(Map<String, Card> cards, String key) {
+        for (Map.Entry<String, Card> entry : cards.entrySet()) {
+            if (key.equals(entry.getValue().key)) return entry.getKey();
+        }
+        int hash = key.hashCode();
+        String id;
+        do {
+            id = String.valueOf(0x60000000 | (hash++ & 0x1fffffff));
+        } while (cards.containsKey(id));
+        return id;
     }
 
     private void scheduleExpiry(final Context appCtx, final String id, long delayMs) {
@@ -649,48 +517,29 @@ final class FocusFluidCards {
         Runnable task = new Runnable() {
             @Override
             public void run() {
-                synchronized (cards) {
-                    expiryTasks.remove(id);
-                }
-                try {
-                    withdraw(prefs(appCtx), id);
-                } catch (Throwable ignored) {
+                synchronized (FocusFluidCards.this) {
+                    if (expiryTasks.get(id) != this) return;
+                    try {
+                        withdraw(prefs(appCtx), id);
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         };
-        synchronized (cards) {
-            Runnable old = expiryTasks.put(id, task);
-            if (old != null) {
-                mainHandler.removeCallbacks(old);
-            }
-        }
+        cancelExpiry(id);
+        expiryTasks.put(id, task);
         mainHandler.postDelayed(task, delayMs);
     }
 
     private void cancelExpiry(String id) {
-        if (id == null) {
-            return;
-        }
-        Runnable old;
-        synchronized (cards) {
-            old = expiryTasks.remove(id);
-        }
-        if (old != null) {
-            mainHandler.removeCallbacks(old);
-        }
+        Runnable old = expiryTasks.remove(id);
+        if (old != null) mainHandler.removeCallbacks(old);
     }
 
     private void withdraw(SharedPreferences prefs, final String id) throws ReflectiveOperationException {
         cancelExpiry(id);
         String pkg = prefs.getString(id, null);
-        Card removedCard;
-        synchronized (cards) {
-            removedCard = cards.remove(id);
-            while (pickupCodeToCardId.values().remove(id)) {
-            }
-            while (travelNoToCardId.values().remove(id)) {
-            }
-        }
+        Card removedCard = cards.remove(id);
         if (pkg == null && removedCard != null) {
             pkg = removedCard.pkg;
         }
@@ -706,14 +555,12 @@ final class FocusFluidCards {
         mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
-                synchronized (cards) {
-                    if (cards.containsKey(id)) {
-                        return;
+                synchronized (FocusFluidCards.this) {
+                    if (cards.containsKey(id)) return;
+                    try {
+                        remove.invoke(removeTarget, payload);
+                    } catch (Throwable ignored) {
                     }
-                }
-                try {
-                    remove.invoke(removeTarget, payload);
-                } catch (Throwable ignored) {
                 }
             }
         }, 600L);
@@ -763,14 +610,6 @@ final class FocusFluidCards {
         }
     }
 
-    private static int progressFingerprint(HyperOsFocusParser.FocusData focus, String[] body,
-                                           FluidTemplateSpec spec, byte[] picture) {
-        int progress = focus == null ? -1 : focus.progress;
-        int slider = focus == null ? 0 : Arrays.hashCode(focus.progressIconPng);
-        return Objects.hash(body[0], body[1], spec.sceneName, spec.stateFingerprint, progress,
-                Arrays.hashCode(picture), slider);
-    }
-
     private static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
@@ -780,7 +619,9 @@ final class FocusFluidCards {
         Diag.record("focus_fluid", status);
     }
 
-    private static final class Card {
+    static final class Card {
+        final String key;
+        final PickupCardHelper.Assets pickupAssets;
         final String pkg;
         final String connection;
         final int fingerprint;
@@ -794,8 +635,14 @@ final class FocusFluidCards {
         final boolean taxiArrivedAlerted;
         final boolean taxiTrip3MinAlerted;
 
-        Card(String pkg, String connection, int fingerprint, FluidTemplateSpec spec,
+        boolean matches(String target, String currentConnection, int content) {
+            return pkg.equals(target) && connection.equals(currentConnection) && fingerprint == content;
+        }
+
+        Card(String key, String pkg, String connection, int fingerprint, FluidTemplateSpec spec,
              boolean taxiPickup1MinAlerted, boolean taxiArrivedAlerted, boolean taxiTrip3MinAlerted) {
+            this.key = key;
+            this.pickupAssets = spec.pickupAssets;
             this.pkg = pkg;
             this.connection = connection;
             this.fingerprint = fingerprint;

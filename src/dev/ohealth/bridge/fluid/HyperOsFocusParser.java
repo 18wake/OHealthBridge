@@ -19,6 +19,8 @@ import android.util.Log;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Objects;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -105,6 +107,13 @@ final class HyperOsFocusParser {
         String brandName = "";
         /** 从 {@code miui.focus.rv*} 提取的原始分辨率商品图 PNG（供 {@code D19} WebP 分片使用）。 */
         byte[] productRawPng;
+
+        int contentFingerprint() {
+            return Objects.hash(title, subTitle, content, subContent, desc1, highlightTitle,
+                    highlightContent, islandText, islandLeftText, islandRightText, scene, business,
+                    progress, progressPoints, progressColor, islandTimeoutSec, brandName, rvTexts, rvViews,
+                    Arrays.hashCode(mainIconPng), Arrays.hashCode(progressIconPng), Arrays.hashCode(productRawPng));
+        }
 
         boolean hasText() {
             return !title.isEmpty() || !content.isEmpty() || !highlightTitle.isEmpty() || !rvTexts.isEmpty();

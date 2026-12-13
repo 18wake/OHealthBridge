@@ -339,68 +339,34 @@ public final class Targets {
         }
     }
 
-    /** sendMessage(MessageEvent): 旧按名, 新在通道类上找唯一 (MessageEvent) 参数方法 */
+    /** 只调用已知发送入口，不能把 equals(Object) 或其他单参方法当成发送成功。 */
+    public static Method messageSender(Class<?> type, String name, Class<?> eventClass) {
+        if (eventClass == Object.class) return null;
+        try {
+            Method method = Xp.findMethodExact(type, name, eventClass);
+            Class<?> result = method.getReturnType();
+            if (Modifier.isStatic(method.getModifiers()) || method.isBridge() || method.isSynthetic()
+                    || (result != boolean.class && result != Boolean.class
+                    && !(result == void.class && "sendMessage".equals(name)))) {
+                return null;
+            }
+            return method;
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
+    }
+
     public static boolean sendMessageToWatch(Object evt) {
         try {
             Object api = primaryMessageApi();
-            if (api == null || evt == null) {
-                return false;
+            if (api == null || evt == null) return false;
+            Method method = messageSender(api.getClass(), "sendMessage", evt.getClass());
+            if (method == null && isNewGen()) {
+                method = messageSender(api.getClass(), "d", evt.getClass());
             }
-            Class<?> evtCls = evt.getClass();
-            if (gen() == GEN_611) {
-                try {
-                    Object r = Xp.findMethodExact(api.getClass(), "d", evtCls).invoke(api, evt);
-                    return !(r instanceof Boolean) || (Boolean) r;
-                } catch (Throwable ignored) {
-                }
-            }
-            try {
-                Method m = api.getClass().getMethod("sendMessage", evtCls);
-                Object r = m.invoke(api, evt);
-                return !(r instanceof Boolean) || (Boolean) r;
-            } catch (Throwable ignoredName) {
-            }
-            Method best = null;
-            int bestScore = -1;
-            StringBuilder sigs = new StringBuilder();
-            for (Class<?> c = api.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
-                for (Method m : c.getDeclaredMethods()) {
-                    Class<?>[] p = m.getParameterTypes();
-                    if (p.length != 1) {
-                        continue;
-                    }
-                    if (sigs.length() < 300) {
-                        if (sigs.length() > 0) {
-                            sigs.append(", ");
-                        }
-                        sigs.append(m.getName()).append('(').append(p[0].getSimpleName())
-                                .append(")->").append(m.getReturnType().getSimpleName());
-                    }
-                    if (!p[0].isAssignableFrom(evtCls)) {
-                        continue;
-                    }
-                    int score = 1;
-                    if (p[0] == evtCls) {
-                        score += 2;
-                    }
-                    Class<?> rt = m.getReturnType();
-                    if (rt == boolean.class || rt == Boolean.class) {
-                        score += 4;
-                    }
-                    if (score > bestScore) {
-                        bestScore = score;
-                        best = m;
-                    }
-                }
-            }
-            if (best != null) {
-                best.setAccessible(true);
-                Object r = best.invoke(api, evt);
-                return !(r instanceof Boolean) || (Boolean) r;
-            }
-            Xp.log("OHealthBridge", "sendMessageToWatch no matching method on "
-                    + api.getClass().getName() + " for " + evtCls.getName() + "; 1-arg methods: [" + sigs + "]");
-            return false;
+            if (method == null) return false;
+            Object result = method.invoke(api, evt);
+            return method.getReturnType() == void.class || Boolean.TRUE.equals(result);
         } catch (Throwable t) {
             Xp.log("OHealthBridge", "sendMessageToWatch failed", t);
             return false;

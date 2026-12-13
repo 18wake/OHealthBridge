@@ -109,30 +109,17 @@ public final class WatchState {
         return snap;
     }
 
-    public static boolean batteryFresh(Context ctx, long maxAgeMs) {
-        Bundle out = call(ctx, "getBatteryTs", null, null);
-        if (out == null) {
-            return false;
-        }
-        long ts = out.getLong("ts", -1L);
-        if (ts <= 0L) {
-            return false;
-        }
-        long age = System.currentTimeMillis() - ts;
-        return age >= -5000L && age <= maxAgeMs;
-    }
-
     public static void invalidateCache() {
         sCacheTs = 0L;
         sCached = null;
     }
 
-    public static boolean markOffline() {
+    static void markOffline(BatterySnapshot snapshot) {
         invalidateCache();
-        Bundle out = call(null, "markOffline", null, null);
-        boolean ok = out != null && out.getBoolean("ok", false);
-        notifyStateChanged(null);
-        return ok;
+        Bundle in = new Bundle();
+        in.putLong("ts", snapshot.ts);
+        Bundle out = call(null, "markOffline", snapshot.mac, in);
+        if (out != null && out.getBoolean("ok", false)) notifyStateChanged(null);
     }
 
     public static void notifyStateChanged(Context explicitCtx) {
@@ -142,7 +129,7 @@ public final class WatchState {
                 return;
             }
             Intent i = new Intent(ACTION_STATE_CHANGED);
-            i.setPackage("com.milink.service");
+            i.setPackage(WatchPolicy.MILINK);
             c.sendBroadcast(i);
         } catch (Throwable ignored) {
         }
@@ -161,7 +148,9 @@ public final class WatchState {
 
     public static String toggleFind(Context ctx) {
         Bundle out = call(ctx, "toggleFind", null, null);
-        String state = out == null ? "start" : out.getString("state", "start");
+        if (out == null || !out.getBoolean("ok", false)) return "";
+        String state = out.getString("state", "");
+        if (!"start".equals(state) && !"stop".equals(state)) return "";
         broadcastFind(ctx, state);
         return state;
     }
@@ -188,10 +177,7 @@ public final class WatchState {
         Bundle in = new Bundle();
         in.putLong("ttl", ttlMs);
         Bundle out = call(ctx, "claim", id, in);
-        if (out == null) {
-            return true;
-        }
-        return out.getBoolean("ok", true);
+        return out != null && out.getBoolean("ok", false);
     }
 
     public static String formatMac(String raw) {

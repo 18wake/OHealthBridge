@@ -8,7 +8,8 @@ import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
-import android.util.Log;
+import android.os.Binder;
+import android.os.Process;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -21,7 +22,7 @@ import java.util.List;
  */
 public class WatchStateProvider extends ContentProvider {
 
-    private static final String TAG = "OHealthBridge.WatchCard";
+    private static final String CLAIMED_FIND_TS = "claimed_find_ts";
     private static final String PREF = "ohealth_watch_card_state";
     private static final String KEY_MACS = "macs";
     private static final String PREFIX = "dev_";
@@ -33,19 +34,43 @@ public class WatchStateProvider extends ContentProvider {
     public boolean onCreate() {
         Context c = getContext();
         prefs = c == null ? null : c.getSharedPreferences(PREF, Context.MODE_PRIVATE);
+        if (prefs != null) {
+            // 旧版为每次查找命令写一条永久记录。迁移时保留当前命令的去重状态。
+            SharedPreferences.Editor edit = prefs.edit();
+            long ts = prefs.getLong("find_ts", 0L);
+            for (String key : prefs.getAll().keySet()) {
+                if (key.startsWith("claim_findcmd_")) {
+                    if (key.equals("claim_findcmd_" + ts)) edit.putLong(CLAIMED_FIND_TS, ts);
+                    edit.remove(key);
+                }
+            }
+            edit.apply();
+        }
         return true;
+    }
+
+    private void enforceCaller(String method, String arg) {
+        int uid = Binder.getCallingUid();
+        if (uid == Process.myUid()) return;
+        String pkg = getCallingPackage();
+        if (WatchPolicy.allows(pkg, method, arg) && getContext() != null) {
+            try {
+                if (getContext().getPackageManager().getPackageUid(pkg, 0) == uid) return;
+            } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+            }
+        }
+        throw new SecurityException("Unauthorized watch state operation");
     }
 
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
+        if (method == null) method = "ping";
+        enforceCaller(method, arg);
         Bundle out = new Bundle();
         if (prefs == null) {
             out.putBoolean("ok", false);
             out.putString("error", "no prefs");
             return out;
-        }
-        if (method == null) {
-            method = "ping";
         }
         synchronized (LOCK) {
             if ("ping".equals(method)) {
@@ -54,7 +79,7 @@ public class WatchStateProvider extends ContentProvider {
                 return out;
             }
             if ("setBattery".equals(method)) {
-                String mac = normalize(arg);
+                String mac = WatchPolicy.normalize(arg);
                 int pct = extras == null ? -1 : extras.getInt("percent", -1);
                 String model = extras == null ? null : extras.getString("model", null);
                 if (mac == null || pct < 0 || pct > 100) {
@@ -80,6 +105,13 @@ public class WatchStateProvider extends ContentProvider {
                 return out;
             }
             if ("markOffline".equals(method)) {
+                // 心跳读取后可能已有新报文，不能清掉另一台表或刚更新的状态。
+                Bundle current = readBattery(new Bundle(), null);
+                if (extras == null || arg == null || !arg.equals(current.getString("mac"))
+                        || extras.getLong("ts", -1L) != current.getLong("ts", 0L)) {
+                    out.putBoolean("ok", false);
+                    return out;
+                }
                 SharedPreferences.Editor ed = prefs.edit();
                 for (String m : macList()) {
                     String existing = prefs.getString(PREFIX + m, "");
@@ -94,27 +126,23 @@ public class WatchStateProvider extends ContentProvider {
                 out.putBoolean("ok", true);
                 return out;
             }
-            if ("getBattery".equals(method)) {
-                return readBattery(out, normalize(arg));
-            }
-            if ("getBatteryTs".equals(method)) {
-                Bundle b = readBattery(out, normalize(arg));
-                String raw = b.getString("raw", "");
-                long ts = -1L;
-                String[] parts = raw.split(":", 3);
-                if (parts.length >= 2) {
-                    try {
-                        ts = Long.parseLong(parts[1]);
-                    } catch (Throwable ignored) {
-                    }
+            if ("getBattery".equals(method) || "getBatteryTs".equals(method)) {
+                String mac = WatchPolicy.normalize(arg);
+                if (arg != null && mac == null) {
+                    out.putBoolean("ok", false);
+                    return out;
                 }
-                out.putLong("ts", ts);
-                out.putBoolean("ok", ts > 0L);
+                readBattery(out, mac);
+                if ("getBatteryTs".equals(method)) out.putBoolean("ok", out.getLong("ts", -1L) > 0L);
                 return out;
             }
             if ("setFind".equals(method)) {
                 long ts = System.currentTimeMillis();
-                String want = arg == null ? "start" : arg;
+                if (!"start".equals(arg) && !"stop".equals(arg)) {
+                    out.putBoolean("ok", false);
+                    return out;
+                }
+                String want = arg;
                 String prevState = prefs.getString("find_state", "");
                 long prevTs = prefs.getLong("find_ts", 0L);
                 if (want.equals(prevState) && ts - prevTs < 800L) {
@@ -155,6 +183,18 @@ public class WatchStateProvider extends ContentProvider {
                 return out;
             }
             if ("claim".equals(method)) {
+                if (arg != null && arg.startsWith("findcmd_")) {
+                    long ts = prefs.getLong("find_ts", 0L);
+                    boolean ok = WatchPolicy.canClaimFind(arg, ts, prefs.getString("find_state", ""),
+                            prefs.getLong(CLAIMED_FIND_TS, 0L));
+                    if (ok) prefs.edit().putLong(CLAIMED_FIND_TS, ts).apply();
+                    out.putBoolean("ok", ok);
+                    return out;
+                }
+                if (!WatchPolicy.ownsCard(arg)) {
+                    out.putBoolean("ok", false);
+                    return out;
+                }
                 long ttl = extras == null ? 1500L : extras.getLong("ttl", 1500L);
                 long now = System.currentTimeMillis();
                 long last = prefs.getLong("claim_" + arg, 0L);
@@ -188,7 +228,7 @@ public class WatchStateProvider extends ContentProvider {
         String hit = null;
         if (wantedMac != null && macs.contains(wantedMac)) {
             hit = wantedMac;
-        } else if (!macs.isEmpty()) {
+        } else if (wantedMac == null && !macs.isEmpty()) {
             // 选取最近上报过的那台设备（避免写死 MAC）
             long latestTs = -1L;
             for (String m : macs) {
@@ -237,14 +277,6 @@ public class WatchStateProvider extends ContentProvider {
         out.putString("model", model);
         out.putString("raw", raw);
         return out;
-    }
-
-    private static String normalize(String mac) {
-        if (mac == null) {
-            return null;
-        }
-        String s = mac.replaceAll("[^0-9A-Fa-f]", "").toUpperCase();
-        return s.length() >= 12 ? s : null;
     }
 
     private List<String> macList() {

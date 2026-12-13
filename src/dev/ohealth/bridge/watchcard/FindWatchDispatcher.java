@@ -199,30 +199,15 @@ public final class FindWatchDispatcher {
         Object sender = resolveFindSender();
         if (sender != null && targets != null && !targets.findSenderMethod.isEmpty()) {
             try {
-                Method m = sender.getClass().getMethod(targets.findSenderMethod, event.getClass());
-                m.setAccessible(true);
-                Object r = m.invoke(sender, event);
-                return !(r instanceof Boolean) || (Boolean) r;
-            } catch (Throwable t) {
-                for (Class<?> c = sender.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
-                    for (Method dm : c.getDeclaredMethods()) {
-                        if (!targets.findSenderMethod.equals(dm.getName())) {
-                            continue;
-                        }
-                        Class<?>[] pts = dm.getParameterTypes();
-                        if (pts.length == 1 && pts[0].isAssignableFrom(event.getClass())) {
-                            try {
-                                dm.setAccessible(true);
-                                Object r = dm.invoke(sender, event);
-                                return !(r instanceof Boolean) || (Boolean) r;
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                    }
+                Method m = Targets.messageSender(sender.getClass(), targets.findSenderMethod, event.getClass());
+                if (m != null) {
+                    Object result = m.invoke(sender, event);
+                    return m.getReturnType() == void.class || Boolean.TRUE.equals(result);
                 }
-                Xp.log(TAG, "FindWatch direct invoke failed ("
-                        + sender.getClass().getName() + "#" + targets.findSenderMethod
-                        + "): " + t.getMessage());
+            } catch (Throwable t) {
+                // 已进入发送方法时不能换另一条路径重复发送。
+                Xp.log(TAG, "FindWatch direct invoke failed: " + t.getClass().getSimpleName());
+                return false;
             }
         }
         return Targets.sendMessageToWatch(event);

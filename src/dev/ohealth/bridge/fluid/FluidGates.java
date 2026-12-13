@@ -188,9 +188,9 @@ public final class FluidGates {
             final Class<?> c = Class.forName(cls, false, cl);
             Method target = null;
             for (Method m : c.getDeclaredMethods()) {
-                if ("isDuplicateFluidSeedingCard".equals(m.getName())) {
+                if ("isDuplicateFluidSeedingCard".equals(m.getName()) && m.getReturnType() == boolean.class) {
+                    if (target != null) return;
                     target = m;
-                    break;
                 }
             }
             if (target == null) {
@@ -320,7 +320,7 @@ public final class FluidGates {
     private static void hookBoolValue(ClassLoader cl, XposedInterface xp, String className,
                                       String methodName, boolean targetValue, String... paramTypes) {
         final Method m = findMethod(cl, className, methodName, paramTypes);
-        if (m == null) {
+        if (m == null || m.getReturnType() != boolean.class) {
             return;
         }
         xp.hook(m).intercept(new XposedInterface.Hooker() {
@@ -344,7 +344,7 @@ public final class FluidGates {
     private static void hookInt(ClassLoader cl, XposedInterface xp, String className,
                                 String methodName, int value, String... paramTypes) {
         final Method m = findMethod(cl, className, methodName, paramTypes);
-        if (m == null) {
+        if (m == null || m.getReturnType() != int.class) {
             return;
         }
         xp.hook(m).intercept(new XposedInterface.Hooker() {
@@ -382,13 +382,6 @@ public final class FluidGates {
         } catch (Throwable t) {
             logSoft(className, methodName, t);
             return null;
-        }
-
-        for (Method m : c.getDeclaredMethods()) {
-            if (m.getName().equals(methodName)) {
-                m.setAccessible(true);
-                return m;
-            }
         }
 
         Xp.log(TAG, "SKIP (not declared): " + className + "#" + methodName);

@@ -234,7 +234,7 @@ public final class BaiduTransitHook {
                                         List<String> failedHooks) {
         final String clsName = w0Class != null ? w0Class.getName() : CLS_MATERIAL_MANAGER;
         final Method m = resolveMethod(cl, clsName, methodName, dexKitKey);
-        if (m == null) {
+        if (m == null || m.getReturnType() != boolean.class) {
             xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc + "] missing toggle " + dexKitKey);
             failedHooks.add("云控开关(" + dexKitKey + ")");
             return;
@@ -260,7 +260,7 @@ public final class BaiduTransitHook {
         final String w0Name = w0Class != null ? w0Class.getName() : CLS_MATERIAL_MANAGER;
         final Method m1 = resolveMethod(cl, w0Name, "c", "material_auth",
                 String.class, String.class, String.class, subscribeTypeClass);
-        if (m1 != null) {
+        if (m1 != null && m1.getReturnType() == boolean.class) {
             hookAllowSubscribes(m1, proc, xp);
         } else {
             failedHooks.add("白名单(material_auth)");
@@ -272,15 +272,15 @@ public final class BaiduTransitHook {
             if (m2 == null) {
                 for (Method cand : clientMgr.getDeclaredMethods()) {
                     if (cand.getReturnType() == boolean.class
-                            && cand.getParameterCount() == 4
-                            && cand.getParameterTypes()[3] == subscribeTypeClass) {
+                            && Arrays.equals(cand.getParameterTypes(), new Class<?>[]{
+                                    String.class, String.class, String.class, subscribeTypeClass})) {
+                        if (m2 != null) return;
                         cand.setAccessible(true);
                         m2 = cand;
-                        break;
                     }
                 }
             }
-            if (m2 != null) {
+            if (m2 != null && m2.getReturnType() == boolean.class) {
                 hookAllowSubscribes(m2, proc, xp);
             }
         }
@@ -330,13 +330,17 @@ public final class BaiduTransitHook {
             Method getType = null;
             try {
                 getType = infoClass.getDeclaredMethod("i");
-                getType.setAccessible(true);
+                if (getType.getReturnType() != int.class) getType = null;
+                else getType.setAccessible(true);
             } catch (Throwable ignored) {
                 for (Method cand : infoClass.getDeclaredMethods()) {
                     if (cand.getParameterCount() == 0 && cand.getReturnType() == int.class) {
+                        if (getType != null) {
+                            getType = null;
+                            break;
+                        }
                         cand.setAccessible(true);
                         getType = cand;
-                        break;
                     }
                 }
             }

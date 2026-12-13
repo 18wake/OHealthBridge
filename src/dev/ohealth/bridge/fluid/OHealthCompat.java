@@ -77,16 +77,27 @@ final class OHealthCompat {
     static Method resolveConvertFluidNew(ClassLoader cl) {
         final Class<?> conv = findFirstClass(cl, CONVERTER_WORKER_CLASSES);
         if (conv != null) {
-            for (Method m : conv.getDeclaredMethods()) {
-                if (("convertFluidNew".equals(m.getName()) || "f".equals(m.getName()))
-                        && m.getParameterCount() == 3) {
-                    m.setAccessible(true);
-                    return m;
-                }
+            Method known = converter(conv, "convertFluidNew");
+            if (known == null) known = converter(conv, "f");
+            if (known != null) return known;
+        }
+        DexKitResolver.TargetMethod tm = dexKitTargets().get("convert_fluid_new");
+        if (tm == null) return null;
+        Class<?> resolved = findFirstClass(cl, tm.className);
+        return resolved == null ? null : converter(resolved, tm.methodName);
+    }
+
+    static Method converter(Class<?> type, String name) {
+        Method hit = null;
+        for (Method method : type.getDeclaredMethods()) {
+            if (name.equals(method.getName()) && method.getParameterCount() == 3
+                    && method.getParameterTypes()[1] == Bundle.class && !method.isSynthetic()) {
+                if (hit != null) return null;
+                hit = method;
             }
         }
-        final DexKitResolver.TargetMethod tm = dexKitTargets().get("convert_fluid_new");
-        return DexKitResolver.loadMethod(cl, tm);
+        if (hit != null) hit.setAccessible(true);
+        return hit;
     }
 
     static Class<?> findFirstClass(ClassLoader cl, String... classNames) {
