@@ -1,7 +1,16 @@
 /* Adapted from WatchBridge (酷安@无心者眠) for OHealthBridge. */
 package dev.ohealth.bridge.watchcard;
 
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -9,6 +18,7 @@ import android.util.Log;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import dev.ohealth.bridge.Targets;
@@ -30,6 +40,9 @@ public final class HeytapBattery {
     private static final Map<String, String> LAST_MODEL = new HashMap<>();
     private static final Map<String, Long> LAST_TS = new HashMap<>();
     private static volatile boolean sInstalled;
+    private static volatile boolean sBtReceiverRegistered;
+    private static volatile String sOnlineMac;
+    private static volatile String sLastBtDisconnectLoggedMac;
 
     private HeytapBattery() {
     }
@@ -62,32 +75,125 @@ public final class HeytapBattery {
         ht.setDaemon(true);
         ht.start();
         final Handler handler = new Handler(ht.getLooper());
-        handler.postDelayed(new Runnable() {
-            private String onlineMac;
-
+        final Runnable immediateTick = new Runnable() {
             @Override
             public void run() {
                 try {
-                    String current = currentMac();
-                    WatchState.invalidateCache();
-                    WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(WatchState.context());
-                    // 心跳只同步连接状态。只有新电量报文可以更新采样时间。
-                    if (WatchPolicy.online(current, snap.mac, snap.percent, snap.ts, System.currentTimeMillis())) {
-                        if (!current.equals(onlineMac)) WatchState.notifyStateChanged(null);
-                        onlineMac = current;
-                    } else {
-                        onlineMac = null;
-                        if (snap.ts > 0L) WatchState.markOffline(snap);
-                        synchronized (LAST_PCT) {
-                            LAST_PCT.clear();
-                            LAST_TS.clear();
-                        }
-                    }
+                    runHeartbeatTick();
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        final Runnable periodicTick = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    registerBtReceiver(handler, immediateTick);
+                    runHeartbeatTick();
                 } catch (Throwable ignored) {
                 }
                 handler.postDelayed(this, HEARTBEAT_MS);
             }
-        }, 5000L);
+        };
+        handler.postDelayed(periodicTick, 5000L);
+    }
+
+    private static void registerBtReceiver(final Handler handler, final Runnable immediateTick) {
+        if (sBtReceiverRegistered) {
+            return;
+        }
+        Context ctx = WatchState.context();
+        if (ctx == null) {
+            return;
+        }
+        Context appCtx = ctx.getApplicationContext();
+        Context target = appCtx != null ? appCtx : ctx;
+        synchronized (HeytapBattery.class) {
+            if (sBtReceiverRegistered) {
+                return;
+            }
+            try {
+                IntentFilter filter = new IntentFilter();
+                filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+                filter.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
+                filter.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
+                BroadcastReceiver receiver = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        handler.removeCallbacks(immediateTick);
+                        handler.postDelayed(immediateTick, 500L);
+                    }
+                };
+                if (Build.VERSION.SDK_INT >= 33) {
+                    try {
+                        target.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+                    } catch (Throwable ignored) {
+                        target.registerReceiver(receiver, filter);
+                    }
+                } else {
+                    target.registerReceiver(receiver, filter);
+                }
+                sBtReceiverRegistered = true;
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static synchronized void runHeartbeatTick() {
+        String current = currentMac();
+        WatchState.invalidateCache();
+        WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(WatchState.context());
+        if (current != null) {
+            int localPct = -1;
+            long localTs = 0L;
+            String model = null;
+            synchronized (LAST_PCT) {
+                Integer p = LAST_PCT.get(current);
+                if (p != null) {
+                    localPct = p;
+                }
+                Long t = LAST_TS.get(current);
+                if (t != null) {
+                    localTs = t;
+                }
+                model = LAST_MODEL.get(current);
+            }
+            int pct = localPct;
+            if (current.equals(snap.mac) && snap.percent >= 0
+                    && (localPct < 0 || snap.ts > localTs)) {
+                pct = snap.percent;
+                synchronized (LAST_PCT) {
+                    LAST_PCT.put(current, pct);
+                    LAST_TS.put(current, snap.ts);
+                }
+            }
+            if ((model == null || model.isEmpty()) && current.equals(snap.mac) && !snap.model.isEmpty()) {
+                model = snap.model;
+            }
+            long now = System.currentTimeMillis();
+            boolean needRefresh = !current.equals(snap.mac) || snap.ts <= 0L || (now - snap.ts) >= 45000L;
+            if (pct >= 0 && needRefresh && WatchState.publishBattery(current, pct, model)) {
+                synchronized (LAST_PCT) {
+                    LAST_PCT.put(current, pct);
+                    LAST_TS.put(current, now);
+                }
+            }
+            if (pct >= 0 && !current.equals(sOnlineMac)) {
+                WatchState.notifyStateChanged(null);
+            }
+            if (pct >= 0) {
+                sOnlineMac = current;
+            }
+        } else {
+            sOnlineMac = null;
+            if (snap.ts > 0L) {
+                WatchState.markOffline(snap);
+            }
+            synchronized (LAST_PCT) {
+                LAST_PCT.clear();
+                LAST_TS.clear();
+            }
+        }
     }
 
     private static boolean hookMessageReceived(final XposedModule module, final ClassLoader cl,
@@ -234,10 +340,69 @@ public final class HeytapBattery {
         }
     }
 
+    private static boolean isBluetoothLinkAlive(String normalizedMac) {
+        try {
+            Context ctx = WatchState.context();
+            BluetoothManager bm = ctx != null
+                    ? (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE)
+                    : null;
+            BluetoothAdapter adapter = bm != null ? bm.getAdapter() : BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null) {
+                return true;
+            }
+            if (!adapter.isEnabled()) {
+                return false;
+            }
+            String formattedMac = WatchState.formatMac(normalizedMac);
+            if (formattedMac.isEmpty()) {
+                return true;
+            }
+            BluetoothDevice dev = adapter.getRemoteDevice(formattedMac);
+            Method isConn = BluetoothDevice.class.getMethod("isConnected");
+            Object res = isConn.invoke(dev);
+            if (Boolean.TRUE.equals(res)) {
+                return true;
+            }
+            if (Boolean.FALSE.equals(res)) {
+                if (bm != null) {
+                    int[] profiles = new int[]{BluetoothProfile.GATT, BluetoothProfile.GATT_SERVER};
+                    for (int profile : profiles) {
+                        try {
+                            List<BluetoothDevice> devs = bm.getConnectedDevices(profile);
+                            if (devs != null) {
+                                for (BluetoothDevice d : devs) {
+                                    if (d != null && normalizedMac.equals(WatchPolicy.normalize(d.getAddress()))) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                return false;
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
     private static String currentMac() {
         if (!Targets.isCurrentConnected()) return null;
         Object id = Xp.callMethod(Targets.managerApi(), "getCurrentConnectId");
-        return id instanceof String ? WatchPolicy.normalize((String) id) : null;
+        String mac = id instanceof String ? WatchPolicy.normalize((String) id) : null;
+        if (mac != null && !isBluetoothLinkAlive(mac)) {
+            if (!mac.equals(sLastBtDisconnectLoggedMac)) {
+                sLastBtDisconnectLoggedMac = mac;
+                Xp.log(TAG, "WatchCard bt disconnected while OHealth reports connected mac=" + mac);
+            }
+            return null;
+        }
+        if (mac != null) {
+            sLastBtDisconnectLoggedMac = null;
+        }
+        return mac;
     }
 
     private static void publish(String mac, int pct, String model) {
