@@ -161,7 +161,8 @@ final class FluidTemplateRouter {
             }
             return buildTravel(pkg, safeTitle, safeBody, appIcon, focus);
         }
-        if ((focus != null && !cleanRv(focus.rvViews.get("tv_travel_no_train")).isEmpty())
+        if ((focus != null && (!cleanRv(focus.rvViews.get("tv_travel_no_train")).isEmpty()
+                || !cleanRv(focus.rvViews.get("tv_travel_no")).isEmpty()))
                 || looksLikeTravelTicket(all)) {
             return buildTravel(pkg, safeTitle, safeBody, appIcon, focus);
         }
@@ -403,6 +404,83 @@ final class FluidTemplateRouter {
                 seat = rvSeat;
             }
         }
+        String rvExtraMetric = "";
+        final boolean isFlightRv = focus != null && !focus.rvViews.isEmpty()
+                && (!cleanRv(focus.rvViews.get("tv_travel_no")).isEmpty()
+                || !cleanRv(focus.rvViews.get("tv_dept_station")).isEmpty()
+                || !cleanRv(focus.rvViews.get("tv_info_value")).isEmpty()
+                || "flight".equalsIgnoreCase(focus.business));
+        if (!is12306 && isFlightRv) {
+            final String rvNo = cleanRv(focus.rvViews.get("tv_travel_no"));
+            if (!rvNo.isEmpty()) {
+                number = rvNo;
+            }
+            final String rvStatus = cleanRv(focus.rvViews.get("tv_status"));
+            if (!rvStatus.isEmpty()) {
+                travelStatus = rvStatus;
+            }
+            final String rvDelay = cleanRv(focus.rvViews.get("tv_trip_delay"));
+            if (!rvDelay.isEmpty() && !travelStatus.contains(rvDelay)) {
+                if (travelStatus.isEmpty() || (travelStatus.contains("延误") && rvDelay.contains("延误"))) {
+                    travelStatus = rvDelay;
+                } else {
+                    travelStatus = travelStatus + " " + rvDelay;
+                }
+            }
+            final String rvDate = cleanRv(focus.rvViews.get("tv_status_sec"));
+            if (!rvDate.isEmpty()) {
+                date = rvDate;
+            }
+            final String rvDep = cleanRv(focus.rvViews.get("tv_dept_station"));
+            if (!rvDep.isEmpty()) {
+                depStation = rvDep;
+            }
+            final String rvArr = cleanRv(focus.rvViews.get("tv_arrival_station"));
+            if (!rvArr.isEmpty()) {
+                arrStation = rvArr;
+            }
+            final String rvDepTime = cleanRv(focus.rvViews.get("tv_dept_time"));
+            final String rvDepPlan = cleanRv(focus.rvViews.get("tv_dept_plan_time"));
+            if (!rvDepTime.isEmpty()) {
+                depTime = rvDepTime;
+            } else if (!rvDepPlan.isEmpty()) {
+                depTime = rvDepPlan;
+            }
+            final String rvArrTime = cleanRv(focus.rvViews.get("tv_arrival_time"));
+            final String rvArrPlan = cleanRv(focus.rvViews.get("tv_arrival_plan_time"));
+            if (!rvArrTime.isEmpty()) {
+                arrTime = rvArrTime;
+            } else if (!rvArrPlan.isEmpty()) {
+                arrTime = rvArrPlan;
+            }
+            String rvGate = "";
+            final String[][] metrics = {
+                    {cleanRv(focus.rvViews.get("tv_info_name")), cleanRv(focus.rvViews.get("tv_info_value"))},
+                    {cleanRv(focus.rvViews.get("tv_info_name_sec")), cleanRv(focus.rvViews.get("tv_info_value_sec"))}
+            };
+            for (String[] pair : metrics) {
+                final String mName = pair[0];
+                final String mVal = pair[1];
+                if (mVal.isEmpty() && mName.isEmpty()) {
+                    continue;
+                }
+                if (mName.contains("座")) {
+                    if (!mVal.isEmpty()) {
+                        seat = mVal;
+                    }
+                } else {
+                    final String combined = mName.isEmpty() ? mVal : (mVal.isEmpty() ? mName : (mName + mVal));
+                    if (rvGate.isEmpty()) {
+                        rvGate = combined;
+                    } else if (rvExtraMetric.isEmpty()) {
+                        rvExtraMetric = combined;
+                    }
+                }
+            }
+            if (!rvGate.isEmpty()) {
+                gate = rvGate;
+            }
+        }
         if (travelStatus.isEmpty() && focus != null && !focus.rvViews.isEmpty()) {
             final String rvFlightStatus = cleanRv(focus.rvViews.get("tv_status_flight"));
             if (!rvFlightStatus.isEmpty()) {
@@ -435,7 +513,7 @@ final class FluidTemplateRouter {
                 }
             }
         }
-        if (is12306 && !date.isEmpty()) {
+        if (!date.isEmpty()) {
             date = compactTrainDate(date);
         }
 
@@ -445,7 +523,9 @@ final class FluidTemplateRouter {
                 : (title.isEmpty() ? "出行行程" : title);
         final String bigTitle = !travelStatus.isEmpty() ? travelStatus : displayTitle;
         final int titleColor = (bigTitle.contains("退票") || bigTitle.contains("取消")
-                || bigTitle.contains("晚点") || bigTitle.contains("停运"))
+                || bigTitle.contains("晚点") || bigTitle.contains("停运")
+                || bigTitle.contains("延误") || bigTitle.contains("备降")
+                || bigTitle.contains("返航"))
                 ? 0xFFFF7A7A : 0xFF4DA3FF;
         spec.addText("title", bigTitle, titleColor, 0);
         if (!number.isEmpty()) {
@@ -470,27 +550,40 @@ final class FluidTemplateRouter {
                 : (seat.startsWith("座位") ? seat : ("座位" + seat));
         final String sub1;
         final String sub2;
+        final int sub1Color;
+        final int sub2Color;
         if (!seatLabel.isEmpty()) {
             sub1 = seatLabel;
-            sub2 = !gate.isEmpty() ? gate : "";
+            sub1Color = 0xCCFFFFFF;
+            sub2 = !gate.isEmpty() ? gate : rvExtraMetric;
+            sub2Color = 0xFF66C7FF;
             if (!sub2.isEmpty() && !sub2.equals(sub1)) {
-                spec.addText("subTitle1", sub1 + " ", 0xCCFFFFFF, 0);
-                spec.addText("subTitle2", sub2, 0xFF66C7FF, 0);
+                spec.addText("subTitle1", sub1 + " ", sub1Color, 0);
+                spec.addText("subTitle2", sub2, sub2Color, 0);
             } else {
-                spec.addText("subTitle1", sub1, 0xCCFFFFFF, 0);
+                spec.addText("subTitle1", sub1, sub1Color, 0);
             }
         } else {
             sub1 = !gate.isEmpty() ? gate : (!depTime.isEmpty() ? (depTime + " 出发") : body);
-            sub2 = "";
-            spec.addText("subTitle1", sub1, !gate.isEmpty() ? 0xFF66C7FF : 0xCCFFFFFF, 0);
+            sub1Color = !gate.isEmpty() ? 0xFF66C7FF : 0xCCFFFFFF;
+            sub2 = !gate.isEmpty() && !rvExtraMetric.isEmpty() && !rvExtraMetric.equals(sub1)
+                    ? rvExtraMetric : "";
+            sub2Color = 0xCCFFFFFF;
+            if (!sub2.isEmpty()) {
+                spec.addText("subTitle1", sub1 + " ", sub1Color, 0);
+                spec.addText("subTitle2", sub2, sub2Color, 0);
+            } else {
+                spec.addText("subTitle1", sub1, sub1Color, 0);
+            }
         }
 
-        // 12306 / 航旅桌面详细弧形视窗：左侧仅显示检票口/登机口编号（去掉"检票口"前缀），右侧显示座位/出发时间；
+        // 12306 / 航旅桌面详细弧形视窗：左侧仅显示检票口/登机口编号（去掉"检票口/登机口"前缀），右侧显示座位/备用指标/出发时间；
         // 不写 compatLeftIcon 与 A（suppressArcIcon=true），简略视窗通过 A1 保留应用 logo。
         final String arcGate = stripGatePrefix(gate);
         final String leftArc = !arcGate.isEmpty() ? shortSummary(arcGate, 10)
                 : (!number.isEmpty() ? number : shortSummary(displayTitle, 8));
-        final String rightArc = !seat.isEmpty() ? shortSummary(seat, 10)
+        final String rightMetric = !seat.isEmpty() ? seat : rvExtraMetric;
+        final String rightArc = !rightMetric.isEmpty() ? shortSummary(rightMetric, 10)
                 : (!depTime.isEmpty() ? depTime : "");
         if (!leftArc.isEmpty()) {
             spec.addText("compatLeftText", leftArc, 0xFFFFFFFF, 0);
@@ -504,9 +597,9 @@ final class FluidTemplateRouter {
                 ? (depStation + " → " + arrStation)
                 : displayTitle;
         spec.addText("B1", headline);
-        spec.addText("C1", sub1, !seatLabel.isEmpty() ? 0xCCFFFFFF : (!gate.isEmpty() ? 0xFF66C7FF : 0xCCFFFFFF), 0);
+        spec.addText("C1", sub1, sub1Color, 0);
         if (!sub2.isEmpty() && !sub2.equals(sub1)) {
-            spec.addText("C2", sub2, 0xFF66C7FF, 0);
+            spec.addText("C2", sub2, sub2Color, 0);
         }
 
         spec.suppressArcIcon = true;
@@ -542,10 +635,14 @@ final class FluidTemplateRouter {
             return "";
         }
         String s = gate.trim();
-        if (s.startsWith("检票口")) {
-            s = s.substring(3).trim();
-            while (!s.isEmpty() && (s.charAt(0) == ':' || s.charAt(0) == '：')) {
-                s = s.substring(1).trim();
+        final String[] prefixes = {"检票口", "登机口", "值机柜台", "行李转盘"};
+        for (String prefix : prefixes) {
+            if (s.startsWith(prefix)) {
+                s = s.substring(prefix.length()).trim();
+                while (!s.isEmpty() && (s.charAt(0) == ':' || s.charAt(0) == '：')) {
+                    s = s.substring(1).trim();
+                }
+                break;
             }
         }
         return s;
