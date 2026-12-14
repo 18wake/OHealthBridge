@@ -71,13 +71,52 @@ public final class HeytapBattery {
                     String current = currentMac();
                     WatchState.invalidateCache();
                     WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(WatchState.context());
-                    // 心跳只同步连接状态。只有新电量报文可以更新采样时间。
-                    if (WatchPolicy.online(current, snap.mac, snap.percent, snap.ts, System.currentTimeMillis())) {
-                        if (!current.equals(onlineMac)) WatchState.notifyStateChanged(null);
-                        onlineMac = current;
+                    if (current != null) {
+                        int localPct = -1;
+                        long localTs = 0L;
+                        String model = null;
+                        synchronized (LAST_PCT) {
+                            Integer p = LAST_PCT.get(current);
+                            if (p != null) {
+                                localPct = p;
+                            }
+                            Long t = LAST_TS.get(current);
+                            if (t != null) {
+                                localTs = t;
+                            }
+                            model = LAST_MODEL.get(current);
+                        }
+                        int pct = localPct;
+                        if (current.equals(snap.mac) && snap.percent >= 0
+                                && (localPct < 0 || snap.ts > localTs)) {
+                            pct = snap.percent;
+                            synchronized (LAST_PCT) {
+                                LAST_PCT.put(current, pct);
+                                LAST_TS.put(current, snap.ts);
+                            }
+                        }
+                        if ((model == null || model.isEmpty()) && current.equals(snap.mac) && !snap.model.isEmpty()) {
+                            model = snap.model;
+                        }
+                        long now = System.currentTimeMillis();
+                        boolean needRefresh = !current.equals(snap.mac) || snap.ts <= 0L || (now - snap.ts) >= 45000L;
+                        if (pct >= 0 && needRefresh && WatchState.publishBattery(current, pct, model)) {
+                            synchronized (LAST_PCT) {
+                                LAST_PCT.put(current, pct);
+                                LAST_TS.put(current, now);
+                            }
+                        }
+                        if (pct >= 0 && !current.equals(onlineMac)) {
+                            WatchState.notifyStateChanged(null);
+                        }
+                        if (pct >= 0) {
+                            onlineMac = current;
+                        }
                     } else {
                         onlineMac = null;
-                        if (snap.ts > 0L) WatchState.markOffline(snap);
+                        if (snap.ts > 0L) {
+                            WatchState.markOffline(snap);
+                        }
                         synchronized (LAST_PCT) {
                             LAST_PCT.clear();
                             LAST_TS.clear();
