@@ -3,6 +3,7 @@ package dev.ohealth.bridge.watchcard;
 
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.database.Cursor;
 import android.net.Uri;
@@ -17,6 +18,7 @@ import org.luckypray.dexkit.query.matchers.FieldMatcher;
 import org.luckypray.dexkit.query.matchers.MethodMatcher;
 import org.luckypray.dexkit.result.ClassData;
 import org.luckypray.dexkit.result.ClassDataList;
+import org.luckypray.dexkit.result.FieldData;
 import org.luckypray.dexkit.result.MethodData;
 import org.luckypray.dexkit.result.MethodDataList;
 
@@ -39,7 +41,7 @@ import io.github.libxposed.api.XposedModule;
 final class MilinkDexResolver {
 
     private static final String TAG = "OHealthBridge.WatchCard";
-    private static final String SCHEMA_VERSION = "1";
+    private static final String SCHEMA_VERSION = "4";
     private static final String CACHE_FILE_NAME = "ohealth_bridge_milink_dexkit.properties";
     private static final String DEVICE_AUTHORITY = "com.milink.service.device";
 
@@ -102,7 +104,11 @@ final class MilinkDexResolver {
         /** 手表控制卡片 View、点击合成方法及 setMCurStatus(StatusEnum)。 */
         String watchControlViewClass = "";
         String watchClickMethod = "";
+        String watchMoreClickMethod = "";
+        String watchMoreBridgeMethod = "";
         String setCurStatusMethod = "";
+        String jumpMiHealthClass = "";
+        String jumpMiHealthMethod = "";
 
         /** 设备大图图标计算方法 (deviceInfoClass)->int。 */
         String iconHelperClass = "";
@@ -319,6 +325,20 @@ final class MilinkDexResolver {
                 t.setCurStatusMethod = setStatusMd.getMethodName();
                 ClassData viewCls = setStatusMd.getDeclaredClass();
                 if (viewCls != null) {
+                    if (infoCandidates != null && !infoCandidates.isEmpty()) {
+                        for (FieldData fd : viewCls.getFields()) {
+                            String fType = fd.getTypeName();
+                            for (ClassData cand : infoCandidates) {
+                                if (cand.getName().equals(fType)) {
+                                    t.deviceInfoClass = fType;
+                                    break;
+                                }
+                            }
+                            if (fType.equals(t.deviceInfoClass)) {
+                                break;
+                            }
+                        }
+                    }
                     MethodDataList clickCandidates = viewCls.findMethod(FindMethod.create()
                             .matcher(MethodMatcher.create()
                                     .paramTypes(t.watchControlViewClass, View.class.getName())
@@ -343,7 +363,73 @@ final class MilinkDexResolver {
                             bestClick = clickCandidates.get(0);
                         }
                         t.watchClickMethod = bestClick.getMethodName();
+
+                        for (MethodData cm : clickCandidates) {
+                            List<String> strs = cm.getUsingStrings();
+                            boolean isMore = false;
+                            if (strs != null) {
+                                for (String s : strs) {
+                                    if (s != null && (s.contains("Jump to mi health page") || s.contains("进入运动健康操作"))) {
+                                        isMore = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (isMore) {
+                                t.watchMoreClickMethod = cm.getMethodName();
+                                MethodDataList callers = cm.getCallers();
+                                if (callers != null) {
+                                    for (MethodData caller : callers) {
+                                        if (t.watchControlViewClass.equals(caller.getClassName())
+                                                && caller.getParamCount() == 2
+                                                && t.watchControlViewClass.equals(caller.getParamTypeNames().get(0))
+                                                && View.class.getName().equals(caller.getParamTypeNames().get(1))
+                                                && "void".equals(caller.getReturnTypeName())) {
+                                            t.watchMoreBridgeMethod = caller.getMethodName();
+                                            break;
+                                        }
+                                    }
+                                }
+                                MethodDataList inv = cm.getInvokes();
+                                if (inv != null) {
+                                    for (MethodData i : inv) {
+                                        String icls = i.getClassName();
+                                        if (!icls.equals(t.watchControlViewClass)
+                                                && !icls.startsWith("android.")
+                                                && !icls.startsWith("java.")
+                                                && i.getParamCount() == 1
+                                                && Context.class.getName().equals(i.getParamTypeNames().get(0))
+                                                && "void".equals(i.getReturnTypeName())) {
+                                            t.jumpMiHealthClass = icls;
+                                            t.jumpMiHealthMethod = i.getMethodName();
+                                            break;
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
                     }
+                }
+            }
+
+            if (t.jumpMiHealthClass.isEmpty() || t.jumpMiHealthMethod.isEmpty()) {
+                MethodDataList jumpMethods = bridge.findMethod(FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                                .paramTypes(Context.class)
+                                .returnType(void.class)
+                                .addUsingString("jump To MiHealth Page")));
+                if (jumpMethods == null || jumpMethods.isEmpty()) {
+                    jumpMethods = bridge.findMethod(FindMethod.create()
+                            .matcher(MethodMatcher.create()
+                                    .paramTypes(Context.class)
+                                    .returnType(void.class)
+                                    .addUsingString("mihealth://intent?pageType=devicetab")));
+                }
+                if (jumpMethods != null && !jumpMethods.isEmpty()) {
+                    MethodData jm = jumpMethods.get(0);
+                    t.jumpMiHealthClass = jm.getClassName();
+                    t.jumpMiHealthMethod = jm.getMethodName();
                 }
             }
 
@@ -379,6 +465,8 @@ final class MilinkDexResolver {
                     + " panelBat=" + t.panelBatteryInfoMethods.size()
                     + " del=" + t.deviceDeleteClass + "#" + t.deviceDeleteMethod
                     + " view=" + t.watchControlViewClass + "#" + t.watchClickMethod
+                    + " more=" + t.watchMoreBridgeMethod + "/" + t.watchMoreClickMethod
+                    + " jump=" + t.jumpMiHealthClass + "#" + t.jumpMiHealthMethod
                     + " iconHelper=" + t.iconHelperClass + "#" + t.iconHelperMethod);
         } catch (Throwable err) {
             Log.w(TAG, "MilinkDexKit scan error: " + err.getMessage(), err);
@@ -457,7 +545,11 @@ final class MilinkDexResolver {
         t.deviceDeleteMethod = props.getProperty("deviceDeleteMethod", "");
         t.watchControlViewClass = props.getProperty("watchControlViewClass", "");
         t.watchClickMethod = props.getProperty("watchClickMethod", "");
+        t.watchMoreClickMethod = props.getProperty("watchMoreClickMethod", "");
+        t.watchMoreBridgeMethod = props.getProperty("watchMoreBridgeMethod", "");
         t.setCurStatusMethod = props.getProperty("setCurStatusMethod", "");
+        t.jumpMiHealthClass = props.getProperty("jumpMiHealthClass", "");
+        t.jumpMiHealthMethod = props.getProperty("jumpMiHealthMethod", "");
         t.iconHelperClass = props.getProperty("iconHelperClass", "");
         t.iconHelperMethod = props.getProperty("iconHelperMethod", "");
         return t;
@@ -488,7 +580,11 @@ final class MilinkDexResolver {
             props.setProperty("deviceDeleteMethod", t.deviceDeleteMethod);
             props.setProperty("watchControlViewClass", t.watchControlViewClass);
             props.setProperty("watchClickMethod", t.watchClickMethod);
+            props.setProperty("watchMoreClickMethod", t.watchMoreClickMethod);
+            props.setProperty("watchMoreBridgeMethod", t.watchMoreBridgeMethod);
             props.setProperty("setCurStatusMethod", t.setCurStatusMethod);
+            props.setProperty("jumpMiHealthClass", t.jumpMiHealthClass);
+            props.setProperty("jumpMiHealthMethod", t.jumpMiHealthMethod);
             props.setProperty("iconHelperClass", t.iconHelperClass);
             props.setProperty("iconHelperMethod", t.iconHelperMethod);
             try (FileOutputStream fos = new FileOutputStream(cacheFile)) {

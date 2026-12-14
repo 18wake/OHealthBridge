@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 
+import dev.ohealth.bridge.Config;
 import dev.ohealth.bridge.Xp;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -87,6 +88,7 @@ public final class MilinkWatchCard {
     private static volatile long sLastClickHandledTs = 0L;
     private static final WeakHashMap<Object, String> sActiveWatchViews = new WeakHashMap<>();
     private static volatile boolean sForcingNormal;
+    private static final ThreadLocal<Boolean> sRedirectMoreToOHealth = new ThreadLocal<>();
 
     private static Handler sBg;
     private static ClassLoader sLoader;
@@ -112,6 +114,7 @@ public final class MilinkWatchCard {
         installKeepAliveHooks(module);
         installFindDeviceHooks(module);
         installCardClickHook(module);
+        installWatchMoreClickHook(module);
         installWatchIconHook(module);
         installSeedTriggers(module);
 
@@ -764,6 +767,121 @@ public final class MilinkWatchCard {
         }
     }
 
+    private static void installWatchMoreClickHook(final XposedModule module) {
+        if (sTargets.watchControlViewClass.isEmpty()
+                || (sTargets.watchMoreClickMethod.isEmpty() && sTargets.watchMoreBridgeMethod.isEmpty())) {
+            Xp.log(TAG, "WatchCard moreHook skipped view=" + sTargets.watchControlViewClass
+                    + " bridge=" + sTargets.watchMoreBridgeMethod
+                    + " click=" + sTargets.watchMoreClickMethod);
+            return;
+        }
+        try {
+            final Class<?> viewCls = Class.forName(sTargets.watchControlViewClass, false, sLoader);
+            final Class<?> infoCls = sTargets.deviceInfoClass.isEmpty() ? null
+                    : Class.forName(sTargets.deviceInfoClass, false, sLoader);
+
+            boolean hookedJump = false;
+            if (!sTargets.jumpMiHealthClass.isEmpty() && !sTargets.jumpMiHealthMethod.isEmpty()) {
+                try {
+                    Class<?> jumpCls = Class.forName(sTargets.jumpMiHealthClass, false, sLoader);
+                    Method jumpM = jumpCls.getDeclaredMethod(sTargets.jumpMiHealthMethod, Context.class);
+                    jumpM.setAccessible(true);
+                    module.hook(jumpM).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            if (Boolean.TRUE.equals(sRedirectMoreToOHealth.get())) {
+                                Object arg = chain.getArgs().size() > 0 ? chain.getArg(0) : null;
+                                Context ctx = arg instanceof Context ? (Context) arg : sAppContext;
+                                launchOHealth(ctx);
+                                return null;
+                            }
+                            return chain.proceed();
+                        }
+                    });
+                    hookedJump = true;
+                } catch (Throwable t) {
+                    Xp.log(TAG, "WatchCard jumpMiHealth hook failed: " + t.getMessage());
+                }
+            }
+            final boolean jumpHooked = hookedJump;
+            Xp.log(TAG, "WatchCard jumpMiHealth hooked=" + jumpHooked
+                    + " target=" + sTargets.jumpMiHealthClass + "#" + sTargets.jumpMiHealthMethod);
+
+            XposedInterface.Hooker moreHooker = new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    if (Boolean.TRUE.equals(sRedirectMoreToOHealth.get())) {
+                        return chain.proceed();
+                    }
+                    try {
+                        Object inst = chain.getArg(0);
+                        if (inst != null && viewCls.isInstance(inst)) {
+                            String id = readViewDeviceId(inst, infoCls);
+                            boolean ours = id != null && isOurId(id);
+                            Xp.log(TAG, "WatchCard moreClick id=" + id + " ours=" + ours
+                                    + " jumpHooked=" + jumpHooked);
+                            if (ours) {
+                                if (jumpHooked) {
+                                    sRedirectMoreToOHealth.set(Boolean.TRUE);
+                                    try {
+                                        return chain.proceed();
+                                    } finally {
+                                        sRedirectMoreToOHealth.remove();
+                                    }
+                                } else {
+                                    launchOHealth(((View) inst).getContext());
+                                    return null;
+                                }
+                            }
+                        }
+                    } catch (Throwable t) {
+                        Xp.log(TAG, "WatchCard moreClick error: " + t.getMessage());
+                    }
+                    return chain.proceed();
+                }
+            };
+
+            if (!sTargets.watchMoreBridgeMethod.isEmpty()) {
+                Method bridgeM = viewCls.getDeclaredMethod(
+                        sTargets.watchMoreBridgeMethod, viewCls, View.class);
+                bridgeM.setAccessible(true);
+                module.hook(bridgeM).intercept(moreHooker);
+            }
+            if (!sTargets.watchMoreClickMethod.isEmpty()
+                    && !sTargets.watchMoreClickMethod.equals(sTargets.watchMoreBridgeMethod)) {
+                Method moreClickM = viewCls.getDeclaredMethod(
+                        sTargets.watchMoreClickMethod, viewCls, View.class);
+                moreClickM.setAccessible(true);
+                module.hook(moreClickM).intercept(moreHooker);
+            }
+            Xp.log(TAG, "WatchCard moreHook installed view=" + sTargets.watchControlViewClass
+                    + " bridge=" + sTargets.watchMoreBridgeMethod
+                    + " click=" + sTargets.watchMoreClickMethod);
+        } catch (Throwable t) {
+            Xp.log(TAG, "hook WatchControlView more click skipped: " + t.getMessage());
+        }
+    }
+
+    private static void launchOHealth(Context ctx) {
+        try {
+            Context c = ctx != null ? ctx : (sAppContext != null ? sAppContext : WatchState.context());
+            if (c == null) {
+                return;
+            }
+            Intent intent = c.getPackageManager().getLaunchIntentForPackage(Config.TARGET_PKG);
+            if (intent == null) {
+                intent = new Intent(Intent.ACTION_MAIN)
+                        .addCategory(Intent.CATEGORY_LAUNCHER)
+                        .setPackage(Config.TARGET_PKG);
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            c.startActivity(intent);
+            Xp.log(TAG, "WatchCard more -> launched " + Config.TARGET_PKG);
+        } catch (Throwable t) {
+            Xp.log(TAG, "WatchCard more launch failed: " + t.getMessage());
+        }
+    }
+
     private static void installWatchIconHook(final XposedModule module) {
         if (sTargets.iconHelperClass.isEmpty() || sTargets.iconHelperMethod.isEmpty()
                 || sTargets.deviceInfoClass.isEmpty()) {
@@ -939,11 +1057,30 @@ public final class MilinkWatchCard {
             } catch (Throwable ignored) {
             }
         }
-        // 只认解析出的设备类型，避免把视图中其他业务对象的 id 当成手表。
-        if (infoCls == null) return null;
+        // 优先认解析出的设备类型；若 DexKit 匹到同名 DTO（非 CirculateDeviceInfo），退回扫描含我方卡 ID 的业务对象字段。
+        if (infoCls != null) {
+            for (Class<?> c = inst.getClass(); c != null && c != View.class; c = c.getSuperclass()) {
+                for (Field f : c.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers()) || !infoCls.isAssignableFrom(f.getType())) continue;
+                    try {
+                        f.setAccessible(true);
+                        String id = readInfoId(f.get(inst));
+                        if (isOurId(id)) {
+                            sDeviceInfoField = f;
+                            return id;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
         for (Class<?> c = inst.getClass(); c != null && c != View.class; c = c.getSuperclass()) {
             for (Field f : c.getDeclaredFields()) {
-                if (Modifier.isStatic(f.getModifiers()) || !infoCls.isAssignableFrom(f.getType())) continue;
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                Class<?> ft = f.getType();
+                if (ft.isPrimitive() || ft.isArray() || ft == String.class) continue;
+                String fn = ft.getName();
+                if (fn.startsWith("android.") || fn.startsWith("java.") || fn.startsWith("androidx.")) continue;
                 try {
                     f.setAccessible(true);
                     String id = readInfoId(f.get(inst));
