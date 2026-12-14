@@ -107,6 +107,7 @@ cd OHealthBridge && bash build.sh
 
 - [@edgeofendlessworld](https://github.com/edgeofendlessworld)（酷安@无尽世界的尽头）—— [OHealth Fluid Unlock](https://github.com/edgeofendlessworld/ohealth-fluid-unlock)（多应用流体云的补全）、[MiCamOppoWatchBridge](https://github.com/edgeofendlessworld/MiCamOppoWatchBridge)（手表相机）、[OppoHealthNoMusicBlacklist](https://github.com/edgeofendlessworld/OppoHealthNoMusicBlacklist)（音乐控制兼容）
 - **酷安@无心者眠**（`WatchBridge`）—— 取餐码三态流体云（含 `D19` WebP 商品大图分片与防去重）及小米融合设备中心手表卡（电量同步与查找手表）
+- **酷安@uncon**（[@YumeSemi](https://github.com/YumeSemi)）—— 步数与消耗 24 小时分时柱状图恢复（[PR #13](https://github.com/18wake/OHealthBridge/pull/13)）
 
 第三方依赖：[DexKit](https://github.com/LuckyPray/DexKit)（LGPL-3.0）、[FlatBuffers](https://github.com/google/flatbuffers)（Apache-2.0）。
 
