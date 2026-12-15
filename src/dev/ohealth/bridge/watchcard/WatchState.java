@@ -34,12 +34,18 @@ public final class WatchState {
         public final String model;
         public final int percent;
         public final long ts;
+        public final boolean charging;
 
         BatterySnapshot(String mac, String model, int percent, long ts) {
+            this(mac, model, percent, ts, false);
+        }
+
+        BatterySnapshot(String mac, String model, int percent, long ts, boolean charging) {
             this.mac = mac == null ? "" : mac;
             this.model = model == null ? "" : model;
             this.percent = percent;
             this.ts = ts;
+            this.charging = charging;
         }
     }
 
@@ -75,6 +81,10 @@ public final class WatchState {
     }
 
     public static boolean publishBattery(String mac, int percent, String model) {
+        return publishBattery(mac, percent, model, -1);
+    }
+
+    public static boolean publishBattery(String mac, int percent, String model, int charging) {
         if (mac == null || percent < 0 || percent > 100) {
             return false;
         }
@@ -82,6 +92,9 @@ public final class WatchState {
         in.putInt("percent", percent);
         if (model != null) {
             in.putString("model", model);
+        }
+        if (charging == 0 || charging == 1) {
+            in.putInt("charging", charging);
         }
         Bundle out = call(null, "setBattery", mac, in);
         return out != null && out.getBoolean("ok", false);
@@ -95,13 +108,14 @@ public final class WatchState {
         }
         Bundle out = call(ctx, "getBattery", null, null);
         if (out == null) {
-            return new BatterySnapshot("", "", -1, -1L);
+            return new BatterySnapshot("", "", -1, -1L, false);
         }
         int pct = out.getInt("percent", -1);
         long ts = out.getLong("ts", -1L);
         String mac = out.getString("mac", "");
         String model = out.getString("model", "");
-        BatterySnapshot snap = new BatterySnapshot(mac, model, pct, ts);
+        boolean charging = out.getBoolean("charging", false);
+        BatterySnapshot snap = new BatterySnapshot(mac, model, pct, ts, charging);
         if (pct >= 0 && pct <= 100) {
             sCached = snap;
             sCacheTs = now;

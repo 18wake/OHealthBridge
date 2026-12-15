@@ -16,6 +16,7 @@ import android.os.HandlerThread;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
+import android.view.ViewParent;
 
 import org.json.JSONObject;
 
@@ -87,7 +88,10 @@ public final class MilinkWatchCard {
     private static final WeakHashMap<Object, Long> sRingingTs = new WeakHashMap<>();
     private static volatile long sLastClickHandledTs = 0L;
     private static final WeakHashMap<Object, String> sActiveWatchViews = new WeakHashMap<>();
+    private static final WeakHashMap<View, String> sActiveBatteryViews = new WeakHashMap<>();
     private static volatile boolean sForcingNormal;
+    private static volatile boolean sBatteryCharging;
+    private static volatile Method sMlSetBattery;
     private static final ThreadLocal<Boolean> sRedirectMoreToOHealth = new ThreadLocal<>();
 
     private static Handler sBg;
@@ -115,8 +119,19 @@ public final class MilinkWatchCard {
         installFindDeviceHooks(module);
         installCardClickHook(module);
         installWatchMoreClickHook(module);
+        installWatchBatteryChargeHook(module);
         installWatchIconHook(module);
         installSeedTriggers(module);
+
+        sBg.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    syncCard("init");
+                } catch (Throwable ignored) {
+                }
+            }
+        }, 1500L);
 
         sBg.postDelayed(new Runnable() {
             @Override
@@ -262,12 +277,16 @@ public final class MilinkWatchCard {
         // 电量报文超时或未连上手表：立即撤除手表卡，避免设备中心留下幽灵卡
         if (!WatchPolicy.online(normMac, snap.mac, pct, snap.ts, System.currentTimeMillis())) {
             sOnline = false;
+            sBatteryCharging = false;
             synchronized (sRingingViews) {
                 sRingingViews.clear();
                 sRingingTs.clear();
             }
             synchronized (sActiveWatchViews) {
                 sActiveWatchViews.clear();
+            }
+            synchronized (sActiveBatteryViews) {
+                sActiveBatteryViews.clear();
             }
             boolean deletedAny = false;
             String targetId = sLastCardId;
@@ -305,9 +324,14 @@ public final class MilinkWatchCard {
             return;
         }
         sOnline = true;
+        boolean prevCharging = sBatteryCharging;
+        sBatteryCharging = snap.charging;
 
         final String cardId = WatchPolicy.CARD_PREFIX + normMac.toLowerCase(Locale.US);
         sLastCardId = cardId;
+        if (prevCharging != sBatteryCharging) {
+            refreshWatchViewsCharging(cardId);
+        }
         final String watchTitle = !snap.model.isEmpty() ? snap.model : "OPPO Watch";
         final String formattedMac = WatchState.formatMac(normMac);
         final String privateData = buildWatchPrivateData(watchTitle);
@@ -879,6 +903,114 @@ public final class MilinkWatchCard {
             Xp.log(TAG, "WatchCard more -> launched " + Config.TARGET_PKG);
         } catch (Throwable t) {
             Xp.log(TAG, "WatchCard more launch failed: " + t.getMessage());
+        }
+    }
+
+    private static void installWatchBatteryChargeHook(final XposedModule module) {
+        if (sTargets.mlBatteryViewClass.isEmpty() || sTargets.mlSetBatteryMethod.isEmpty()) {
+            Xp.log(TAG, "WatchCard batteryChargeHook skipped cls=" + sTargets.mlBatteryViewClass
+                    + " method=" + sTargets.mlSetBatteryMethod);
+            return;
+        }
+        try {
+            final Class<?> mlCls = Class.forName(sTargets.mlBatteryViewClass, false, sLoader);
+            final Class<?> infoCls = sTargets.deviceInfoClass.isEmpty() ? null
+                    : Class.forName(sTargets.deviceInfoClass, false, sLoader);
+            Method setBatM = mlCls.getDeclaredMethod(sTargets.mlSetBatteryMethod, Integer.class, boolean.class);
+            setBatM.setAccessible(true);
+            sMlSetBattery = setBatM;
+
+            module.hook(setBatM).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    try {
+                        Object self = chain.getThisObject();
+                        if (self instanceof View) {
+                            View bv = (View) self;
+                            String id = findOurParentCardId(bv, infoCls);
+                            if (id != null && isOurId(id)) {
+                                synchronized (sActiveBatteryViews) {
+                                    sActiveBatteryViews.put(bv, id);
+                                }
+                                WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(bv.getContext());
+                                if (snap.ts > 0L) {
+                                    sBatteryCharging = snap.charging;
+                                }
+                                Object arg0 = chain.getArgs().size() > 0 ? chain.getArg(0) : null;
+                                Object arg1 = chain.getArgs().size() > 1 ? chain.getArg(1) : null;
+                                boolean origCharge = Boolean.TRUE.equals(arg1);
+                                boolean targetCharge = sBatteryCharging;
+                                if (origCharge != targetCharge) {
+                                    Xp.log(TAG, "WatchCard MLBatteryView.setBattery id=" + id
+                                            + " pct=" + arg0 + " orig=" + origCharge + " forced=" + targetCharge);
+                                    return chain.proceed(new Object[]{arg0, Boolean.valueOf(targetCharge)});
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    return chain.proceed();
+                }
+            });
+        } catch (Throwable t) {
+            Xp.log(TAG, "WatchCard batteryChargeHook failed: " + t.getMessage());
+        }
+        Xp.log(TAG, "WatchCard batteryChargeHook mlBattery=" + sTargets.mlBatteryViewClass
+                + "#" + sTargets.mlSetBatteryMethod + " hooked=" + (sMlSetBattery != null));
+    }
+
+    private static String findOurParentCardId(View bv, Class<?> infoCls) {
+        ViewParent p = bv.getParent();
+        for (int depth = 0; depth < 10 && p != null; depth++) {
+            if (p instanceof View) {
+                String id = readViewDeviceId(p, infoCls);
+                if (id != null && isOurId(id)) {
+                    return id;
+                }
+            }
+            p = p.getParent();
+        }
+        return null;
+    }
+
+    private static void refreshWatchViewsCharging(final String targetId) {
+        if (sMlSetBattery == null) {
+            return;
+        }
+        int pctVal = -1;
+        try {
+            pctVal = Integer.parseInt(sBatteryText);
+        } catch (Throwable ignored) {
+        }
+        if (pctVal < 0) {
+            return;
+        }
+        final List<View> views = new ArrayList<>();
+        synchronized (sActiveBatteryViews) {
+            for (Map.Entry<View, String> e : sActiveBatteryViews.entrySet()) {
+                View key = e.getKey();
+                String vId = e.getValue();
+                if (key != null && ((vId != null && isOurId(vId))
+                        || (targetId != null && targetId.equalsIgnoreCase(vId)))) {
+                    views.add(key);
+                }
+            }
+        }
+        final Integer pctArg = Integer.valueOf(pctVal);
+        final Boolean chargingArg = Boolean.valueOf(sBatteryCharging);
+        for (final View v : views) {
+            v.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (sMlSetBattery == null) {
+                        return;
+                    }
+                    try {
+                        sMlSetBattery.invoke(v, pctArg, chargingArg);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
         }
     }
 

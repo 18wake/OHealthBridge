@@ -39,6 +39,7 @@ public final class HeytapBattery {
     private static final Map<String, Integer> LAST_PCT = new HashMap<>();
     private static final Map<String, String> LAST_MODEL = new HashMap<>();
     private static final Map<String, Long> LAST_TS = new HashMap<>();
+    private static final Map<String, Integer> LAST_CHARGING = new HashMap<>();
     private static volatile boolean sInstalled;
     private static volatile boolean sBtReceiverRegistered;
     private static volatile String sOnlineMac;
@@ -146,6 +147,7 @@ public final class HeytapBattery {
         if (current != null) {
             int localPct = -1;
             long localTs = 0L;
+            int charging = -1;
             String model = null;
             synchronized (LAST_PCT) {
                 Integer p = LAST_PCT.get(current);
@@ -156,15 +158,21 @@ public final class HeytapBattery {
                 if (t != null) {
                     localTs = t;
                 }
+                Integer chg = LAST_CHARGING.get(current);
+                if (chg != null) {
+                    charging = chg;
+                }
                 model = LAST_MODEL.get(current);
             }
             int pct = localPct;
             if (current.equals(snap.mac) && snap.percent >= 0
                     && (localPct < 0 || snap.ts > localTs)) {
                 pct = snap.percent;
+                charging = snap.charging ? 1 : 0;
                 synchronized (LAST_PCT) {
                     LAST_PCT.put(current, pct);
                     LAST_TS.put(current, snap.ts);
+                    LAST_CHARGING.put(current, charging);
                 }
             }
             if ((model == null || model.isEmpty()) && current.equals(snap.mac) && !snap.model.isEmpty()) {
@@ -172,7 +180,7 @@ public final class HeytapBattery {
             }
             long now = System.currentTimeMillis();
             boolean needRefresh = !current.equals(snap.mac) || snap.ts <= 0L || (now - snap.ts) >= 45000L;
-            if (pct >= 0 && needRefresh && WatchState.publishBattery(current, pct, model)) {
+            if (pct >= 0 && needRefresh && WatchState.publishBattery(current, pct, model, charging)) {
                 synchronized (LAST_PCT) {
                     LAST_PCT.put(current, pct);
                     LAST_TS.put(current, now);
@@ -192,6 +200,7 @@ public final class HeytapBattery {
             synchronized (LAST_PCT) {
                 LAST_PCT.clear();
                 LAST_TS.clear();
+                LAST_CHARGING.clear();
             }
         }
     }
@@ -218,6 +227,7 @@ public final class HeytapBattery {
             final Method isBatM = findStaticOneArgMethod(extCls, targets.isBatteryMethod, eventCls);
             final Method parseFromM = findStaticOneArgMethod(infoCls, targets.batteryParseFromMethod, byte[].class);
             final Method getPctM = findZeroArgMethod(infoCls, targets.batteryGetPercentMethod);
+            final Method getChargingM = findZeroArgMethod(infoCls, "getIsCharging");
             if (isBatM == null || isBatM.getReturnType() != boolean.class
                     || parseFromM == null || parseFromM.getReturnType() != infoCls
                     || getPctM == null || getPctM.getReturnType() != int.class) {
@@ -253,7 +263,17 @@ public final class HeytapBattery {
                                         Object info = parseFromM.invoke(null, data);
                                         Object pctObj = info != null ? getPctM.invoke(info) : null;
                                         int pct = pctObj instanceof Number ? ((Number) pctObj).intValue() : -1;
-                                        publish((String) arg0, pct, null);
+                                        int charging = -1;
+                                        if (info != null && getChargingM != null) {
+                                            try {
+                                                Object chgObj = getChargingM.invoke(info);
+                                                if (chgObj instanceof Number) {
+                                                    charging = ((Number) chgObj).intValue() > 0 ? 1 : 0;
+                                                }
+                                            } catch (Throwable ignored) {
+                                            }
+                                        }
+                                        publish((String) arg0, pct, null, charging);
                                     }
                                 }
                             }
@@ -296,7 +316,17 @@ public final class HeytapBattery {
                             Object self = chain.getThisObject();
                             Object arg0 = chain.getArg(0);
                             int pct = arg0 instanceof Number ? ((Number) arg0).intValue() : -1;
-                            publish(readDeviceMac(self), pct, readStringField(self, "deviceMarketName"));
+                            int charging = -1;
+                            if (self != null) {
+                                Method gcs = findZeroArgMethod(self.getClass(), "getChargeStatus");
+                                if (gcs != null) {
+                                    Object chgObj = gcs.invoke(self);
+                                    if (chgObj instanceof Number) {
+                                        charging = ((Number) chgObj).intValue() > 0 ? 1 : 0;
+                                    }
+                                }
+                            }
+                            publish(readDeviceMac(self), pct, readStringField(self, "deviceMarketName"), charging);
                         } catch (Throwable ignored) {
                         }
                         return res;
@@ -325,6 +355,52 @@ public final class HeytapBattery {
                                 synchronized (LAST_PCT) {
                                     LAST_MODEL.put(mac, model.trim());
                                 }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return res;
+                    }
+                });
+                hooked++;
+            }
+
+            for (Method m : udiCls.getDeclaredMethods()) {
+                if (!"setChargeStatus".equals(m.getName()) || m.getParameterCount() != 1
+                        || m.getParameterTypes()[0] != int.class || m.getReturnType() != void.class) {
+                    continue;
+                }
+                m.setAccessible(true);
+                module.hook(m).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        Object res = chain.proceed();
+                        try {
+                            Object self = chain.getThisObject();
+                            Object arg0 = chain.getArg(0);
+                            int chg = arg0 instanceof Number ? (((Number) arg0).intValue() > 0 ? 1 : 0) : -1;
+                            String rawMac = readDeviceMac(self);
+                            String mac = WatchPolicy.normalize(rawMac);
+                            String model = readStringField(self, "deviceMarketName");
+                            int pct = -1;
+                            if (self != null) {
+                                Method gcp = findZeroArgMethod(self.getClass(), getName);
+                                if (gcp != null) {
+                                    Object pctObj = gcp.invoke(self);
+                                    if (pctObj instanceof Number) {
+                                        pct = ((Number) pctObj).intValue();
+                                    }
+                                }
+                            }
+                            if (pct < 0 && mac != null) {
+                                synchronized (LAST_PCT) {
+                                    Integer cached = LAST_PCT.get(mac);
+                                    if (cached != null) {
+                                        pct = cached;
+                                    }
+                                }
+                            }
+                            if (pct >= 0 && chg >= 0) {
+                                publish(rawMac, pct, model, chg);
                             }
                         } catch (Throwable ignored) {
                         }
@@ -405,12 +481,14 @@ public final class HeytapBattery {
         return mac;
     }
 
-    private static void publish(String mac, int pct, String model) {
+    private static void publish(String mac, int pct, String model, int charging) {
         mac = WatchPolicy.normalize(mac);
         if (mac == null || pct < 0 || pct > 100 || !mac.equals(currentMac())) {
             return;
         }
         long now = System.currentTimeMillis();
+        boolean firstPublish;
+        boolean chargingChanged;
         synchronized (LAST_PCT) {
             if (model != null && !model.trim().isEmpty()) {
                 LAST_MODEL.put(mac, model.trim());
@@ -418,14 +496,33 @@ public final class HeytapBattery {
             model = LAST_MODEL.get(mac);
             Integer last = LAST_PCT.get(mac);
             Long ts = LAST_TS.get(mac);
-            if (last != null && last == pct && ts != null && now >= ts && now - ts < REPUBLISH_MS) {
+            Integer lastChg = LAST_CHARGING.get(mac);
+            firstPublish = last == null;
+            chargingChanged = (charging == 0 || charging == 1)
+                    && (lastChg == null || lastChg != charging);
+            if (!chargingChanged && last != null && last == pct && ts != null && now >= ts && now - ts < REPUBLISH_MS) {
                 return;
             }
         }
-        if (WatchState.publishBattery(mac, pct, model)) {
+        if (WatchState.publishBattery(mac, pct, model, charging)) {
+            int effCharging = charging;
             synchronized (LAST_PCT) {
                 LAST_PCT.put(mac, pct);
                 LAST_TS.put(mac, now);
+                if (charging == 0 || charging == 1) {
+                    LAST_CHARGING.put(mac, charging);
+                } else {
+                    Integer cachedChg = LAST_CHARGING.get(mac);
+                    if (cachedChg != null) {
+                        effCharging = cachedChg;
+                    }
+                }
+            }
+            if (firstPublish || chargingChanged) {
+                Xp.log(TAG, "WatchCard battery publish mac=" + mac + " pct=" + pct + " charging=" + effCharging);
+            }
+            if (chargingChanged) {
+                WatchState.notifyStateChanged(null);
             }
         }
     }

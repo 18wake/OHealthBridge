@@ -41,7 +41,7 @@ import io.github.libxposed.api.XposedModule;
 final class MilinkDexResolver {
 
     private static final String TAG = "OHealthBridge.WatchCard";
-    private static final String SCHEMA_VERSION = "4";
+    private static final String SCHEMA_VERSION = "6";
     private static final String CACHE_FILE_NAME = "ohealth_bridge_milink_dexkit.properties";
     private static final String DEVICE_AUTHORITY = "com.milink.service.device";
 
@@ -107,6 +107,11 @@ final class MilinkDexResolver {
         String watchMoreClickMethod = "";
         String watchMoreBridgeMethod = "";
         String setCurStatusMethod = "";
+        String getBatteryChargeMethod = "getMBatteryIsCharge";
+        String setBatteryChargeMethod = "setMBatteryIsCharge";
+        String setBatteryQuantityMethod = "setMBatteryQuantity";
+        String mlBatteryViewClass = "";
+        String mlSetBatteryMethod = "";
         String jumpMiHealthClass = "";
         String jumpMiHealthMethod = "";
 
@@ -339,6 +344,30 @@ final class MilinkDexResolver {
                             }
                         }
                     }
+                    MethodData getChargeMd = viewCls.findMethod(FindMethod.create()
+                            .matcher(MethodMatcher.create()
+                                    .name("getMBatteryIsCharge")
+                                    .paramCount(0)
+                                    .returnType(boolean.class))).singleOrNull();
+                    if (getChargeMd != null) {
+                        t.getBatteryChargeMethod = getChargeMd.getMethodName();
+                    }
+                    MethodData setChargeMd = viewCls.findMethod(FindMethod.create()
+                            .matcher(MethodMatcher.create()
+                                    .name("setMBatteryIsCharge")
+                                    .paramTypes(boolean.class)
+                                    .returnType(void.class))).singleOrNull();
+                    if (setChargeMd != null) {
+                        t.setBatteryChargeMethod = setChargeMd.getMethodName();
+                    }
+                    MethodData setQtyMd = viewCls.findMethod(FindMethod.create()
+                            .matcher(MethodMatcher.create()
+                                    .name("setMBatteryQuantity")
+                                    .paramTypes(int.class)
+                                    .returnType(void.class))).singleOrNull();
+                    if (setQtyMd != null) {
+                        t.setBatteryQuantityMethod = setQtyMd.getMethodName();
+                    }
                     MethodDataList clickCandidates = viewCls.findMethod(FindMethod.create()
                             .matcher(MethodMatcher.create()
                                     .paramTypes(t.watchControlViewClass, View.class.getName())
@@ -413,6 +442,37 @@ final class MilinkDexResolver {
                 }
             }
 
+            // 8b. MLBatteryView.setBattery(Integer, boolean)->void（PUBLIC 方法，不会被 ART 内联）
+            MethodDataList setBatMethods = bridge.findMethod(FindMethod.create()
+                    .matcher(MethodMatcher.create()
+                            .name("setBattery")
+                            .paramTypes(Integer.class, boolean.class)
+                            .returnType(void.class)));
+            if (setBatMethods != null && !setBatMethods.isEmpty()) {
+                MethodData chosenBat = null;
+                if (!t.watchControlViewClass.isEmpty()) {
+                    for (MethodData bm : setBatMethods) {
+                        MethodDataList callers = bm.getCallers();
+                        if (callers != null) {
+                            for (MethodData c : callers) {
+                                if (t.watchControlViewClass.equals(c.getClassName())) {
+                                    chosenBat = bm;
+                                    break;
+                                }
+                            }
+                        }
+                        if (chosenBat != null) {
+                            break;
+                        }
+                    }
+                }
+                if (chosenBat == null) {
+                    chosenBat = setBatMethods.get(0);
+                }
+                t.mlBatteryViewClass = chosenBat.getClassName();
+                t.mlSetBatteryMethod = chosenBat.getMethodName();
+            }
+
             if (t.jumpMiHealthClass.isEmpty() || t.jumpMiHealthMethod.isEmpty()) {
                 MethodDataList jumpMethods = bridge.findMethod(FindMethod.create()
                         .matcher(MethodMatcher.create()
@@ -465,6 +525,7 @@ final class MilinkDexResolver {
                     + " panelBat=" + t.panelBatteryInfoMethods.size()
                     + " del=" + t.deviceDeleteClass + "#" + t.deviceDeleteMethod
                     + " view=" + t.watchControlViewClass + "#" + t.watchClickMethod
+                    + " mlBat=" + t.mlBatteryViewClass + "#" + t.mlSetBatteryMethod
                     + " more=" + t.watchMoreBridgeMethod + "/" + t.watchMoreClickMethod
                     + " jump=" + t.jumpMiHealthClass + "#" + t.jumpMiHealthMethod
                     + " iconHelper=" + t.iconHelperClass + "#" + t.iconHelperMethod);
@@ -548,6 +609,11 @@ final class MilinkDexResolver {
         t.watchMoreClickMethod = props.getProperty("watchMoreClickMethod", "");
         t.watchMoreBridgeMethod = props.getProperty("watchMoreBridgeMethod", "");
         t.setCurStatusMethod = props.getProperty("setCurStatusMethod", "");
+        t.getBatteryChargeMethod = props.getProperty("getBatteryChargeMethod", "getMBatteryIsCharge");
+        t.setBatteryChargeMethod = props.getProperty("setBatteryChargeMethod", "setMBatteryIsCharge");
+        t.setBatteryQuantityMethod = props.getProperty("setBatteryQuantityMethod", "setMBatteryQuantity");
+        t.mlBatteryViewClass = props.getProperty("mlBatteryViewClass", "");
+        t.mlSetBatteryMethod = props.getProperty("mlSetBatteryMethod", "");
         t.jumpMiHealthClass = props.getProperty("jumpMiHealthClass", "");
         t.jumpMiHealthMethod = props.getProperty("jumpMiHealthMethod", "");
         t.iconHelperClass = props.getProperty("iconHelperClass", "");
@@ -583,6 +649,11 @@ final class MilinkDexResolver {
             props.setProperty("watchMoreClickMethod", t.watchMoreClickMethod);
             props.setProperty("watchMoreBridgeMethod", t.watchMoreBridgeMethod);
             props.setProperty("setCurStatusMethod", t.setCurStatusMethod);
+            props.setProperty("getBatteryChargeMethod", t.getBatteryChargeMethod);
+            props.setProperty("setBatteryChargeMethod", t.setBatteryChargeMethod);
+            props.setProperty("setBatteryQuantityMethod", t.setBatteryQuantityMethod);
+            props.setProperty("mlBatteryViewClass", t.mlBatteryViewClass);
+            props.setProperty("mlSetBatteryMethod", t.mlSetBatteryMethod);
             props.setProperty("jumpMiHealthClass", t.jumpMiHealthClass);
             props.setProperty("jumpMiHealthMethod", t.jumpMiHealthMethod);
             props.setProperty("iconHelperClass", t.iconHelperClass);
