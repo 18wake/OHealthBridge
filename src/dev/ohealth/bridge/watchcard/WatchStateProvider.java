@@ -26,6 +26,7 @@ public class WatchStateProvider extends ContentProvider {
     private static final String PREF = "ohealth_watch_card_state";
     private static final String KEY_MACS = "macs";
     private static final String PREFIX = "dev_";
+    private static final String CHARGE_PREFIX = "chg_";
     private static final Object LOCK = new Object();
 
     private SharedPreferences prefs;
@@ -82,6 +83,7 @@ public class WatchStateProvider extends ContentProvider {
                 String mac = WatchPolicy.normalize(arg);
                 int pct = extras == null ? -1 : extras.getInt("percent", -1);
                 String model = extras == null ? null : extras.getString("model", null);
+                int charging = extras == null ? -1 : extras.getInt("charging", -1);
                 if (mac == null || pct < 0 || pct > 100) {
                     out.putBoolean("ok", false);
                     return out;
@@ -99,8 +101,12 @@ public class WatchStateProvider extends ContentProvider {
                         safeModel = exParts[2];
                     }
                 }
-                prefs.edit().putString(PREFIX + mac,
-                        pct + ":" + System.currentTimeMillis() + ":" + safeModel).apply();
+                SharedPreferences.Editor setEd = prefs.edit().putString(PREFIX + mac,
+                        pct + ":" + System.currentTimeMillis() + ":" + safeModel);
+                if (charging == 0 || charging == 1) {
+                    setEd.putInt(CHARGE_PREFIX + mac, charging);
+                }
+                setEd.apply();
                 out.putBoolean("ok", true);
                 return out;
             }
@@ -120,6 +126,7 @@ public class WatchStateProvider extends ContentProvider {
                         String exModel = exParts.length >= 3 ? exParts[2] : "";
                         ed.putString(PREFIX + m, exParts[0] + ":0:" + exModel);
                     }
+                    ed.putInt(CHARGE_PREFIX + m, 0);
                 }
                 ed.putString("find_state", "");
                 ed.apply();
@@ -275,6 +282,7 @@ public class WatchStateProvider extends ContentProvider {
         out.putLong("ts", ts);
         out.putString("mac", hit);
         out.putString("model", model);
+        out.putBoolean("charging", prefs.getInt(CHARGE_PREFIX + hit, 0) == 1);
         out.putString("raw", raw);
         return out;
     }
