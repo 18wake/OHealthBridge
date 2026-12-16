@@ -26,11 +26,41 @@ APKSIGNER() { java -cp "$BT/lib/apksigner.jar" com.android.apksigner.ApkSignerTo
 # Windows javac/d8 读不了 /c/... 风格路径, 统一转 C:/...
 to_win() { cygpath -m "$1" 2>/dev/null || echo "$1"; }
 
-echo "== 0. check toolchain =="
+# Signing identity must match the official Release. No key generation or fallback.
+# Local configuration (never commit credentials):
+# OHEALTH_RELEASE_APK / OHEALTH_RELEASE_CERT_SHA256 (trusted Release reference)
+# OHEALTH_KEYSTORE / OHEALTH_KEY_ALIAS / OHEALTH_KS_PASS / OHEALTH_KEY_PASS
+fail() { echo "ERROR: $*" >&2; exit 1; }
+normalize_digest() { printf '%s' "$1" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]'; }
+apk_cert_digest() {
+    local report digest
+    report="$(APKSIGNER verify --print-certs "$(to_win "$1")")" || return 1
+    digest="$(printf '%s\n' "$report" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {n++; print $NF} END {if(n != 1) exit 1}')" || return 1
+    digest="$(normalize_digest "$digest")"
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s\n' "$digest"
+}
+resolve_release_digest() {
+    local reference="${OHEALTH_RELEASE_APK:-}" pinned="${OHEALTH_RELEASE_CERT_SHA256:-}"
+    local urls digest badging tmp=""
+    if [ -n "$pinned" ]; then
+        pinned="$(normalize_digest "$pinned")"
+        [[ "$pinned" =~ ^[0-9a-f]{64}$ ]] || fail "Invalid trusted Release certificate fingerprint."
+    fi
+    if [ -z "$reference" ] && [ -z "$pinned" ]; then
+        echo "== signing: resolve latest official GitHub Release ==" >&2
+        command -v powershell.exe >/dev/null || fail "Provide a trusted OHEALTH_RELEASE_APK or OHEALTH_RELEASE_CERT_SHA256."
+        urls="$(powershell.exe -NoProfile -NonInteractive -Command '$ErrorActionPreference="Stop"; $r=Invoke-RestMethod -Uri "https://api.github.com/repos/18wake/OHealthBridge/releases/latest"; $r.assets | Where-Object { $_.name -like "*.apk" } | ForEach-Object { $_.browser_download_url }' | tr -d '\r')" || fail "Cannot query official Release; ask the maintainer for a trusted reference APK or fingerprint."
+        [ -n "$urls" ] && [[ "$urls" != *
 [ -f "$AJAR" ]   || { echo "missing android.jar: $AJAR"; exit 1; }
 [ -f "$AAPT" ]   || { echo "missing aapt: $AAPT"; exit 1; }
 [ -f "$BT/lib/d8.jar" ] || { echo "missing d8.jar"; exit 1; }
 
+# Resolve signing prerequisites before spending time on compilation.
+set +x
+RELEASE_CERT="$(resolve_release_digest)" || exit 1
+resolve_signing_key
+echo "== signing: matching local certificate found (SHA-256: $RELEASE_CERT) =="
 rm -rf "$BUILD"
 mkdir -p "$BUILD/obj" "$BUILD/apistub" "$BUILD/dex" "$BUILD/unsigned" "$BUILD/meta/META-INF/xposed" "$BUILD/aidl"
 
@@ -111,17 +141,18 @@ done
 echo "== 7. zipalign =="
 "$ZIPALIGN" -f 4 "$BUILD/unsigned/base.apk" "$BUILD/unsigned/aligned.apk"
 
-echo "== 8. sign =="
-KS="$ROOT/debug.keystore"
-if [ ! -f "$KS" ]; then
-    keytool -genkeypair -keystore "$KS" -storepass android -keypass android \
-        -alias androiddebugkey -dname "CN=Android Debug,O=Android,C=US" \
-        -keyalg RSA -keysize 2048 -validity 10000
+echo "== 8. sign and verify =="
+SIGNED_APK="$BUILD/unsigned/signed.apk"
+if ! APKSIGNER sign --ks "$(to_win "$KS")" --ks-pass env:OHB_STORE_PASS --key-pass env:OHB_KEY_PASS --ks-key-alias "$KS_ALIAS" \
+    --out "$(to_win "$SIGNED_APK")" "$(to_win "$BUILD/unsigned/aligned.apk")"; then
+    unset OHB_STORE_PASS OHB_KEY_PASS
+    fail "Signing failed; ask the authorized maintainer to verify local credentials."
 fi
-APKSIGNER sign --ks "$KS" --ks-pass pass:android --ks-key-alias androiddebugkey \
-    --out "$OUT_APK" "$BUILD/unsigned/aligned.apk"
-APKSIGNER verify --print-certs "$OUT_APK" | head -2
-
+unset OHB_STORE_PASS OHB_KEY_PASS
+ACTUAL_CERT="$(apk_cert_digest "$SIGNED_APK")" || fail "Final APK signature verification failed."
+[ "$ACTUAL_CERT" = "$RELEASE_CERT" ] || fail "Final APK certificate differs from official Release."
+mv -f "$SIGNED_APK" "$OUT_APK"
 echo "== done: $OUT_APK =="
+echo "Signing certificate SHA-256: $ACTUAL_CERT"
+sha256sum "$OUT_APK"
 ls -la "$OUT_APK"
-
