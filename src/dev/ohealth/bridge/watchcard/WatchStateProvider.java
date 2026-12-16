@@ -26,6 +26,7 @@ public class WatchStateProvider extends ContentProvider {
     private static final String PREF = "ohealth_watch_card_state";
     private static final String KEY_MACS = "macs";
     private static final String PREFIX = "dev_";
+    private static final String SAMPLE_PREFIX = "sample_";
     private static final String CHARGE_PREFIX = "chg_";
     private static final Object LOCK = new Object();
 
@@ -101,13 +102,33 @@ public class WatchStateProvider extends ContentProvider {
                         safeModel = exParts[2];
                     }
                 }
-                SharedPreferences.Editor setEd = prefs.edit().putString(PREFIX + mac,
-                        pct + ":" + System.currentTimeMillis() + ":" + safeModel);
+                long now = System.currentTimeMillis();
+                SharedPreferences.Editor setEd = prefs.edit().putLong(SAMPLE_PREFIX + mac, now)
+                        .putString(PREFIX + mac, pct + ":" + now + ":" + safeModel);
                 if (charging == 0 || charging == 1) {
                     setEd.putInt(CHARGE_PREFIX + mac, charging);
                 }
                 setEd.apply();
                 out.putBoolean("ok", true);
+                return out;
+            }
+            if ("renewBattery".equals(method)) {
+                // 锁内复查最新报文，心跳只续在线时间，不能回写进程缓存的电量或充电状态。
+                Bundle current = readBattery(new Bundle(), null);
+                long now = System.currentTimeMillis();
+                long ts = current.getLong("ts", 0L);
+                long sampled = prefs.getLong(SAMPLE_PREFIX + arg, 0L);
+                int pct = current.getInt("percent", -1);
+                boolean renew = extras != null && extras.getLong("ts", -1L) == ts
+                        && WatchPolicy.canRenew(arg, current.getString("mac"), pct, ts, sampled, now);
+                if (renew) {
+                    long lease = WatchPolicy.renewalTimestamp(sampled, now);
+                    if (lease > ts) {
+                        prefs.edit().putString(PREFIX + arg, pct + ":" + lease + ":"
+                                + current.getString("model", "")).apply();
+                    }
+                }
+                out.putBoolean("ok", renew);
                 return out;
             }
             if ("markOffline".equals(method)) {

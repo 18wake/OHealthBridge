@@ -144,54 +144,15 @@ public final class HeytapBattery {
         String current = currentMac();
         WatchState.invalidateCache();
         WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(WatchState.context());
-        if (current != null) {
-            int localPct = -1;
-            long localTs = 0L;
-            int charging = -1;
-            String model = null;
-            synchronized (LAST_PCT) {
-                Integer p = LAST_PCT.get(current);
-                if (p != null) {
-                    localPct = p;
-                }
-                Long t = LAST_TS.get(current);
-                if (t != null) {
-                    localTs = t;
-                }
-                Integer chg = LAST_CHARGING.get(current);
-                if (chg != null) {
-                    charging = chg;
-                }
-                model = LAST_MODEL.get(current);
+        long now = System.currentTimeMillis();
+        if (WatchPolicy.online(current, snap.mac, snap.percent, snap.ts, now)) {
+            if (now - snap.ts >= 45000L) {
+                WatchState.renewBattery(snap);
             }
-            int pct = localPct;
-            if (current.equals(snap.mac) && snap.percent >= 0
-                    && (localPct < 0 || snap.ts > localTs)) {
-                pct = snap.percent;
-                charging = snap.charging ? 1 : 0;
-                synchronized (LAST_PCT) {
-                    LAST_PCT.put(current, pct);
-                    LAST_TS.put(current, snap.ts);
-                    LAST_CHARGING.put(current, charging);
-                }
-            }
-            if ((model == null || model.isEmpty()) && current.equals(snap.mac) && !snap.model.isEmpty()) {
-                model = snap.model;
-            }
-            long now = System.currentTimeMillis();
-            boolean needRefresh = !current.equals(snap.mac) || snap.ts <= 0L || (now - snap.ts) >= 45000L;
-            if (pct >= 0 && needRefresh && WatchState.publishBattery(current, pct, model, charging)) {
-                synchronized (LAST_PCT) {
-                    LAST_PCT.put(current, pct);
-                    LAST_TS.put(current, now);
-                }
-            }
-            if (pct >= 0 && !current.equals(sOnlineMac)) {
+            if (!current.equals(sOnlineMac)) {
                 WatchState.notifyStateChanged(null);
             }
-            if (pct >= 0) {
-                sOnlineMac = current;
-            }
+            sOnlineMac = current;
         } else {
             sOnlineMac = null;
             if (snap.ts > 0L) {

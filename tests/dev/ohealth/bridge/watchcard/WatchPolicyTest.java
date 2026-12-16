@@ -21,7 +21,7 @@ public final class WatchPolicyTest {
 
     public static void main(String[] args) {
         String id = "ohealth_watch_012345abcdef";
-        for (String operation : new String[]{"getBattery", "setBattery", "getBatteryTs", "markOffline",
+        for (String operation : new String[]{"getBattery", "setBattery", "getBatteryTs", "markOffline", "renewBattery",
                 "getFind", "setFind", "toggleFind", "claim", "dump", "ping"}) {
             check(!allows("com.heytap.health.fake", operation, id));
             check(!allows(null, operation, id));
@@ -44,7 +44,20 @@ public final class WatchPolicyTest {
         check(!allowQuerySync(true, 10000, 1000, 2000));
         check(!allowQuerySync(false, 2999, 1000, 2000));
         check(allowQuerySync(false, 3000, 1000, 2000));
-        long now = 500000L;
+        check(allows(HEALTH, "renewBattery", null) && !allows(MILINK, "renewBattery", null));
+        check(staleCard("ohealth_watch_012345abcdef", "ohealth_watch_abcdef012345"));
+        check(!staleCard(id, id) && !staleCard("native", id) && !staleCard(id, null));
+        long now = 2000000L;
+        check(renewalTimestamp(now - 90000, now) == now);
+        long lastLease = renewalTimestamp(now - SAMPLE_MAX_AGE_MS + 1, now);
+        check(online(mac, mac, 80, lastLease, now));
+        check(!online(mac, mac, 80, lastLease, now + 2));
+        check(canRenew(mac, mac, 80, now - 45000, now - 90000, now));
+        check(!canRenew(mac, mac, 80, 0, now - 90000, now));
+        check(!canRenew(mac, mac, 80, now - 45000, 0, now));
+        check(!canRenew(mac, mac, 80, now - 45000, now - SAMPLE_MAX_AGE_MS, now));
+        check(!canRenew(mac, "012345ABCDE0", 80, now - 45000, now - 90000, now));
+        check(!canRenew(mac, mac, 80, now - ONLINE_MAX_AGE_MS - 1, now - 200000, now));
         check(online(mac, mac, 0, now - ONLINE_MAX_AGE_MS, now));
         check(!online(mac, mac, 100, now - ONLINE_MAX_AGE_MS - 1, now));
         check(!online(mac, mac, 50, 0, now));

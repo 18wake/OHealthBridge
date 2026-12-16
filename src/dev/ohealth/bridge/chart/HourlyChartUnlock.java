@@ -42,7 +42,7 @@ public final class HourlyChartUnlock {
     }
 
     /** Fail closed: a missing/changed signature leaves the target app untouched. */
-    public static void install(XposedInterface framework, ClassLoader loader,
+    public static synchronized void install(XposedInterface framework, ClassLoader loader,
                                ApplicationInfo appInfo) {
         if (installed) {
             return;
@@ -87,14 +87,16 @@ public final class HourlyChartUnlock {
                 Method calorieMethod = calorie.getMethodInstance(loader);
                 requireBooleanPredicate(stepMethod);
                 requireBooleanPredicate(calorieMethod);
-                boolean stepOk = Xp.hookMethod(stepMethod, new UiOnlyHook("step", STEP_UI));
-                boolean calorieOk = Xp.hookMethod(calorieMethod, new UiOnlyHook("calorie", CALORIE_UI));
+                Activation activation = new Activation();
+                boolean stepOk = Xp.hookMethod(stepMethod, new UiOnlyHook(activation, "step", STEP_UI));
+                boolean calorieOk = Xp.hookMethod(calorieMethod, new UiOnlyHook(activation, "calorie", CALORIE_UI));
                 if (!stepOk || !calorieOk) {
                     throw new IllegalStateException("chart hook installation failed step="
                             + stepOk + " calorie=" + calorieOk);
                 }
                 Diag.record("hourly_charts", "installed; UI calls only");
                 diag("hourly chart hooks installed (UI calls only)");
+                activation.enabled = true;
                 installed = true;
             }
         } catch (Throwable error) {
@@ -129,20 +131,28 @@ public final class HourlyChartUnlock {
         }
     }
 
+    // 每轮安装独立开关，重试成功也不会激活之前只安装了一半的 Hook。
+    private static final class Activation {
+        volatile boolean enabled;
+    }
+
     /** Preserve native true results and change only known chart UI call sites. */
     private static final class UiOnlyHook extends Xp.MethodHook {
         private final String gate;
         private final String[] prefixes;
         private final Set<String> seen = new HashSet<>();
 
-        UiOnlyHook(String gate, String[] prefixes) {
+        private final Activation activation;
+
+        UiOnlyHook(Activation activation, String gate, String[] prefixes) {
+            this.activation = activation;
             this.gate = gate;
             this.prefixes = prefixes;
         }
 
         @Override
         protected Object after(XposedInterface.Chain chain, Object result) {
-            if (Boolean.TRUE.equals(result)) {
+            if (!activation.enabled || Boolean.TRUE.equals(result)) {
                 return result;
             }
             StackTraceElement[] stack = Thread.currentThread().getStackTrace();
