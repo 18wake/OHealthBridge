@@ -72,7 +72,7 @@ adb logcat -s OHealthBridge
 cd OHealthBridge && bash build.sh
 ```
 
-产物为自签名 APK，仅供自用；正式分发请自行更换签名证书。
+构建必须使用与正式 Release APK 一致的现有签名证书。脚本会从官方 Release 获取公开证书指纹并查找本地签名文件；也可通过 `OHEALTH_RELEASE_APK` 或维护者确认的 `OHEALTH_RELEASE_CERT_SHA256` 指定可信基准。若自动查找失败，通过本地环境配置 `OHEALTH_KEYSTORE`、`OHEALTH_KEY_ALIAS`、`OHEALTH_KS_PASS` 和（如需要）`OHEALTH_KEY_PASS`。缺少匹配密钥或签名验证失败时停止构建，不会自动创建新证书。签名文件与密码不得提交或上传到仓库。
 
 
 
