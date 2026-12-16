@@ -5,6 +5,15 @@ build/
 
 # 签名与日志
 debug.keystore
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.key
+*.pem
+.env
+.env.*
+/signing.local.properties
 *.log
 
 # 内部开发文档
