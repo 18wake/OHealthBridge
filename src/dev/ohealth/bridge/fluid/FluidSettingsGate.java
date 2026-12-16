@@ -34,48 +34,15 @@ final class FluidSettingsGate {
     private static final String UMS_RESULT_KEY = "result";
 
     private static volatile boolean brandListLoggedOnce;
-    private static volatile boolean appListLoggedOnce;
 
     private FluidSettingsGate() {
     }
 
     static void install(ClassLoader cl, XposedInterface xp) {
-        hookLoadData(cl, xp);
         hookSwitches(cl, xp);
-        hookTransport(cl, xp);
         hookUmsProvider(cl, xp);
-        hookNetwork(cl, xp);
-    }
-
-    private static void hookLoadData(ClassLoader cl, XposedInterface xp) {
-        try {
-            final Class<?> vm = Class.forName(
-                    "com.heytap.health.watch.notification.impl.ui.FluidViewModel", false, cl);
-            final Class<?> handle = Class.forName("androidx.lifecycle.SavedStateHandle", false, cl);
-            final Class<?> cont = Class.forName("kotlin.coroutines.Continuation", false, cl);
-
-            final Method loadData = OHealthCompat.findFirstMethod(
-                    vm, new String[]{"loadData", "s"}, handle, cont);
-            if (loadData == null) {
-                throw new NoSuchMethodException("FluidViewModel#loadData/s");
-            }
-
-            xp.hook(loadData).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    final Object uiData = FluidUiFactory.build(cl);
-                    if (uiData != null) {
-                        Xp.log(TAG, "[GATE] FluidViewModel#loadData -> injected FluidUiData");
-                        return uiData;
-                    }
-                    Xp.log(TAG, "loadData: inject failed, falling back to original");
-                    return chain.proceed();
-                }
-            });
-            Xp.log(TAG, "hooked loadData : FluidViewModel#loadData (decisive)");
-        } catch (Throwable t) {
-            Xp.log(TAG, "SKIP FluidViewModel#loadData: " + t.getClass().getSimpleName());
-        }
+        StartActivityGuard.install(cl, xp);
+        InAppFluidDetailPage.installHooks(cl, xp);
     }
 
     private static void hookSwitches(ClassLoader cl, XposedInterface xp) {
@@ -117,7 +84,46 @@ final class FluidSettingsGate {
                 Xp.log(TAG, "SKIP putInt: " + t.getClass().getSimpleName());
             }
         } catch (Throwable t) {
-            Xp.log(TAG, "SKIP AppSettings$Secure: " + t.getClass().getSimpleName());
+            Xp.log(TAG, "SKIP AppSettings$Secure: " + t.getClass().getSimpleName() + ", trying uh1.d");
+            try {
+                final Class<?> obfSecure = Class.forName("uh1.d", false, cl);
+                final Method getInt = obfSecure.getDeclaredMethod(
+                        "a", ContentResolver.class, String.class, int.class);
+                getInt.setAccessible(true);
+                xp.hook(getInt).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        final Object key = chain.getArg(1);
+                        if (key instanceof String && SWITCH_KEYS.contains(key)) {
+                            Xp.log(TAG, "[GATE] uh1.d.a(" + key + ") -> 1");
+                            return 1;
+                        }
+                        return chain.proceed();
+                    }
+                });
+                Xp.log(TAG, "hooked switch get : uh1.d#a");
+            } catch (Throwable t2) {
+                Xp.log(TAG, "SKIP uh1.d#a: " + t2.getClass().getSimpleName());
+            }
+        }
+
+        try {
+            final Method sysGetInt = android.provider.Settings.Secure.class.getDeclaredMethod(
+                    "getInt", ContentResolver.class, String.class, int.class);
+            sysGetInt.setAccessible(true);
+            xp.hook(sysGetInt).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    final Object key = chain.getArg(1);
+                    if (key instanceof String && SWITCH_KEYS.contains(key)) {
+                        return 1;
+                    }
+                    return chain.proceed();
+                }
+            });
+            Xp.log(TAG, "hooked switch get : Settings$Secure#getInt");
+        } catch (Throwable t) {
+            Xp.log(TAG, "SKIP Settings$Secure#getInt: " + t.getClass().getSimpleName());
         }
 
         try {
@@ -136,57 +142,6 @@ final class FluidSettingsGate {
         } catch (Throwable t) {
             Xp.log(TAG, "SKIP FluidViewModel#getMainSwitch: " + t.getClass().getSimpleName());
         }
-    }
-
-    private static void hookTransport(ClassLoader cl, XposedInterface xp) {
-        try {
-            final Class<?> apis = Class.forName(
-                    "com.heytap.health.watch.notification.NotificationTransportApis", false, cl);
-            final Class<?> callback = Class.forName(
-                    "com.heytap.health.watch.notification.INotificationBundleCallback", false, cl);
-
-            final Method getFluidSupportApps = apis.getDeclaredMethod("getFluidSupportApps", callback);
-            getFluidSupportApps.setAccessible(true);
-
-            xp.hook(getFluidSupportApps).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) {
-                    final Object cb = chain.getArg(0);
-                    final Bundle reply = new Bundle();
-                    reply.putString("key_fluid_app_list_json", FakeData.fluidAppListJson(cl));
-
-                    if (!appListLoggedOnce) {
-                        appListLoggedOnce = true;
-                        Xp.log(TAG, "[GATE] getFluidSupportApps -> injecting fake support-app list");
-                    }
-                    deliver(cb, reply);
-                    return null;
-                }
-            });
-            Xp.log(TAG, "hooked transport : NotificationTransportApis#getFluidSupportApps");
-        } catch (Throwable t) {
-            Xp.log(TAG, "SKIP getFluidSupportApps: " + t.getClass().getSimpleName());
-        }
-    }
-
-    private static void deliver(Object callback, Bundle bundle) {
-        if (callback == null) {
-            Xp.log(TAG, "deliver: callback is null");
-            return;
-        }
-        for (Class<?> c = callback.getClass(); c != null; c = c.getSuperclass()) {
-            try {
-                final Method m = c.getDeclaredMethod("onResult", Bundle.class);
-                m.setAccessible(true);
-                m.invoke(callback, bundle);
-                return;
-            } catch (NoSuchMethodException ignored) {
-            } catch (Throwable t) {
-                Xp.log(TAG, "deliver onResult failed: " + t);
-                return;
-            }
-        }
-        Xp.log(TAG, "deliver: onResult(Bundle) not found on " + callback.getClass().getName());
     }
 
     private static void hookUmsProvider(ClassLoader cl, XposedInterface xp) {
@@ -225,24 +180,6 @@ final class FluidSettingsGate {
             Xp.log(TAG, "hooked provider  : ContentResolver#call (ums.settings)");
         } catch (Throwable t) {
             Xp.log(TAG, "SKIP ContentResolver#call: " + t.getClass().getSimpleName());
-        }
-    }
-
-    private static void hookNetwork(ClassLoader cl, XposedInterface xp) {
-        try {
-            final Class<?> util = Class.forName("com.heytap.health.base.network.NetworkUtil", false, cl);
-            final Method isNetworkEnable = util.getDeclaredMethod("isNetworkEnable");
-            isNetworkEnable.setAccessible(true);
-            xp.hook(isNetworkEnable).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) {
-                    Xp.log(TAG, "[GATE] NetworkUtil#isNetworkEnable -> true");
-                    return Boolean.TRUE;
-                }
-            });
-            Xp.log(TAG, "hooked network   : NetworkUtil#isNetworkEnable");
-        } catch (Throwable t) {
-            Xp.log(TAG, "SKIP NetworkUtil#isNetworkEnable: " + t.getClass().getSimpleName());
         }
     }
 }

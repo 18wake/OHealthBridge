@@ -45,6 +45,9 @@ public final class FluidGates {
             sInstalled = true;
         }
         hookGates(cl, xp);
+        // 按应用开关的手表出口门控装在真正发卡的进程（:transport），所有进程都装以保证覆盖；
+        // 主进程额外装一份也无害（设置页 UI 只写 filesDir 标记文件，不调用 doInject）。
+        InAppFluidDetailPage.installWatchSendGate(cl, xp);
         if (isMainProcess) {
             FluidSettingsGate.install(cl, xp);
             CrashGuard.install(cl, xp);
@@ -93,9 +96,8 @@ public final class FluidGates {
                 "isSupportFeatureFromUms",
                 "android.content.Context", "java.lang.String", "java.lang.String");
 
-        // 3) 对外暴露的流体云支持查询
-        hookBool(cl, xp, "com.oplus.seedling.sdk.SeedlingSdk",
-                "isSupportFluidCloud", "android.content.Context");
+        // 3) 对外暴露的流体云支持查询（FluidViewModel#loadData 内需返回 false 以跳过 Pantanal Content SDK 查询）
+        hookSeedlingFluidCloud(cl, xp);
         hookBool(cl, xp, "com.oplus.pantanal.seedling.util.SeedlingTool",
                 "isSupportFluidCloud", "android.content.Context");
 
@@ -305,6 +307,39 @@ public final class FluidGates {
         } catch (Throwable t) {
             logSoft("hookSupportFlag", cls + "#init / supportFluid", t);
         }
+    }
+
+    private static void hookSeedlingFluidCloud(ClassLoader cl, XposedInterface xp) {
+        final String className = "com.oplus.seedling.sdk.SeedlingSdk";
+        final String methodName = "isSupportFluidCloud";
+        final Method m = findMethod(cl, className, methodName, "android.content.Context");
+        if (m == null || m.getReturnType() != boolean.class) {
+            return;
+        }
+        xp.hook(m).intercept(new XposedInterface.Hooker() {
+            @Override
+            public Object intercept(XposedInterface.Chain chain) {
+                final StackTraceElement[] stack = Thread.currentThread().getStackTrace();
+                for (StackTraceElement frame : stack) {
+                    if (frame.getClassName().startsWith(
+                            "com.heytap.health.watch.notification.impl.ui.FluidViewModel")) {
+                        logOnce(className + "#" + methodName + "#FluidViewModel",
+                                "[GATE] SeedlingSdk#isSupportFluidCloud -> false (FluidViewModel skip pantanal sdk)");
+                        return Boolean.FALSE;
+                    }
+                }
+                String original;
+                try {
+                    original = String.valueOf(chain.proceed());
+                } catch (Throwable t) {
+                    original = "threw:" + t.getClass().getSimpleName();
+                }
+                logOnce(className + "#" + methodName,
+                        "[GATE] " + className + "#" + methodName + " -> true (original=" + original + ")");
+                return Boolean.TRUE;
+            }
+        });
+        Xp.log(TAG, "hooked bool  : " + className + "#" + methodName + " -> stack-conditional");
     }
 
     private static void hookBool(ClassLoader cl, XposedInterface xp, String className,
