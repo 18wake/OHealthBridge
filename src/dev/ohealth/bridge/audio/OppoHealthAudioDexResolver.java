@@ -1,5 +1,6 @@
 package dev.ohealth.bridge.audio;
 
+import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.pm.ApplicationInfo;
 import android.util.Log;
@@ -19,7 +20,7 @@ import io.github.libxposed.api.XposedModule;
 
 final class OppoHealthAudioDexResolver {
 
-    private static final String SCHEMA_VERSION = "1";
+    private static final String SCHEMA_VERSION = "2";
     private static final String CACHE_FILE_NAME = "ohealth_bridge_audio_dexkit.properties";
     private static final String TELECOM_PACKAGE = "com.heytap.health.telecom";
 
@@ -129,7 +130,14 @@ final class OppoHealthAudioDexResolver {
                         MethodMatcher.create()
                                 .declaredClass(targets.supportClass)
                                 .returnType(boolean.class)
-                                .paramTypes(ContextWrapper.class, String.class, String.class));
+                                .paramTypes(Context.class, String.class, String.class));
+                if (supportMeta == null) {
+                    supportMeta = findUniqueMethod(bridge,
+                            MethodMatcher.create()
+                                    .declaredClass(targets.supportClass)
+                                    .returnType(boolean.class)
+                                    .paramTypes(ContextWrapper.class, String.class, String.class));
+                }
                 if (supportMeta != null) {
                     targets.supportMetaMethod = supportMeta.getMethodName();
                 }

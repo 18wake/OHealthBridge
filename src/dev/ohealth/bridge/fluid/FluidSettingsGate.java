@@ -54,10 +54,21 @@ final class FluidSettingsGate {
             final Class<?> handle = Class.forName("androidx.lifecycle.SavedStateHandle", false, cl);
             final Class<?> cont = Class.forName("kotlin.coroutines.Continuation", false, cl);
 
-            final Method loadData = OHealthCompat.findFirstMethod(
-                    vm, new String[]{"loadData", "s"}, handle, cont);
+            Method loadData = OHealthCompat.findFirstMethod(
+                    vm, new String[]{"loadData", "r", "s"}, handle, cont);
             if (loadData == null) {
-                throw new NoSuchMethodException("FluidViewModel#loadData/s");
+                for (Method m : vm.getDeclaredMethods()) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length == 2 && pts[0] == handle && pts[1] == cont
+                            && m.getReturnType() == Object.class) {
+                        m.setAccessible(true);
+                        loadData = m;
+                        break;
+                    }
+                }
+            }
+            if (loadData == null) {
+                throw new NoSuchMethodException("FluidViewModel#loadData/r/s");
             }
 
             xp.hook(loadData).intercept(new XposedInterface.Hooker() {

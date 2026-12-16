@@ -13,6 +13,7 @@ import java.lang.reflect.Modifier;
 import java.security.MessageDigest;
 import java.util.Map;
 
+import dev.ohealth.bridge.CoreDexResolver;
 import dev.ohealth.bridge.Targets;
 import dev.ohealth.bridge.Xp;
 
@@ -75,6 +76,14 @@ final class OHealthCompat {
     }
 
     static Method resolveConvertFluidNew(ClassLoader cl) {
+        final CoreDexResolver.Targets dex = Targets.coreDex();
+        if (dex != null && !dex.fluidConvertClass.isEmpty() && !dex.fluidConvertMethod.isEmpty()) {
+            final Class<?> dexCls = findFirstClass(cl, dex.fluidConvertClass);
+            if (dexCls != null) {
+                Method m = converter(dexCls, dex.fluidConvertMethod);
+                if (m != null) return m;
+            }
+        }
         final Class<?> conv = findFirstClass(cl, CONVERTER_WORKER_CLASSES);
         if (conv != null) {
             Method known = converter(conv, "convertFluidNew");

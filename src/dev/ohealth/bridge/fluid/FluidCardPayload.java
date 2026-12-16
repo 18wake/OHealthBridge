@@ -5,9 +5,15 @@
 package dev.ohealth.bridge.fluid;
 
 import android.os.Bundle;
+import android.os.Parcelable;
 
+import java.lang.reflect.Constructor;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+import dev.ohealth.bridge.Xp;
 
 final class FluidCardPayload {
     static final String NOTIFY_LEVEL_KEY = "ohealth_bridge_focus_notify_level";
@@ -89,6 +95,7 @@ final class FluidCardPayload {
             fluidData.putInt("key_process_transit_cur_index", tp.curIndex);
             fluidData.putBoolean("key_process_transit_is_current", tp.isCurrent);
             fluidData.putBoolean("key_process_transit_is_transfer_line", tp.isTransferLine);
+            putTransitProcessBean(fluidData, tp);
         }
 
         // 7) 震动档位 & 展开页保活标记：
@@ -194,6 +201,40 @@ final class FluidCardPayload {
             return sb.toString();
         } catch (Throwable t) {
             return "";
+        }
+    }
+
+    private static void putTransitProcessBean(Bundle fluidData, FluidTemplateSpec.TransitProcessSpec tp) {
+        if (tp == null || tp.nodeNames == null || tp.nodeNames.length == 0) {
+            return;
+        }
+        try {
+            final Class<?> processCls = Xp.findClass(
+                    "com.heytap.health.watch.notification.impl.fluid.TransitProcessBean");
+            final Class<?> nodeCls = Xp.findClass(
+                    "com.heytap.health.watch.notification.impl.fluid.TransitNodeBean");
+            final Constructor<?> nodeCtor = nodeCls.getConstructor(
+                    String.class, int.class, int.class, int.class, boolean.class, List.class);
+            final Constructor<?> processCtor = processCls.getConstructor(
+                    boolean.class, boolean.class, List.class, List.class);
+            final List<Object> nodes = new ArrayList<>(tp.nodeNames.length);
+            for (int i = 0; i < tp.nodeNames.length; i++) {
+                final String name = tp.nodeNames[i] == null ? "" : tp.nodeNames[i];
+                final int color = (tp.nodeColors != null && i < tp.nodeColors.length)
+                        ? tp.nodeColors[i] : 0;
+                final int nodeType = (tp.nodeTypes != null && i < tp.nodeTypes.length)
+                        ? tp.nodeTypes[i] : 0;
+                final boolean isTerminal = (tp.nodeTransfers != null && i < tp.nodeTransfers.length)
+                        ? tp.nodeTransfers[i] : (i == tp.nodeNames.length - 1);
+                nodes.add(nodeCtor.newInstance(
+                        name, color, color, nodeType, isTerminal, Collections.emptyList()));
+            }
+            final Object bean = processCtor.newInstance(
+                    tp.isCurrent, tp.isTransferLine, nodes, Collections.emptyList());
+            if (bean instanceof Parcelable) {
+                fluidData.putParcelable("key_process_transit", (Parcelable) bean);
+            }
+        } catch (Throwable ignored) {
         }
     }
 }

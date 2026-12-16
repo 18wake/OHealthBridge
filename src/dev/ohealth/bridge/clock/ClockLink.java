@@ -119,9 +119,9 @@ public final class ClockLink {
             return found;
         }
 
-        // ---- 新版 (6.10+): manager.f INSTANCE + kotlin.Lazy 字段 ----
+        // ---- 新版 (6.10+): ClockLinkManager (DexKit / manager.f) INSTANCE + kotlin.Lazy 字段 ----
         try {
-            Class<?> f = Xp.findClass(NEW_CLM);
+            Class<?> f = dev.ohealth.bridge.Targets.clockLinkManagerClass();
             Object inst = Xp.getStaticObjectField(f, "INSTANCE");
             if (inst != null) {
                 for (Field fl : f.getDeclaredFields()) {
@@ -144,9 +144,9 @@ public final class ClockLink {
             Diag.record("clocklink", "strategy5 failed: " + t);
         }
 
-        // ---- 新版兜底: 直接实例化 manager.d ----
+        // ---- 新版兜底: 直接实例化 AlarmDataController (DexKit / manager.d) ----
         try {
-            Object ctrl = Xp.newInstance(Xp.findClass(NEW_ADC));
+            Object ctrl = Xp.newInstance(dev.ohealth.bridge.Targets.alarmControllerClass());
             if (ctrl != null) {
                 Diag.record("clocklink", "strategy6 ok(direct new)");
                 return ctrl;

@@ -170,6 +170,7 @@ public class HookEntry extends XposedModule {
             }
             Xp.setAppClassLoader(cl);
             Config.reload();
+            Targets.init(this, appInfo);
         Diag.record("module_version", MODULE_VERSION);
             Diag.record("target_gen", Targets.isNewGen() ? "NEW(6.10+)" : "OLD(6.7-6.9)");
             Diag.record("package_loaded", pkg + " phase=" + phase
@@ -211,7 +212,7 @@ public class HookEntry extends XposedModule {
             installUiGateHooks();
             // v2.14: DND 类一律延迟到 Application.onCreate 之后安装, 早期绝不触碰
             // DoNotDisturbManager / DoNotDisturbRepository (见 hookAppAnchor / onAppReady)
-            boolean hasAlarmSettingsPage = Targets.gen() == Targets.GEN_611
+            boolean hasAlarmSettingsPage = Targets.isNewGen()
                     && "xiaomi".equalsIgnoreCase(Build.MANUFACTURER);
             if (hasAlarmSettingsPage || Config.isAlarmSyncEnabled()) {
                 installAlarmHooks();
@@ -543,8 +544,15 @@ public class HookEntry extends XposedModule {
     };
 
     private static boolean isHandshakeCaller(String systemUtilsClass) {
-        String expected = Targets.gen() == Targets.GEN_611 ? "tt.c" : "mt.c";
-        return expected.equals(directCallerOf(systemUtilsClass));
+        String caller = directCallerOf(systemUtilsClass);
+        String resolvedHs = Targets.handshakeClassName();
+        if (resolvedHs != null && !resolvedHs.isEmpty() && resolvedHs.equals(caller)) {
+            return true;
+        }
+        if ("tt.c".equals(caller) || "mt.c".equals(caller)) {
+            return true;
+        }
+        return false;
     }
 
     private void installUiGateHooks() {
@@ -602,7 +610,8 @@ public class HookEntry extends XposedModule {
         } catch (Throwable tOld) {
             try {
                 final String suName = Targets.systemUtilsClass().getName();
-                boolean ok = Xp.hookMethod(Targets.systemUtilsClass(), "g", new Class<?>[0],
+                final String romMethod = Targets.sysRomVersionMethodName();
+                boolean ok = Xp.hookMethod(Targets.systemUtilsClass(), romMethod, new Class<?>[0],
                         new Xp.MethodHook() {
                             @Override
                             protected Object after(XposedInterface.Chain chain, Object result) {
@@ -617,7 +626,7 @@ public class HookEntry extends XposedModule {
                                 return result;
                             }
                         });
-                Diag.record("hook_coloros_ver", ok ? "installed(new v.g)" : "FAILED(new)");
+                Diag.record("hook_coloros_ver", ok ? "installed(new " + romMethod + ")" : "FAILED(new)");
             } catch (Throwable tNew) {
                 Diag.record("hook_coloros_ver", "FAILED: " + tNew);
             }
@@ -645,7 +654,9 @@ public class HookEntry extends XposedModule {
                 Diag.record("hook_linkage_rom", ok ? "installed" : "FAILED");
             } else {
                 final String suName = su.getName();
-                boolean okO = Xp.hookMethod(su, "o", new Class<?>[0],
+                final String linkageMethod = Targets.sysLinkageRomMethodName();
+                final String oplusMethod = Targets.sysOplusRomMethodName();
+                boolean okO = Xp.hookMethod(su, linkageMethod, new Class<?>[0],
                         new Xp.MethodHook() {
                             @Override
                             protected Object after(XposedInterface.Chain chain, Object result) {
@@ -659,7 +670,7 @@ public class HookEntry extends XposedModule {
                                 return result;
                             }
                         });
-                boolean okR = Xp.hookMethod(su, "r", new Class<?>[0],
+                boolean okR = Xp.hookMethod(su, oplusMethod, new Class<?>[0],
                         new Xp.MethodHook() {
                             @Override
                             protected Object after(XposedInterface.Chain chain, Object result) {
@@ -670,7 +681,8 @@ public class HookEntry extends XposedModule {
                                         ? Boolean.TRUE : result;
                             }
                         });
-                Diag.record("hook_linkage_rom", (okO && okR) ? "installed(new v.o+v.r)"
+                Diag.record("hook_linkage_rom", (okO && okR)
+                        ? "installed(new " + linkageMethod + "+" + oplusMethod + ")"
                         : "PARTIAL(new " + okO + okR + ")");
                 ok = okO && okR;
             }
@@ -710,7 +722,9 @@ public class HookEntry extends XposedModule {
                     new Xp.MethodHook() {
                         @Override
                         protected Object before(XposedInterface.Chain chain) {
-                            boolean enable = Boolean.TRUE.equals(chain.getArg(0));
+                            boolean enable = chain.getArgs().size() >= 2
+                                    ? Boolean.TRUE.equals(chain.getArg(1))
+                                    : Boolean.TRUE.equals(chain.getArg(0));
                             return DndBridge.setDnd(enable) ? null : Xp.MethodHook.PROCEED;
                         }
                     });

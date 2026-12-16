@@ -9,6 +9,9 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
@@ -18,6 +21,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import dev.ohealth.bridge.CoreDexResolver;
+import dev.ohealth.bridge.Targets;
 import dev.ohealth.bridge.Xp;
 
 /**
@@ -143,14 +148,23 @@ final class FluidUiFactory {
 
     private static Object[] parseBrandArray(ClassLoader cl) throws Exception {
         final Class<?> brandItemCls = Class.forName(BRAND_ITEM, false, cl);
-        final Class<?> gsonUtilCls = Class.forName(GSON_UTIL, false, cl);
+        final Constructor<?> ctor = brandItemCls.getDeclaredConstructor(
+                boolean.class, String.class, int.class, String.class, String.class, String.class);
+        ctor.setAccessible(true);
 
-        final Method fromJson = gsonUtilCls.getDeclaredMethod(
-                "fromJson", String.class, java.lang.reflect.Type.class);
-        fromJson.setAccessible(true);
-
-        final Class<?> arrayType = Array.newInstance(brandItemCls, 0).getClass();
-        return (Object[]) fromJson.invoke(null, FakeData.brandListJson(cl), arrayType);
+        final JSONArray arr = new JSONArray(FakeData.brandListJson(cl));
+        final Object[] out = (Object[]) Array.newInstance(brandItemCls, arr.length());
+        for (int i = 0; i < arr.length(); i++) {
+            final JSONObject o = arr.getJSONObject(i);
+            out[i] = ctor.newInstance(
+                    Boolean.valueOf(o.optBoolean("systemApp", false)),
+                    o.optString("brandCode", ""),
+                    Integer.valueOf(o.optInt("brandSwitch", 1)),
+                    o.optString("brandName", ""),
+                    o.optString("brandIcon", ""),
+                    o.optString("hostPkgName", ""));
+        }
+        return out;
     }
 
     @SuppressWarnings("unchecked")
@@ -184,9 +198,7 @@ final class FluidUiFactory {
 
     private static Boolean[] resolveDeviceFlags(ClassLoader cl) {
         try {
-            final Class<?> dm = Class.forName(
-                    "com.heytap.health.devicemanager.client.DMHeytap", false, cl);
-            final Object managerApi = dm.getField("managerApi").get(null);
+            final Object managerApi = Targets.managerApi();
             if (managerApi == null) {
                 return null;
             }
@@ -251,7 +263,10 @@ final class FluidUiFactory {
     private static Object buildInstalledItem(ClassLoader cl, Object brand,
                                              String appName, Object appInfo) {
         try {
-            final Class<?> itemCls = Class.forName(INSTALLED_ITEM, false, cl);
+            final CoreDexResolver.Targets dex = Targets.coreDex();
+            final String clsName = (dex != null && !dex.fluidInstalledItemClass.isEmpty())
+                    ? dex.fluidInstalledItemClass : INSTALLED_ITEM;
+            final Class<?> itemCls = Class.forName(clsName, false, cl);
             final Class<?> brandCls = Class.forName(BRAND_ITEM, false, cl);
             final Class<?> appInfoCls = Class.forName(FLUID_APP_INFO, false, cl);
 
@@ -270,9 +285,18 @@ final class FluidUiFactory {
 
     private static Object buildUiData(ClassLoader cl, ArrayList<Object> installed,
                                       ArrayList<Object> moreApps) throws Exception {
-        final Class<?> uiDataCls = Class.forName(FLUID_UI_DATA, false, cl);
-        final Constructor<?> ctor = uiDataCls.getDeclaredConstructor(
-                int.class, List.class, ArrayList.class, boolean.class);
+        final CoreDexResolver.Targets dex = Targets.coreDex();
+        final String clsName = (dex != null && !dex.fluidUiDataClass.isEmpty())
+                ? dex.fluidUiDataClass : FLUID_UI_DATA;
+        final Class<?> uiDataCls = Class.forName(clsName, false, cl);
+        Constructor<?> ctor;
+        try {
+            ctor = uiDataCls.getDeclaredConstructor(
+                    int.class, ArrayList.class, ArrayList.class, boolean.class);
+        } catch (NoSuchMethodException ignored) {
+            ctor = uiDataCls.getDeclaredConstructor(
+                    int.class, List.class, ArrayList.class, boolean.class);
+        }
         ctor.setAccessible(true);
         return ctor.newInstance(0, installed, moreApps, Boolean.TRUE);
     }

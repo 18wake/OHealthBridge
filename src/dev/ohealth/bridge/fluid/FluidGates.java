@@ -18,6 +18,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import dev.ohealth.bridge.Config;
+import dev.ohealth.bridge.CoreDexResolver;
+import dev.ohealth.bridge.Targets;
 import dev.ohealth.bridge.Xp;
 import dev.ohealth.bridge.util.Diag;
 import io.github.libxposed.api.XposedInterface;
@@ -105,16 +107,41 @@ public final class FluidGates {
         hookBool(cl, xp, base, "isSupportSecondFluid");
         hookInt(cl, xp, base, "isDeviceSupportFluid", 1);
 
-        // 4b) 能力判定：6.11.10+ R8 混淆路径
-        hookBool(cl, xp, "zs.h1", "n3");
-        hookBool(cl, xp, "com.heytap.health.watch.notification.t0", "H1");
-        hookInt(cl, xp, "com.heytap.health.watch.notification.t0", "q", 1);
+        // 4b) 能力判定：DexKit 动态定位 (6.11.10 / 6.13.2+ R8 混淆路径)
+        CoreDexResolver.Targets dex = Targets.coreDex();
+        if (dex != null && !dex.fluidSupportClass.isEmpty() && !dex.fluidSupportMethod.isEmpty()) {
+            hookBool(cl, xp, dex.fluidSupportClass, dex.fluidSupportMethod);
+        } else {
+            hookBool(cl, xp, "zs.h1", "n3");
+        }
+        if (dex != null && !dex.fluidSecondSupportClass.isEmpty() && !dex.fluidSecondSupportMethod.isEmpty()) {
+            hookBool(cl, xp, dex.fluidSecondSupportClass, dex.fluidSecondSupportMethod);
+        } else {
+            hookBool(cl, xp, "com.heytap.health.watch.notification.t0", "H1");
+        }
+        if (dex != null && !dex.fluidDeviceSupportClass.isEmpty() && !dex.fluidDeviceSupportMethod.isEmpty()) {
+            hookInt(cl, xp, dex.fluidDeviceSupportClass, dex.fluidDeviceSupportMethod, 1);
+        } else {
+            hookInt(cl, xp, "com.heytap.health.watch.notification.t0", "q", 1);
+        }
 
-        // 4c) 禁用 compat 降级闸门（isNewPbFieldCompat / 6.11.10 zs.f1#o3）
-        hookFalse(cl, xp, "zs.f1", "o3");
+        // 4c) 禁用 compat 降级闸门（isNewPbFieldCompat / op.g1#o3 / zs.f1#o3）
+        if (dex != null && !dex.fluidCompatClass.isEmpty() && !dex.fluidCompatMethod.isEmpty()) {
+            hookFalse(cl, xp, dex.fluidCompatClass, dex.fluidCompatMethod);
+        } else {
+            hookFalse(cl, xp, "zs.f1", "o3");
+        }
         hookFalse(cl, xp, base, "isNewPbFieldCompat");
         hookFalse(cl, xp, "com.heytap.health.watch.notification.impl.ability.NotificationAbility$Info",
                 "isNewPbFieldCompat");
+
+        // 4d) 禁用 travel / game fluid 能力闸门（external.a#a 在 op.g1#r3/q3 为 false 时直接丢弃出行/游戏流体云）
+        if (dex != null && !dex.fluidTravelSupportClass.isEmpty() && !dex.fluidTravelSupportMethod.isEmpty()) {
+            hookBool(cl, xp, dex.fluidTravelSupportClass, dex.fluidTravelSupportMethod);
+        }
+        if (dex != null && !dex.fluidGameSupportClass.isEmpty() && !dex.fluidGameSupportMethod.isEmpty()) {
+            hookBool(cl, xp, dex.fluidGameSupportClass, dex.fluidGameSupportMethod);
+        }
 
         // 5) 具体实现类
         final String[] impls = {
