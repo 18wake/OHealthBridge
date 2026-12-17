@@ -34,6 +34,9 @@ OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 Hy
   - 对高德地图非超级岛部分适配
 - **手表媒体控制黑名单解除**
   - 使得 B 站等应用可以在手表控制播放、切换、暂停
+- **入睡自动鼾声监测（实验）**
+  - 默认关闭；手表开启睡眠模式或上报入睡状态时自动启动 OPPO 健康手机鼾声监测，退出睡眠模式时自动停止，独立于手机勿扰同步
+  - 在 LSPosed 作用域额外勾选「系统框架（`system` / `android`）」并重启后可实现后台静默直启，无需拉起页面；未勾选时自动回退为前台桥接启动
 ## 安装
 
 1. 安装 APK，在 LSPosed 中启用模块并勾选「OPPO 健康」
@@ -108,6 +111,7 @@ cd OHealthBridge && bash build.sh
 - [@edgeofendlessworld](https://github.com/edgeofendlessworld)（酷安@无尽世界的尽头）—— [OHealth Fluid Unlock](https://github.com/edgeofendlessworld/ohealth-fluid-unlock)（多应用流体云的补全）、[MiCamOppoWatchBridge](https://github.com/edgeofendlessworld/MiCamOppoWatchBridge)（手表相机）、[OppoHealthNoMusicBlacklist](https://github.com/edgeofendlessworld/OppoHealthNoMusicBlacklist)（音乐控制兼容）
 - **酷安@无心者眠**（`WatchBridge`）—— 取餐码三态流体云（含 `D19` WebP 商品大图分片与防去重）及小米融合设备中心手表卡（电量同步与查找手表）
 - **酷安@uncon**（[@YumeSemi](https://github.com/YumeSemi)）—— 步数与消耗 24 小时分时柱状图恢复（[PR #13](https://github.com/18wake/OHealthBridge/pull/13)）
+- [@V0idream](https://github.com/V0idream) —— [AutoSnoreOnSleep](https://github.com/V0idream/AutoSnoreOnSleep)（入睡自动启动手机鼾声监测思路与实现参考）
 
 第三方依赖：[DexKit](https://github.com/LuckyPray/DexKit)（LGPL-3.0）、[FlatBuffers](https://github.com/google/flatbuffers)（Apache-2.0）。
 

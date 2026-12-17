@@ -37,6 +37,7 @@ public class Config {
     public static final String AUDIO_PREFER_PHONE_KEY = "audio_prefer_phone";
     public static final String WATCH_CARD_KEY = "watch_card";
     public static final String HOURLY_CHARTS_KEY = "hourly_charts";
+    public static final String AUTO_SNORE_KEY = "auto_snore_on_sleep";
 
     public final boolean enabled;
     public final boolean dndSync;
@@ -51,6 +52,8 @@ public class Config {
     public final boolean watchCard;
     /** 仅放行图表 UI 调用点的分时图，默认关闭 */
     public final boolean hourlyCharts;
+    /** 手表开启睡眠模式后自动启动手机鼾声监测，默认关闭 */
+    public final boolean autoSnoreOnSleep;
     /** true: 只按 notification.category==alarm 识别, 不校验包名(最通用) */
     public final boolean anyPackage;
     /** 勿扰写权限未授予时, 用 root 执行 cmd notification set_dnd 兜底 */
@@ -71,7 +74,7 @@ public class Config {
                    boolean fluidSync, boolean cameraSync,
                    boolean batteryReminder, boolean musicControl, String batteryGeneration,
                    boolean audioBridge, boolean audioPreferPhone, boolean watchCard,
-                   boolean hourlyCharts) {
+                   boolean hourlyCharts, boolean autoSnoreOnSleep) {
         this.enabled = enabled;
         this.dndSync = dnd;
         this.alarmSync = alarm;
@@ -84,6 +87,7 @@ public class Config {
         this.audioPreferPhone = audioPreferPhone;
         this.watchCard = watchCard;
         this.hourlyCharts = hourlyCharts;
+        this.autoSnoreOnSleep = autoSnoreOnSleep;
         this.anyPackage = anyPkg;
         this.rootFallback = root;
         this.strictRinging = strict;
@@ -167,6 +171,7 @@ public class Config {
         boolean cameraSync = true, batteryReminder = true, musicControl = true,
                 audioBridge = true, audioPreferPhone = true, watchCard = true;
         boolean hourlyCharts = false;
+        boolean autoSnoreOnSleep = false;
         String batteryGeneration = "0";
         String mode = "auto", pkgs = DEFAULT_CLOCK_PKGS;
 
@@ -194,6 +199,7 @@ public class Config {
                 audioPreferPhone = audioBridge && parseBool(xml, AUDIO_PREFER_PHONE_KEY, true);
                 watchCard = parseBool(xml, WATCH_CARD_KEY, true);
                 hourlyCharts = parseBool(xml, HOURLY_CHARTS_KEY, false);
+                autoSnoreOnSleep = parseBool(xml, AUTO_SNORE_KEY, false);
                 anyPkg = parseBool(xml, "any_package", anyPkg);
                 root = parseBool(xml, "root_fallback", root);
                 strict = parseBool(xml, "strict_ringing", strict);
@@ -207,7 +213,7 @@ public class Config {
         return new Config(enabled, dnd, alarm, anyPkg, root, strict, dndAllProc,
                 mode, parsePkgs(pkgs), fluidSync, cameraSync,
                 batteryReminder, musicControl, batteryGeneration, audioBridge, audioPreferPhone, watchCard,
-                hourlyCharts);
+                hourlyCharts, autoSnoreOnSleep);
     }
 
     static boolean readFluidSync(String xml, boolean amapDefault) {

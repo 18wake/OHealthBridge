@@ -32,7 +32,7 @@ import io.github.libxposed.api.XposedModule;
 public final class CoreDexResolver {
 
     private static final String TAG = "OHealthBridge.DexKit";
-    private static final String SCHEMA_VERSION = "3";
+    private static final String SCHEMA_VERSION = "6";
     private static final String CACHE_FILE_NAME = "ohealth_bridge_core_dexkit.properties";
 
     private static final String DND_PROTO_CLS = "com.heytap.health.protocol.dnd.DNDProto$DoNotDisturb";
@@ -90,6 +90,14 @@ public final class CoreDexResolver {
         public String fluidTransceiverClass = "";
         public String fluidUiDataClass = "";
         public String fluidInstalledItemClass = "";
+
+        public String sleepModeManagerClass = "";
+        public String sleepModeMergeMethod = "";
+        public String sleepStateProcessorClass = "";
+        public String sleepProtoBuilderClass = "";
+        public String sleepProtoBuilderMethod = "";
+        public String sleepLinkageZenClass = "";
+        public String sleepLinkageZenMethod = "";
     }
 
     static synchronized Targets resolve(XposedModule module, ApplicationInfo appInfo) {
@@ -516,6 +524,75 @@ public final class CoreDexResolver {
                 t.fluidUiDataClass = uiDataList.get(0).getName();
             }
 
+            // 9. 手表睡眠模式联动（SleepModeManager#mergeSleepSetting）
+            MethodMatcher sleepMergeMatcher = MethodMatcher.create()
+                    .paramTypes("com.heytap.databaseengine.model.SleepModelSettings")
+                    .returnType(void.class)
+                    .usingStrings("SleepModeManager", "mergeSleepSetting appSetting:")
+                    .addInvoke(MethodMatcher.create()
+                            .declaredClass("com.heytap.databaseengine.model.SleepModelSettings")
+                            .name("isStartNow"));
+            MethodData sleepMergeMd = null;
+            MethodDataList sleepList = bridge.findMethod(FindMethod.create()
+                    .searchPackages("com.heytap.device.sleep")
+                    .matcher(sleepMergeMatcher));
+            if (sleepList != null && !sleepList.isEmpty()) {
+                sleepMergeMd = sleepList.get(0);
+            }
+            if (sleepMergeMd == null) {
+                sleepMergeMd = findFirstMethod(bridge, sleepMergeMatcher);
+            }
+            if (sleepMergeMd == null) {
+                sleepMergeMd = findFirstMethod(bridge, MethodMatcher.create()
+                        .paramTypes("com.heytap.databaseengine.model.SleepModelSettings")
+                        .returnType(void.class)
+                        .usingStrings("SleepModeManager", "Linkage phone zen mode, enable=")
+                        .addInvoke(MethodMatcher.create()
+                                .declaredClass("com.heytap.databaseengine.model.SleepModelSettings")
+                                .name("isStartNow")));
+            }
+            if (sleepMergeMd != null) {
+                t.sleepModeManagerClass = sleepMergeMd.getClassName();
+                t.sleepModeMergeMethod = sleepMergeMd.getMethodName();
+            }
+
+            MethodData sleepStateMd = findFirstMethod(bridge, MethodMatcher.create()
+                    .name("onMessageReceived")
+                    .paramCount(2)
+                    .usingStrings("Device sleep state changed, state=", "action_broadcast_device_fall_asleep")
+                    .addInvoke(MethodMatcher.create()
+                            .declaredClass("com.heytap.health.protocol.fitness.FitnessProto$SleepStateChangeNotify")
+                            .name("parseFrom")));
+            if (sleepStateMd != null) {
+                t.sleepStateProcessorClass = sleepStateMd.getClassName();
+            }
+
+            MethodData sleepBuilderMd = findFirstMethod(bridge, MethodMatcher.create()
+                    .paramTypes("com.heytap.databaseengine.model.SleepModelSettings", "int")
+                    .returnType(MSG_EVENT_CLS)
+                    .addInvoke(MethodMatcher.create()
+                            .declaredClass("com.heytap.health.protocol.fitness.FitnessProto$SleepModelSetting$Builder")
+                            .name("setStateSync")));
+            if (sleepBuilderMd != null) {
+                t.sleepProtoBuilderClass = sleepBuilderMd.getClassName();
+                t.sleepProtoBuilderMethod = sleepBuilderMd.getMethodName();
+            }
+
+            MethodData sleepZenMd = findFirstMethod(bridge, MethodMatcher.create()
+                    .paramTypes(int.class, boolean.class)
+                    .returnType(void.class)
+                    .usingStrings("SleepModeManager", "Sleep mode linkage phone zen mode，isOpen="));
+            if (sleepZenMd == null) {
+                sleepZenMd = findFirstMethod(bridge, MethodMatcher.create()
+                        .paramTypes(int.class, boolean.class)
+                        .returnType(void.class)
+                        .addUsingString("Sleep mode linkage phone zen mode"));
+            }
+            if (sleepZenMd != null) {
+                t.sleepLinkageZenClass = sleepZenMd.getClassName();
+                t.sleepLinkageZenMethod = sleepZenMd.getMethodName();
+            }
+
             long cost = System.currentTimeMillis() - startMs;
             Xp.log(TAG, "CoreDexKit resolved in " + cost + "ms:"
                     + " dm=" + t.dmHolderClass
@@ -538,7 +615,11 @@ public final class CoreDexResolver {
                     + ",travel=" + t.fluidTravelSupportClass + "#" + t.fluidTravelSupportMethod
                     + ",game=" + t.fluidGameSupportClass + "#" + t.fluidGameSupportMethod
                     + ",trans=" + t.fluidTransceiverClass
-                    + ",ui=" + t.fluidUiDataClass + "/" + t.fluidInstalledItemClass + ")");
+                    + ",ui=" + t.fluidUiDataClass + "/" + t.fluidInstalledItemClass + ")"
+                    + " sleep=(" + t.sleepModeManagerClass + "#" + t.sleepModeMergeMethod
+                    + ",state=" + t.sleepStateProcessorClass
+                    + ",bld=" + t.sleepProtoBuilderClass + "#" + t.sleepProtoBuilderMethod
+                    + ",zen=" + t.sleepLinkageZenClass + "#" + t.sleepLinkageZenMethod + ")");
         } catch (Throwable err) {
             Xp.log(TAG, "CoreDexKit scan error", err);
         }
@@ -619,6 +700,13 @@ public final class CoreDexResolver {
         t.fluidTransceiverClass = props.getProperty("fluidTransceiverClass", "");
         t.fluidUiDataClass = props.getProperty("fluidUiDataClass", "");
         t.fluidInstalledItemClass = props.getProperty("fluidInstalledItemClass", "");
+        t.sleepModeManagerClass = props.getProperty("sleepModeManagerClass", "");
+        t.sleepModeMergeMethod = props.getProperty("sleepModeMergeMethod", "");
+        t.sleepStateProcessorClass = props.getProperty("sleepStateProcessorClass", "");
+        t.sleepProtoBuilderClass = props.getProperty("sleepProtoBuilderClass", "");
+        t.sleepProtoBuilderMethod = props.getProperty("sleepProtoBuilderMethod", "");
+        t.sleepLinkageZenClass = props.getProperty("sleepLinkageZenClass", "");
+        t.sleepLinkageZenMethod = props.getProperty("sleepLinkageZenMethod", "");
         return t;
     }
 
@@ -670,6 +758,13 @@ public final class CoreDexResolver {
             props.setProperty("fluidTransceiverClass", t.fluidTransceiverClass);
             props.setProperty("fluidUiDataClass", t.fluidUiDataClass);
             props.setProperty("fluidInstalledItemClass", t.fluidInstalledItemClass);
+            props.setProperty("sleepModeManagerClass", t.sleepModeManagerClass);
+            props.setProperty("sleepModeMergeMethod", t.sleepModeMergeMethod);
+            props.setProperty("sleepStateProcessorClass", t.sleepStateProcessorClass);
+            props.setProperty("sleepProtoBuilderClass", t.sleepProtoBuilderClass);
+            props.setProperty("sleepProtoBuilderMethod", t.sleepProtoBuilderMethod);
+            props.setProperty("sleepLinkageZenClass", t.sleepLinkageZenClass);
+            props.setProperty("sleepLinkageZenMethod", t.sleepLinkageZenMethod);
             try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
                 props.store(fos, "OHealthBridge Core DexKit Cache");
             }

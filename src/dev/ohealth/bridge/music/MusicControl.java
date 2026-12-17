@@ -1,12 +1,24 @@
 package dev.ohealth.bridge.music;
 
+import android.content.ComponentName;
+import android.media.MediaDescription;
 import android.media.MediaMetadata;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
 import android.text.TextUtils;
+import android.view.KeyEvent;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 import dev.ohealth.bridge.Xp;
 import io.github.libxposed.api.XposedInterface;
@@ -14,6 +26,12 @@ import io.github.libxposed.api.XposedInterface;
 /** OPPO 健康 6.11.10 音乐控制兼容。 */
 public final class MusicControl {
     private static final String TAG = "OHealthBridge.Music";
+    private static final Map<MediaSessionManager.OnActiveSessionsChangedListener,
+            MediaSessionManager.OnActiveSessionsChangedListener> LISTENER_WRAPPERS =
+            Collections.synchronizedMap(
+                    new WeakHashMap<MediaSessionManager.OnActiveSessionsChangedListener,
+                            MediaSessionManager.OnActiveSessionsChangedListener>());
+    private static final Set<String> LOGGED_GHOST_PKGS = ConcurrentHashMap.newKeySet();
 
     private MusicControl() {
     }
@@ -21,6 +39,7 @@ public final class MusicControl {
 
     public static void install(XposedInterface framework, ClassLoader loader,
                                android.content.pm.ApplicationInfo appInfo) {
+        installMediaSessionFilter(framework);
         try {
             try {
                 System.load(framework.getModuleApplicationInfo().nativeLibraryDir + "/libdexkit.so");
@@ -84,19 +103,29 @@ public final class MusicControl {
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
                         Object[] args = chain.getArgs().toArray();
                         MediaMetadata metadata = (MediaMetadata) args[0];
-                        String title = metadata == null ? null
+                        String rawTitle = metadata == null ? null
                                 : metadata.getString(MediaMetadata.METADATA_KEY_TITLE);
-                        if (TextUtils.isEmpty(title) || title.trim().isEmpty()) {
+                        String rawArtist = metadata == null ? null
+                                : metadata.getString(MediaMetadata.METADATA_KEY_ARTIST);
+                        if (isBlank(rawTitle) || isBlank(rawArtist)) {
                             String app = (String) args[2];
                             String pkg = (String) args[1];
-                            String fallback = !TextUtils.isEmpty(app) ? app
-                                    : (!TextUtils.isEmpty(pkg) ? pkg : "未知媒体");
+                            String resolvedTitle = !isBlank(rawTitle) ? rawTitle : extractTitle(metadata);
+                            if (isBlank(resolvedTitle)) {
+                                resolvedTitle = !isBlank(app) ? app
+                                        : (!isBlank(pkg) ? pkg : "未知媒体");
+                            }
+                            String resolvedArtist = !isBlank(rawArtist) ? rawArtist : extractArtist(metadata);
+                            if (isBlank(resolvedArtist)) {
+                                resolvedArtist = " ";
+                            }
                             MediaMetadata.Builder builder = metadata == null
                                     ? new MediaMetadata.Builder() : new MediaMetadata.Builder(metadata);
-                            builder.putString(MediaMetadata.METADATA_KEY_TITLE, fallback);
-                            if (metadata == null || TextUtils.isEmpty(
-                                    metadata.getString(MediaMetadata.METADATA_KEY_ARTIST))) {
-                                builder.putString(MediaMetadata.METADATA_KEY_ARTIST, " ");
+                            if (isBlank(rawTitle)) {
+                                builder.putString(MediaMetadata.METADATA_KEY_TITLE, resolvedTitle);
+                            }
+                            if (isBlank(rawArtist)) {
+                                builder.putString(MediaMetadata.METADATA_KEY_ARTIST, resolvedArtist);
                             }
                             args[0] = builder.build();
                         }
@@ -107,6 +136,253 @@ public final class MusicControl {
             }
         } catch (Throwable error) {
             Xp.log(TAG, "music hooks unavailable", error);
+        }
+    }
+
+    private static void installMediaSessionFilter(XposedInterface framework) {
+        try {
+            Method getActive = MediaSessionManager.class.getDeclaredMethod(
+                    "getActiveSessions", ComponentName.class);
+            framework.hook(getActive).intercept(new XposedInterface.Hooker() {
+                @Override
+                @SuppressWarnings("unchecked")
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    Object result = chain.proceed();
+                    if (result instanceof List) {
+                        return filterGhostSessions((List<MediaController>) result);
+                    }
+                    return result;
+                }
+            });
+
+            for (Method m : MediaSessionManager.class.getDeclaredMethods()) {
+                String name = m.getName();
+                Class<?>[] params = m.getParameterTypes();
+                if ("addOnActiveSessionsChangedListener".equals(name)
+                        && params.length >= 1
+                        && params[0] == MediaSessionManager.OnActiveSessionsChangedListener.class) {
+                    framework.hook(m).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            Object[] args = chain.getArgs().toArray();
+                            if (args.length > 0
+                                    && args[0] instanceof MediaSessionManager.OnActiveSessionsChangedListener) {
+                                args[0] = wrapListener(
+                                        (MediaSessionManager.OnActiveSessionsChangedListener) args[0]);
+                                return chain.proceed(args);
+                            }
+                            return chain.proceed();
+                        }
+                    });
+                } else if ("removeOnActiveSessionsChangedListener".equals(name)
+                        && params.length == 1
+                        && params[0] == MediaSessionManager.OnActiveSessionsChangedListener.class) {
+                    framework.hook(m).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            Object[] args = chain.getArgs().toArray();
+                            if (args.length > 0
+                                    && args[0] instanceof MediaSessionManager.OnActiveSessionsChangedListener) {
+                                MediaSessionManager.OnActiveSessionsChangedListener orig =
+                                        (MediaSessionManager.OnActiveSessionsChangedListener) args[0];
+                                MediaSessionManager.OnActiveSessionsChangedListener wrapper;
+                                synchronized (LISTENER_WRAPPERS) {
+                                    wrapper = LISTENER_WRAPPERS.remove(orig);
+                                }
+                                if (wrapper != null) {
+                                    args[0] = wrapper;
+                                    return chain.proceed(args);
+                                }
+                            }
+                            return chain.proceed();
+                        }
+                    });
+                }
+            }
+            Method dispatchBtn = MediaController.class.getDeclaredMethod(
+                    "dispatchMediaButtonEvent", KeyEvent.class);
+            framework.hook(dispatchBtn).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    Object self = chain.getThisObject();
+                    Object arg0 = chain.getArg(0);
+                    if (self instanceof MediaController && arg0 instanceof KeyEvent) {
+                        Boolean handled = tryDispatchViaTransportControls(
+                                (MediaController) self, (KeyEvent) arg0);
+                        if (handled != null) {
+                            return handled;
+                        }
+                    }
+                    return chain.proceed();
+                }
+            });
+            Xp.log(TAG, "media session ghost filter and transport fallback installed");
+        } catch (Throwable error) {
+            Xp.log(TAG, "media session ghost filter failed", error);
+        }
+    }
+
+    private static MediaSessionManager.OnActiveSessionsChangedListener wrapListener(
+            final MediaSessionManager.OnActiveSessionsChangedListener orig) {
+        synchronized (LISTENER_WRAPPERS) {
+            MediaSessionManager.OnActiveSessionsChangedListener existing =
+                    LISTENER_WRAPPERS.get(orig);
+            if (existing != null) {
+                return existing;
+            }
+            MediaSessionManager.OnActiveSessionsChangedListener wrapper =
+                    new MediaSessionManager.OnActiveSessionsChangedListener() {
+                        @Override
+                        public void onActiveSessionsChanged(List<MediaController> controllers) {
+                            orig.onActiveSessionsChanged(filterGhostSessions(controllers));
+                        }
+                    };
+            LISTENER_WRAPPERS.put(orig, wrapper);
+            return wrapper;
+        }
+    }
+
+    private static boolean isGhostController(MediaController c) {
+        return c != null
+                && c.getPlaybackState() == null
+                && c.getMetadata() == null
+                && (c.getFlags() & 3L) == 0L;
+    }
+
+    private static List<MediaController> filterGhostSessions(List<MediaController> controllers) {
+        if (controllers == null || controllers.isEmpty()) {
+            return controllers;
+        }
+        List<MediaController> filtered = new ArrayList<MediaController>(controllers.size());
+        for (int i = 0; i < controllers.size(); i++) {
+            MediaController c = controllers.get(i);
+            if (isGhostController(c)) {
+                String pkg = c.getPackageName();
+                if (pkg != null && LOGGED_GHOST_PKGS.add(pkg)) {
+                    Xp.log(TAG, "filtered ghost MediaSession pkg=" + pkg);
+                }
+                continue;
+            }
+            filtered.add(c);
+        }
+        return filtered.size() == controllers.size() ? controllers : filtered;
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.trim().isEmpty();
+    }
+
+    private static String extractTitle(MediaMetadata metadata) {
+        if (metadata == null) {
+            return null;
+        }
+        String t = metadata.getString(MediaMetadata.METADATA_KEY_TITLE);
+        if (!isBlank(t)) {
+            return t;
+        }
+        t = metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE);
+        if (!isBlank(t)) {
+            return t;
+        }
+        MediaDescription desc = metadata.getDescription();
+        CharSequence cs = desc == null ? null : desc.getTitle();
+        return cs == null ? null : cs.toString();
+    }
+
+    private static String extractArtist(MediaMetadata metadata) {
+        if (metadata == null) {
+            return null;
+        }
+        String a = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST);
+        if (!isBlank(a)) {
+            return a;
+        }
+        a = metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE);
+        if (!isBlank(a)) {
+            return a;
+        }
+        a = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
+        if (!isBlank(a)) {
+            return a;
+        }
+        a = metadata.getString(MediaMetadata.METADATA_KEY_AUTHOR);
+        if (!isBlank(a)) {
+            return a;
+        }
+        MediaDescription desc = metadata.getDescription();
+        CharSequence cs = desc == null ? null : desc.getSubtitle();
+        return cs == null ? null : cs.toString();
+    }
+
+    private static Boolean tryDispatchViaTransportControls(MediaController controller, KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        if (keyCode != KeyEvent.KEYCODE_MEDIA_PLAY
+                && keyCode != KeyEvent.KEYCODE_MEDIA_PAUSE
+                && keyCode != KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                && keyCode != KeyEvent.KEYCODE_MEDIA_NEXT
+                && keyCode != KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+            return null;
+        }
+        PlaybackState state = controller.getPlaybackState();
+        MediaController.TransportControls tc = controller.getTransportControls();
+        if (state == null || tc == null) {
+            return null;
+        }
+        long actions = state.getActions();
+        boolean supported = false;
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_MEDIA_NEXT:
+                supported = (actions & PlaybackState.ACTION_SKIP_TO_NEXT) != 0L;
+                break;
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+                supported = (actions & PlaybackState.ACTION_SKIP_TO_PREVIOUS) != 0L;
+                break;
+            case KeyEvent.KEYCODE_MEDIA_PLAY:
+                supported = (actions & (PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PLAY_PAUSE)) != 0L;
+                break;
+            case KeyEvent.KEYCODE_MEDIA_PAUSE:
+                supported = (actions & (PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE)) != 0L;
+                break;
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+                supported = (actions & (PlaybackState.ACTION_PLAY_PAUSE
+                        | PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE)) != 0L;
+                break;
+            default:
+                break;
+        }
+        if (!supported) {
+            return null;
+        }
+        int action = event.getAction();
+        if (action == KeyEvent.ACTION_UP) {
+            return Boolean.TRUE;
+        }
+        if (action != KeyEvent.ACTION_DOWN) {
+            return null;
+        }
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_MEDIA_NEXT:
+                tc.skipToNext();
+                return Boolean.TRUE;
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+                tc.skipToPrevious();
+                return Boolean.TRUE;
+            case KeyEvent.KEYCODE_MEDIA_PLAY:
+                tc.play();
+                return Boolean.TRUE;
+            case KeyEvent.KEYCODE_MEDIA_PAUSE:
+                tc.pause();
+                return Boolean.TRUE;
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+                int pbState = state.getState();
+                if (pbState == PlaybackState.STATE_PLAYING || pbState == PlaybackState.STATE_BUFFERING) {
+                    tc.pause();
+                } else {
+                    tc.play();
+                }
+                return Boolean.TRUE;
+            default:
+                return null;
         }
     }
 
