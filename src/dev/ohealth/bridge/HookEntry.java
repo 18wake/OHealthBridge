@@ -31,6 +31,7 @@ import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam;
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
+import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 
 /**
  * OHealthBridge 入口(libxposed API 101/102)。
@@ -41,7 +42,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.94.2";
+    public static final String MODULE_VERSION = "2.95.0";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -59,6 +60,11 @@ public class HookEntry extends XposedModule {
         dev.ohealth.bridge.ui.CameraSettings.attach(this);
         Xp.log(TAG, "onModuleLoaded process=" + sProcessName
                 + " framework=" + getFrameworkName() + " api=" + getApiVersion());
+    }
+
+    @Override
+    public void onSystemServerStarting(SystemServerStartingParam param) {
+        dev.ohealth.bridge.sleep.SystemServerSnoreHook.install(this, param.getClassLoader());
     }
 
     @Override
@@ -207,6 +213,9 @@ public class HookEntry extends XposedModule {
             }
             if (Config.get().hourlyCharts && TARGET_PKG.equals(sProcessName)) {
                 dev.ohealth.bridge.chart.HourlyChartUnlock.install(this, cl, appInfo);
+            }
+            if (Config.get().autoSnoreOnSleep) {
+                dev.ohealth.bridge.sleep.AutoSnoreOnSleep.install(this, cl, sProcessName);
             }
             Diag.record("audio_bridge_enabled", String.valueOf(Config.get().audioBridge));
             installUiGateHooks();

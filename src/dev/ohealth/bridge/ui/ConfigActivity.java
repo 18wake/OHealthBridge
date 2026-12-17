@@ -202,6 +202,8 @@ public class ConfigActivity extends Activity {
         final boolean[] vWatchCard = {draftValues.getBoolean(Config.WATCH_CARD_KEY, uiPrefs.getBoolean(Config.WATCH_CARD_KEY, true))};
         final boolean[] vHourlyCharts = {draftValues.getBoolean(Config.HOURLY_CHARTS_KEY,
                 uiPrefs.getBoolean(Config.HOURLY_CHARTS_KEY, false))};
+        final boolean[] vAutoSnore = {draftValues.getBoolean(Config.AUTO_SNORE_KEY,
+                uiPrefs.getBoolean(Config.AUTO_SNORE_KEY, false))};
         cardFn.addView(homeSwitchRow("◌", "多应用流体云", "同步高德、百度及其他应用的实时信息",
                 vFocus[0], new Miuix.SwitchRowListener() {
                     public void onChanged(boolean checked) {
@@ -273,6 +275,15 @@ public class ConfigActivity extends Activity {
                     public void onChanged(boolean checked) {
                         vHourlyCharts[0] = checked;
                         draftValues.putBoolean(Config.HOURLY_CHARTS_KEY, checked);
+                    }
+                }));
+        Miuix.addDivider(this, cardFn);
+        cardFn.addView(homeSwitchRow("☾", "入睡自动鼾声监测（实验）",
+                "手表开启睡眠模式时自动启动手机鼾声监测（需授予后台弹出界面、锁屏显示和麦克风权限；默认关闭）",
+                vAutoSnore[0], new Miuix.SwitchRowListener() {
+                    public void onChanged(boolean checked) {
+                        vAutoSnore[0] = checked;
+                        draftValues.putBoolean(Config.AUTO_SNORE_KEY, checked);
                     }
                 }));
 
@@ -494,7 +505,7 @@ public class ConfigActivity extends Activity {
                 saveConfigToHealth(vEnabled[0], vDnd[0], alarmSwitch.isChecked(),
                         vAny[0], vRoot[0], editPkgs.getText().toString().trim(), vFocus[0],
                         vCamera[0], vBattery[0], vMusic[0], vAudioBridge[0], vAudioPreferPhone[0],
-                        vWatchCard[0], vHourlyCharts[0]);
+                        vWatchCard[0], vHourlyCharts[0], vAutoSnore[0]);
             }
         });
         if (savedInstanceState != null && savedInstanceState.getBoolean("settingsPage", false)) {
@@ -601,7 +612,7 @@ public class ConfigActivity extends Activity {
                                     boolean anyPkg, boolean root, String pkgs, boolean fluidSync,
                                     boolean camera, boolean battery, boolean music,
                                     boolean audioBridge, boolean audioPreferPhone,
-                                    boolean watchCard, boolean hourlyCharts) {
+                                    boolean watchCard, boolean hourlyCharts, boolean autoSnore) {
         boolean updateAlarm = alarmEdited;
         int revision = ++alarmEditRevision;
         // 目标 prefs XML（SharedPreferences 格式）
@@ -621,6 +632,7 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"").append(Config.AUDIO_PREFER_PHONE_KEY).append("\" value=\"").append(audioBridge && audioPreferPhone).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.WATCH_CARD_KEY).append("\" value=\"").append(watchCard).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.HOURLY_CHARTS_KEY).append("\" value=\"").append(hourlyCharts).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.AUTO_SNORE_KEY).append("\" value=\"").append(autoSnore).append("\" />\n");
         x.append("    <boolean name=\"any_package\" value=\"").append(anyPkg).append("\" />\n");
         x.append("    <boolean name=\"root_fallback\" value=\"").append(root).append("\" />\n");
         x.append("    <string name=\"brand_mode\">auto</string>\n");
@@ -766,6 +778,7 @@ public class ConfigActivity extends Activity {
                         .putBoolean(Config.AUDIO_PREFER_PHONE_KEY, audioPreferPhone)
                         .putBoolean(Config.WATCH_CARD_KEY, watchCard)
                         .putBoolean(Config.HOURLY_CHARTS_KEY, hourlyCharts)
+                        .putBoolean(Config.AUTO_SNORE_KEY, autoSnore)
                         .putBoolean("any_package", anyPkg).putBoolean("root_fallback", root)
                         .putString("clock_pkgs", pkgs).apply();
                 clearModuleCache();
