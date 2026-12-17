@@ -88,6 +88,7 @@ public final class MilinkWatchCard {
     private static final WeakHashMap<Object, Long> sRingingTs = new WeakHashMap<>();
     private static volatile long sLastClickHandledTs = 0L;
     private static final WeakHashMap<Object, String> sActiveWatchViews = new WeakHashMap<>();
+    private static volatile Class<?> sBatteryInfoClass;
     private static final WeakHashMap<View, String> sActiveBatteryViews = new WeakHashMap<>();
     private static volatile boolean sForcingNormal;
     private static volatile boolean sBatteryCharging;
@@ -328,8 +329,9 @@ public final class MilinkWatchCard {
         sBatteryCharging = snap.charging;
 
         final String cardId = WatchPolicy.CARD_PREFIX + normMac.toLowerCase(Locale.US);
+        boolean switched = !cardId.equals(sLastCardId);
         sLastCardId = cardId;
-        if (prevCharging != sBatteryCharging) {
+        if (switched || prevCharging != sBatteryCharging) {
             refreshWatchViewsCharging(cardId);
         }
         final String watchTitle = !snap.model.isEmpty() ? snap.model : "OPPO Watch";
@@ -338,10 +340,25 @@ public final class MilinkWatchCard {
 
         List<Map<String, String>> rows = readHealthRows(resolver);
         Map<String, String> ours = null;
+        boolean removed = false;
         for (Map<String, String> r : rows) {
-            if (cardId.equals(r.get("id"))) {
+            String id = r.get("id");
+            if (cardId.equals(id)) {
                 ours = r;
-                break;
+            } else if (WatchPolicy.staleCard(id, cardId)) {
+                try {
+                    removed |= resolver.delete(Uri.withAppendedPath(DEVICE_URI, id), null, null) > 0;
+                } catch (Throwable t) {
+                    Log.w(TAG, "remove old watch card failed", t);
+                }
+            }
+        }
+        if (removed) {
+            try {
+                resolver.notifyChange(HEALTH_URI, null);
+                resolver.notifyChange(DEVICE_URI, null);
+            } catch (Throwable t) {
+                Log.w(TAG, "notify watch removal failed", t);
             }
         }
         if (ours != null && watchTitle.equals(ours.get("title"))
@@ -837,31 +854,30 @@ public final class MilinkWatchCard {
                     if (Boolean.TRUE.equals(sRedirectMoreToOHealth.get())) {
                         return chain.proceed();
                     }
+                    Object inst = null;
+                    boolean ours = false;
                     try {
-                        Object inst = chain.getArg(0);
-                        if (inst != null && viewCls.isInstance(inst)) {
-                            String id = readViewDeviceId(inst, infoCls);
-                            boolean ours = id != null && isOurId(id);
-                            Xp.log(TAG, "WatchCard moreClick id=" + id + " ours=" + ours
-                                    + " jumpHooked=" + jumpHooked);
-                            if (ours) {
-                                if (jumpHooked) {
-                                    sRedirectMoreToOHealth.set(Boolean.TRUE);
-                                    try {
-                                        return chain.proceed();
-                                    } finally {
-                                        sRedirectMoreToOHealth.remove();
-                                    }
-                                } else {
-                                    launchOHealth(((View) inst).getContext());
-                                    return null;
-                                }
-                            }
-                        }
+                        inst = chain.getArg(0);
+                        ours = inst != null && viewCls.isInstance(inst)
+                                && isOurId(readViewDeviceId(inst, infoCls));
                     } catch (Throwable t) {
                         Xp.log(TAG, "WatchCard moreClick error: " + t.getMessage());
                     }
-                    return chain.proceed();
+                    if (!ours) return chain.proceed();
+                    if (!jumpHooked) {
+                        try {
+                            launchOHealth(((View) inst).getContext());
+                        } catch (Throwable t) {
+                            Xp.log(TAG, "WatchCard moreClick context unavailable", t);
+                        }
+                        return null;
+                    }
+                    sRedirectMoreToOHealth.set(Boolean.TRUE);
+                    try {
+                        return chain.proceed();
+                    } finally {
+                        sRedirectMoreToOHealth.remove();
+                    }
                 }
             };
 
@@ -918,38 +934,42 @@ public final class MilinkWatchCard {
                     : Class.forName(sTargets.deviceInfoClass, false, sLoader);
             Method setBatM = mlCls.getDeclaredMethod(sTargets.mlSetBatteryMethod, Integer.class, boolean.class);
             setBatM.setAccessible(true);
+            sBatteryInfoClass = infoCls;
             sMlSetBattery = setBatM;
 
             module.hook(setBatM).intercept(new XposedInterface.Hooker() {
                 @Override
                 public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    Object[] override = null;
                     try {
                         Object self = chain.getThisObject();
                         if (self instanceof View) {
                             View bv = (View) self;
                             String id = findOurParentCardId(bv, infoCls);
-                            if (id != null && isOurId(id)) {
-                                synchronized (sActiveBatteryViews) {
-                                    sActiveBatteryViews.put(bv, id);
-                                }
+                            synchronized (sActiveBatteryViews) {
+                                if (id == null) sActiveBatteryViews.remove(bv);
+                                else sActiveBatteryViews.put(bv, id);
+                            }
+                            Boolean charging = null;
+                            if (id != null && sLastSyncMs == 0L) {
+                                // UI 首次绑定可能早于 init 同步。仅使用本卡有效快照，不改全局状态。
                                 WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(bv.getContext());
-                                if (snap.ts > 0L) {
-                                    sBatteryCharging = snap.charging;
+                                if (WatchPolicy.matchesOnlineCard(id, snap.mac, snap.percent, snap.ts,
+                                        System.currentTimeMillis())) {
+                                    charging = snap.charging;
                                 }
-                                Object arg0 = chain.getArgs().size() > 0 ? chain.getArg(0) : null;
-                                Object arg1 = chain.getArgs().size() > 1 ? chain.getArg(1) : null;
-                                boolean origCharge = Boolean.TRUE.equals(arg1);
-                                boolean targetCharge = sBatteryCharging;
-                                if (origCharge != targetCharge) {
-                                    Xp.log(TAG, "WatchCard MLBatteryView.setBattery id=" + id
-                                            + " pct=" + arg0 + " orig=" + origCharge + " forced=" + targetCharge);
-                                    return chain.proceed(new Object[]{arg0, Boolean.valueOf(targetCharge)});
-                                }
+                            }
+                            if (sLastSyncMs != 0L) {
+                                charging = sOnline && id != null && id.equals(sLastCardId)
+                                        ? Boolean.valueOf(sBatteryCharging) : null;
+                            }
+                            if (charging != null && !charging.equals(chain.getArg(1))) {
+                                override = new Object[]{chain.getArg(0), charging};
                             }
                         }
                     } catch (Throwable ignored) {
                     }
-                    return chain.proceed();
+                    return override == null ? chain.proceed() : chain.proceed(override);
                 }
             });
         } catch (Throwable t) {
@@ -990,8 +1010,7 @@ public final class MilinkWatchCard {
             for (Map.Entry<View, String> e : sActiveBatteryViews.entrySet()) {
                 View key = e.getKey();
                 String vId = e.getValue();
-                if (key != null && ((vId != null && isOurId(vId))
-                        || (targetId != null && targetId.equalsIgnoreCase(vId)))) {
+                if (key != null && targetId.equals(vId)) {
                     views.add(key);
                 }
             }
@@ -1006,6 +1025,10 @@ public final class MilinkWatchCard {
                         return;
                     }
                     try {
+                        if (!sOnline || !targetId.equals(sLastCardId)
+                                || !targetId.equals(findOurParentCardId(v, sBatteryInfoClass))
+                                || chargingArg.booleanValue() != sBatteryCharging
+                                || !pctArg.toString().equals(sBatteryText)) return;
                         sMlSetBattery.invoke(v, pctArg, chargingArg);
                     } catch (Throwable ignored) {
                     }

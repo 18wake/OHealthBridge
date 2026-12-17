@@ -24,6 +24,7 @@ final class WatchPolicy {
             case "getBatteryTs":
                 return true;
             case "setBattery":
+            case "renewBattery":
             case "markOffline":
             case "getFind":
                 return health;
@@ -47,13 +48,28 @@ final class WatchPolicy {
         return id != null && CARD_ID.matcher(id).matches();
     }
 
+    static boolean staleCard(String id, String active) {
+        return ownsCard(active) && ownsCard(id) && !active.equals(id);
+    }
+
+    // 连接仍在时允许从进程休眠中恢复。明确断开的记录 (ts=0) 必须等新报文。
+    static boolean canRenew(String current, String mac, int percent, long ts, long now) {
+        return current != null && current.equals(mac) && percent >= 0 && percent <= 100
+                && ts > 0 && ts <= now + 5000L;
+    }
+
+    static boolean matchesOnlineCard(String id, String mac, int percent, long ts, long now) {
+        String normalized = normalize(mac);
+        return online(normalized, mac, percent, ts, now)
+                && (CARD_PREFIX + normalized.toLowerCase(Locale.US)).equals(id);
+    }
+
     static boolean allowQuerySync(boolean readingHealth, long now, long lastSync, long interval) {
         return !readingHealth && (lastSync == 0L || now - lastSync >= interval);
     }
 
     static boolean online(String currentMac, String sampleMac, int percent, long ts, long now) {
-        return currentMac != null && currentMac.equals(sampleMac) && percent >= 0 && percent <= 100
-                && ts > 0 && ts <= now + 5000L && ts >= now - ONLINE_MAX_AGE_MS;
+        return canRenew(currentMac, sampleMac, percent, ts, now) && ts >= now - ONLINE_MAX_AGE_MS;
     }
 
     static boolean canClaimFind(String arg, long current, String state, long claimed) {
