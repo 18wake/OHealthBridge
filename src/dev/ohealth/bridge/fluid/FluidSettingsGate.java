@@ -45,6 +45,8 @@ final class FluidSettingsGate {
         hookTransport(cl, xp);
         hookUmsProvider(cl, xp);
         hookNetwork(cl, xp);
+        StartActivityGuard.install(cl, xp);
+        InAppFluidDetailPage.installHooks(cl, xp);
     }
 
     private static void hookLoadData(ClassLoader cl, XposedInterface xp) {
@@ -128,7 +130,48 @@ final class FluidSettingsGate {
                 Xp.log(TAG, "SKIP putInt: " + t.getClass().getSimpleName());
             }
         } catch (Throwable t) {
-            Xp.log(TAG, "SKIP AppSettings$Secure: " + t.getClass().getSimpleName());
+            Xp.log(TAG, "SKIP AppSettings$Secure: " + t.getClass().getSimpleName() + ", trying uh1.d");
+            try {
+                final Class<?> obfSecure = Class.forName("uh1.d", false, cl);
+                final Method getInt = obfSecure.getDeclaredMethod(
+                        "a", ContentResolver.class, String.class, int.class);
+                if (getInt.getReturnType() == int.class) {
+                    getInt.setAccessible(true);
+                    xp.hook(getInt).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            final Object key = chain.getArg(1);
+                            if (key instanceof String && SWITCH_KEYS.contains(key)) {
+                                Xp.log(TAG, "[GATE] uh1.d.a(" + key + ") -> 1");
+                                return 1;
+                            }
+                            return chain.proceed();
+                        }
+                    });
+                    Xp.log(TAG, "hooked switch get : uh1.d#a");
+                }
+            } catch (Throwable t2) {
+                Xp.log(TAG, "SKIP uh1.d#a: " + t2.getClass().getSimpleName());
+            }
+        }
+
+        try {
+            final Method sysGetInt = android.provider.Settings.Secure.class.getDeclaredMethod(
+                    "getInt", ContentResolver.class, String.class, int.class);
+            sysGetInt.setAccessible(true);
+            xp.hook(sysGetInt).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    final Object key = chain.getArg(1);
+                    if (key instanceof String && SWITCH_KEYS.contains(key)) {
+                        return 1;
+                    }
+                    return chain.proceed();
+                }
+            });
+            Xp.log(TAG, "hooked switch get : Settings$Secure#getInt");
+        } catch (Throwable t) {
+            Xp.log(TAG, "SKIP Settings$Secure#getInt: " + t.getClass().getSimpleName());
         }
 
         try {

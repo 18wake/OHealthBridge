@@ -6,8 +6,11 @@ package dev.ohealth.bridge.fluid;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import dev.ohealth.bridge.Xp;
 
@@ -43,6 +46,30 @@ final class FakeData {
             {"com.heytap.health:touchwf", "一碰传表盘", "268452027", "1"},
     };
 
+    /**
+     * 暂时隐藏 OPPO 健康下属的私有子服务（carlock / express / pickup），
+     * 仅在设置页列表中屏蔽；下属的 com.heytap.health:safeguard 保留不隐藏。
+     */
+    private static final Set<String> HIDDEN_SETTINGS_PKGS = new HashSet<>(Arrays.asList(
+            "com.heytap.health:carlock",
+            "com.heytap.health:express",
+            "com.heytap.health:pickup"
+    ));
+
+    /** 根据 brandCode（如 10041）或 hostPkgName 解析 {hostPkgName, appName}。 */
+    static String[] resolveByIdOrPkg(ClassLoader cl, String idOrPkg) {
+        if (idOrPkg == null || idOrPkg.isEmpty()) {
+            return new String[]{"", ""};
+        }
+        for (App app : resolveApps(cl)) {
+            if (idOrPkg.equals(app.brandCode) || idOrPkg.equals(app.hostPkgName)) {
+                final String name = app.appName.isEmpty() ? app.hostPkgName : app.appName;
+                return new String[]{app.hostPkgName, name};
+            }
+        }
+        return new String[]{idOrPkg, idOrPkg};
+    }
+
     private FakeData() {
     }
 
@@ -51,6 +78,9 @@ final class FakeData {
         boolean first = true;
 
         for (App app : resolveApps(cl)) {
+            if (HIDDEN_SETTINGS_PKGS.contains(app.hostPkgName)) {
+                continue;
+            }
             if (!first) {
                 sb.append(',');
             }
@@ -77,6 +107,9 @@ final class FakeData {
         boolean first = true;
 
         for (App app : resolveApps(cl)) {
+            if (HIDDEN_SETTINGS_PKGS.contains(app.hostPkgName)) {
+                continue;
+            }
             if (!first) {
                 sb.append(',');
             }
