@@ -1,4 +1,4 @@
-param([string]$SigningKeystore = (Join-Path $PSScriptRoot 'debug.keystore'))
+﻿param([string]$SigningKeystore = (Join-Path $PSScriptRoot 'debug.keystore'))
 
 $ErrorActionPreference = 'Continue'
 $ROOT = $PSScriptRoot
@@ -24,7 +24,7 @@ $stdlib = "$KotlinLib\kotlin-stdlib-1.9.23.jar"
 $deps = Join-Path $BUILD 'music-deps'
 New-Item -ItemType Directory -Force $deps | Out-Null
 $artifacts = @(
-    @{ Name = 'dexkit.aar'; Url = 'https://repo.maven.apache.org/maven2/org/luckypray/dexkit/2.0.2/dexkit-2.0.2.aar'; Hash = '430140012BD24A5747DC419485AAE01E7E00FA9D18B37343058C0F643E762715' },
+    @{ Name = 'dexkit.aar'; Url = 'https://repo.maven.apache.org/maven2/org/luckypray/dexkit/2.3.1/dexkit-2.3.1.aar'; Hash = 'DA4448017A2A66DD299DA2A300DB05987E253AA6E865AD7A7879A7A48906B373' },
     @{ Name = 'flatbuffers.jar'; Url = 'https://repo.maven.apache.org/maven2/com/google/flatbuffers/flatbuffers-java/23.5.26/flatbuffers-java-23.5.26.jar'; Hash = '8D10CAC2EA9878896077BA437D76FDB1B9A07F55A863C560BB8A024B04103F8B' },
     @{ Name = 'service.aar'; Url = 'https://repo.maven.apache.org/maven2/io/github/libxposed/service/102.0.0/service-102.0.0.aar'; Hash = 'A665E4AF4638924047F5D5CB610553E15BC2C0EA2CE64A27AFB6DEE257FF014C' },
     @{ Name = 'interface.aar'; Url = 'https://repo.maven.apache.org/maven2/io/github/libxposed/interface/102.0.0/interface-102.0.0.aar'; Hash = '4E0B76D6050BE1D3DC0D35525180AD7D9B60A47FD8D8FE1D18C2BDC840BE9DDB' }

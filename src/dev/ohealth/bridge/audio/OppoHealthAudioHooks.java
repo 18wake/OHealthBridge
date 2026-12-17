@@ -9,6 +9,7 @@ import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.IInterface;
 import android.os.SystemClock;
 import android.telecom.CallAudioState;
 import android.util.Log;
@@ -155,26 +156,50 @@ public final class OppoHealthAudioHooks {
         try {
             Class<?> supportCls = Class.forName(targets.supportClass, false, cl);
 
-            Method checkMeta = supportCls.getDeclaredMethod(
-                    targets.supportMetaMethod, ContextWrapper.class, String.class, String.class);
-            module.hook(checkMeta).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    Object metaKey = chain.getArg(2);
-                    if ("watch_audio_support".equals(metaKey)) {
+            try {
+                Method checkMeta = null;
+                for (Method m : supportCls.getDeclaredMethods()) {
+                    if (!targets.supportMetaMethod.equals(m.getName()) || m.getReturnType() != boolean.class) {
+                        continue;
+                    }
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length == 3 && Context.class.isAssignableFrom(pts[0])
+                            && pts[1] == String.class && pts[2] == String.class) {
+                        checkMeta = m;
+                        break;
+                    }
+                }
+                if (checkMeta == null) {
+                    throw new NoSuchMethodException(targets.supportClass + "." + targets.supportMetaMethod
+                            + "(Context/ContextWrapper, String, String)");
+                }
+                checkMeta.setAccessible(true);
+                module.hook(checkMeta).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        Object metaKey = chain.getArg(2);
+                        if ("watch_audio_support".equals(metaKey)) {
+                            return true;
+                        }
+                        return chain.proceed();
+                    }
+                });
+            } catch (Throwable tMeta) {
+                module.log(Log.WARN, AudioBridgeConstants.TAG, "Failed to hook PhoneTelecomSupport meta", tMeta);
+            }
+
+            try {
+                Method supportHfpExtend = supportCls.getDeclaredMethod(targets.supportHfpMethod);
+                supportHfpExtend.setAccessible(true);
+                module.hook(supportHfpExtend).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) {
                         return true;
                     }
-                    return chain.proceed();
-                }
-            });
-
-            Method supportHfpExtend = supportCls.getDeclaredMethod(targets.supportHfpMethod);
-            module.hook(supportHfpExtend).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) {
-                    return true;
-                }
-            });
+                });
+            } catch (Throwable tHfp) {
+                module.log(Log.WARN, AudioBridgeConstants.TAG, "Failed to hook PhoneTelecomSupport hfp", tHfp);
+            }
 
             module.log(Log.INFO, AudioBridgeConstants.TAG,
                     "Hooked PhoneTelecomSupport gates: " + targets.supportClass);
@@ -326,13 +351,7 @@ public final class OppoHealthAudioHooks {
         try {
             Context baseApp = sAppContext;
             if (baseApp == null) {
-                try {
-                    Class<?> holderCls = Class.forName("com.badlogic.gdx.scenes.scene2d.ui.s", false, cl);
-                    Field appField = holderCls.getDeclaredField("a");
-                    appField.setAccessible(true);
-                    baseApp = (Context) appField.get(null);
-                } catch (Throwable ignored) {
-                }
+                baseApp = dev.ohealth.bridge.Targets.appContext();
             }
             if (baseApp == null) {
                 module.log(Log.WARN, AudioBridgeConstants.TAG, "ensureAudioSwitchSent: BaseApplication is null");
@@ -354,7 +373,21 @@ public final class OppoHealthAudioHooks {
             final XposedModule module, final ClassLoader cl, final OppoHealthAudioDexResolver.Targets targets) {
         try {
             Class<?> providerCls = Class.forName("com.heytap.health.telecom.TelecomOnceApiProvider", false, cl);
-            Method getService = providerCls.getDeclaredMethod("getService");
+            Method getService = null;
+            try {
+                getService = providerCls.getDeclaredMethod("getService");
+            } catch (NoSuchMethodException ignored) {
+                for (Method m : providerCls.getDeclaredMethods()) {
+                    if (m.getParameterCount() == 0 && IInterface.class.isAssignableFrom(m.getReturnType())) {
+                        getService = m;
+                        break;
+                    }
+                }
+            }
+            if (getService == null) {
+                throw new NoSuchMethodException("TelecomOnceApiProvider.getService/IInterface()");
+            }
+            getService.setAccessible(true);
             module.hook(getService).intercept(new XposedInterface.Hooker() {
                 @Override
                 public Object intercept(XposedInterface.Chain chain) throws Throwable {
@@ -365,6 +398,8 @@ public final class OppoHealthAudioHooks {
                     return result;
                 }
             });
+            module.log(Log.INFO, AudioBridgeConstants.TAG,
+                    "Hooked TelecomOnceApiProvider." + getService.getName());
         } catch (Throwable t) {
             module.log(Log.WARN, AudioBridgeConstants.TAG, "Failed to hook TelecomOnceApiProvider.getService", t);
         }

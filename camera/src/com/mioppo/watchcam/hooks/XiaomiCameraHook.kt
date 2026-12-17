@@ -58,8 +58,10 @@ object XiaomiCameraHook {
             }
         } catch (_: ClassNotFoundException) {
             // Different MiuiCamera version
+        } catch (_: NoSuchMethodException) {
+            // Newer MiuiCamera versions may reuse short obfuscated name ac.f for another class
         } catch (t: Throwable) {
-            BridgeLog.e(TAG, "ac.f hook skipped: ${t.message}")
+            BridgeLog.d(TAG, "ac.f hook skipped: ${t.message}")
         }
 
         // 3. Inject com.heytap.health signing certs into RemoteControlService's whitelist Set

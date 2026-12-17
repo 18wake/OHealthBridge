@@ -1,12 +1,15 @@
 package dev.ohealth.bridge;
 
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 
 import dev.ohealth.bridge.alarm.AlarmBridge;
 import dev.ohealth.bridge.util.Diag;
+import io.github.libxposed.api.XposedModule;
 
 /**
  * 目标 App 版本解析器 (v2.20)。
@@ -35,8 +38,35 @@ public final class Targets {
     public static final int GEN_611 = 2;
 
     private static volatile int sGen = -1;
+    private static volatile CoreDexResolver.Targets sDex;
 
     private Targets() {
+    }
+
+    public static void init(XposedModule module, ApplicationInfo appInfo) {
+        if (module != null && appInfo != null && sDex == null) {
+            sDex = CoreDexResolver.resolve(module, appInfo);
+        }
+    }
+
+    public static CoreDexResolver.Targets coreDex() {
+        return sDex;
+    }
+
+    public static String handshakeClassName() {
+        return sDex != null ? sDex.handshakeClass : "";
+    }
+
+    public static String sysRomVersionMethodName() {
+        return sDex != null && !sDex.sysRomVersionMethod.isEmpty() ? sDex.sysRomVersionMethod : "g";
+    }
+
+    public static String sysLinkageRomMethodName() {
+        return sDex != null && !sDex.sysLinkageRomMethod.isEmpty() ? sDex.sysLinkageRomMethod : "o";
+    }
+
+    public static String sysOplusRomMethodName() {
+        return sDex != null && !sDex.sysOplusRomMethod.isEmpty() ? sDex.sysOplusRomMethod : "r";
     }
 
     public static int gen() {
@@ -48,9 +78,15 @@ public final class Targets {
             if (sGen >= 0) {
                 return sGen;
             }
+            CoreDexResolver.Targets dex = sDex;
             if (hasClass("com.heytap.device.sleep.DoNotDisturbManager")) {
                 sGen = GEN_OLD;
             } else if (hasClass("com.heytap.device.sleep.c") && hasClass("ft.n")) {
+                sGen = GEN_611;
+            } else if (hasClass("com.heytap.device.sleep.d")
+                    && hasClass("ys.n")) {
+                sGen = GEN_NEW;
+            } else if (dex != null && (!dex.dmHolderClass.isEmpty() || !dex.dndManagerClass.isEmpty())) {
                 sGen = GEN_611;
             } else if (hasClass("com.heytap.device.sleep.d")
                     && hasClass("com.heytap.device.sleep.e")) {
@@ -85,34 +121,67 @@ public final class Targets {
 
     /* ================= 勿扰 ================= */
 
-    /** DoNotDisturbManager 或其混淆名 (com.heytap.device.sleep.d) */
+    /** DoNotDisturbManager 或其混淆名 */
     public static Class<?> dndManagerClass() throws ClassNotFoundException {
+        if (sDex != null && !sDex.dndManagerClass.isEmpty()) {
+            try {
+                return Xp.findClass(sDex.dndManagerClass);
+            } catch (Throwable ignored) {
+            }
+        }
         if (gen() == GEN_611) {
-            return Xp.findClass("com.heytap.device.sleep.c");
+            try {
+                return Xp.findClass("com.heytap.device.sleep.c");
+            } catch (Throwable ignored) {
+            }
         }
         return pick("com.heytap.device.sleep.DoNotDisturbManager", "com.heytap.device.sleep.d");
     }
 
-    /** DoNotDisturbRepository$Companion 或其混淆名 (com.heytap.device.sleep.e) */
+    /** DoNotDisturbRepository$Companion 或其混淆名 */
     public static Class<?> dndRepoCompanionClass() throws ClassNotFoundException {
+        if (sDex != null && !sDex.dndRepoCompanionClass.isEmpty()) {
+            try {
+                return Xp.findClass(sDex.dndRepoCompanionClass);
+            } catch (Throwable ignored) {
+            }
+        }
         if (gen() == GEN_611) {
-            return Xp.findClass("com.heytap.device.sleep.d");
+            try {
+                return Xp.findClass("com.heytap.device.sleep.d");
+            } catch (Throwable ignored) {
+            }
         }
         return pick("com.heytap.device.sleep.DoNotDisturbRepository$Companion",
                 "com.heytap.device.sleep.e");
     }
 
-    /** DNDMsgProcessor 或其混淆名 (…receive.q); 手表 cmd109 勿扰上报入口 */
+    /** DNDMsgProcessor 或其混淆名; 手表 cmd109 勿扰上报入口 */
     public static Class<?> dndMsgProcessorClass() throws ClassNotFoundException {
+        if (sDex != null && !sDex.dndMsgProcessorClass.isEmpty()) {
+            try {
+                return Xp.findClass(sDex.dndMsgProcessorClass);
+            } catch (Throwable ignored) {
+            }
+        }
         if (gen() == GEN_611) {
-            return Xp.findClass("com.heytap.device.data.sporthealth.receive.r");
+            try {
+                return Xp.findClass("com.heytap.device.data.sporthealth.receive.r");
+            } catch (Throwable ignored) {
+            }
         }
         return pick("com.heytap.device.data.sporthealth.receive.DNDMsgProcessor",
                 "com.heytap.device.data.sporthealth.receive.q");
     }
 
-    /** isPhoneSupportDND(): 旧按名; 新 b() 静态, 0 参数且返回 boolean */
+    /** isPhoneSupportDND(): 0 参数且返回 boolean */
     public static Method dndIsPhoneSupportMethod(Class<?> companion) throws NoSuchMethodException {
+        if (sDex != null && !sDex.dndIsPhoneSupportMethod.isEmpty()) {
+            try {
+                return uniqueMethod(companion, sDex.dndIsPhoneSupportMethod, 0, boolean.class);
+            } catch (Throwable ignored) {
+            }
+        }
         try {
             return Xp.findMethodExact(companion, "isPhoneSupportDND");
         } catch (Throwable ignored) {
@@ -120,32 +189,66 @@ public final class Targets {
         }
     }
 
-    /** readDNDFromPhone(): 旧按名; 新 d() 静态, 0 参数返回 DNDProto$DoNotDisturb */
+    /** readDNDFromPhone(): 0 参数返回 DNDProto$DoNotDisturb */
     public static Method dndReadPhoneMethod(Class<?> companion) throws NoSuchMethodException {
         try {
-            return Xp.findMethodExact(companion, "readDNDFromPhone");
+            Class<?> proto = Xp.findClass("com.heytap.health.protocol.dnd.DNDProto$DoNotDisturb");
+            if (sDex != null && !sDex.dndReadPhoneMethod.isEmpty()) {
+                try {
+                    return uniqueMethod(companion, sDex.dndReadPhoneMethod, 0, proto);
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                return Xp.findMethodExact(companion, "readDNDFromPhone");
+            } catch (Throwable ignored) {
+                try {
+                    return uniqueMethod(companion, "d", 0, proto);
+                } catch (Throwable ignoredD) {
+                    return uniqueMethod(companion, "e", 0, proto);
+                }
+            }
+        } catch (Throwable t) {
+            throw new NoSuchMethodException("readDNDFromPhone/" + companion.getName());
+        }
+    }
+
+    /** changePhoneDND(Z) / (J, Z): 单 boolean 或 (long, boolean) 参数且返回 void */
+    public static Method dndChangePhoneMethod(Class<?> companion) throws NoSuchMethodException {
+        if (sDex != null && !sDex.dndChangePhoneMethod.isEmpty()) {
+            try {
+                if (sDex.dndChangePhoneParamCount == 2) {
+                    return uniqueMethod(companion, sDex.dndChangePhoneMethod, 2, void.class,
+                            long.class, boolean.class);
+                }
+                return uniqueMethod(companion, sDex.dndChangePhoneMethod, 1, void.class,
+                        boolean.class);
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            return Xp.findMethodExact(companion, "changePhoneDND", boolean.class);
         } catch (Throwable ignored) {
             try {
-                Class<?> proto = Xp.findClass(
-                        "com.heytap.health.protocol.dnd.DNDProto$DoNotDisturb");
-                return uniqueMethod(companion, "d", 0, proto);
-            } catch (Throwable t) {
-                throw new NoSuchMethodException("readDNDFromPhone/" + companion.getName());
+                return uniqueMethod(companion, "a", 1, void.class, boolean.class);
+            } catch (Throwable ignored1) {
+                return uniqueMethod(companion, "a", 2, void.class, long.class, boolean.class);
             }
         }
     }
 
-    /** changePhoneDND(Z): 旧按名; 新 a(Z) 静态, 单 boolean 参数且返回 void */
-    public static Method dndChangePhoneMethod(Class<?> companion) throws NoSuchMethodException {
-        try {
-            return Xp.findMethodExact(companion, "changePhoneDND", boolean.class);
-        } catch (Throwable ignored) {
-            return uniqueMethod(companion, "a", 1, void.class, boolean.class);
-        }
-    }
-
-    /** readDNDFromDevice(...): 旧按名 (Continuation); 新 c(ContinuationImpl) — 按参数含 Continuation 兜底 */
+    /** readDNDFromDevice(...): 按参数含 Continuation 查找 */
     public static Method dndReadDeviceMethod(Class<?> companion) throws NoSuchMethodException {
+        if (sDex != null && !sDex.dndReadDeviceMethod.isEmpty()) {
+            for (Method m : companion.getDeclaredMethods()) {
+                if (sDex.dndReadDeviceMethod.equals(m.getName())
+                        && m.getParameterTypes().length == 1
+                        && m.getParameterTypes()[0].getName().contains("Continuation")) {
+                    m.setAccessible(true);
+                    return m;
+                }
+            }
+        }
         try {
             Method m = Xp.findMethodExact(companion, "readDNDFromDevice",
                     Class.forName("kotlin.coroutines.Continuation"));
@@ -164,12 +267,19 @@ public final class Targets {
     }
 
     /**
-     * 初始化勿扰监听: 旧 INSTANCE.tryInitDND() (实例), 新 static e()。
-     * 必须在 App 全局 Context 就绪后调用。
+     * 初始化勿扰监听: 优先使用 DexKit 解析到的方法, 兼容 static 与 INSTANCE 调用。
      */
     public static boolean tryInitDnd() {
         try {
             Class<?> mgr = dndManagerClass();
+            if (sDex != null && !sDex.dndInitMethod.isEmpty()) {
+                Method m = mgr.getDeclaredMethod(sDex.dndInitMethod);
+                m.setAccessible(true);
+                Object target = Modifier.isStatic(m.getModifiers())
+                        ? null : Xp.getStaticObjectField(mgr, "INSTANCE");
+                m.invoke(target);
+                return true;
+            }
             if (isNewGen()) {
                 Method m = mgr.getDeclaredMethod("e");
                 m.setAccessible(true);
@@ -186,14 +296,23 @@ public final class Targets {
     }
 
     /**
-     * 走 App 自带全量同步 (读手表 cmd107 + 读手机 + 合并下发):
-     * 旧 syncPhoneAndDeviceDND(String) 实例方法, 新 static d(String)。
-     * 新版 App 的 readDNDFromPhone 已自带 setSupportLinkage(1),
-     * 该路径等价旧版自拼 cmd108, 且继承 App 自带的时间戳合并/互斥逻辑。
+     * 走 App 自带全量同步 (读手表 cmd107 + 读手机 + 合并下发);
+     * 若新版已移除同步 String 入口 (如 6.13.2), 返回 FAILED 交由 DndSync 直发 MessageEvent(1,108)。
      */
     public static String triggerPhoneDndSync(String reason) {
         try {
             Class<?> mgr = dndManagerClass();
+            if (sDex != null) {
+                if (sDex.dndSyncMethod.isEmpty()) {
+                    return "FAILED: no syncPhoneAndDeviceDND(String) in target version";
+                }
+                Method m = mgr.getDeclaredMethod(sDex.dndSyncMethod, String.class);
+                m.setAccessible(true);
+                Object target = Modifier.isStatic(m.getModifiers())
+                        ? null : Xp.getStaticObjectField(mgr, "INSTANCE");
+                m.invoke(target, reason);
+                return "native " + sDex.dndSyncMethod + "(\"" + reason + "\")";
+            }
             if (isNewGen()) {
                 Method m = mgr.getDeclaredMethod("d", String.class);
                 m.setAccessible(true);
@@ -210,9 +329,8 @@ public final class Targets {
 
     /**
      * 手表 DND 变化入口方法:
-     * 旧 gen: onDeviceDNDChanged(Z enable, I statusChangedTime, Z syncOpen) 实例方法;
+     * 旧 gen: onDeviceDNDChanged(Z enable, I statusChangedTime, Z syncOpen);
      * 新 gen: static c(I statusChangedTime, Z enable, Z fromSleep)。
-     * HookEntry 负责按 gen 取参。
      */
     public static java.lang.reflect.Method deviceDndChangedMethod() throws NoSuchMethodException {
         Class<?> mgr;
@@ -220,6 +338,18 @@ public final class Targets {
             mgr = dndManagerClass();
         } catch (Throwable t) {
             throw new NoSuchMethodException("dndManager: " + t);
+        }
+        if (sDex != null && !sDex.dndDeviceChangedMethod.isEmpty()) {
+            try {
+                Method m = sDex.dndDeviceChangedNewSig
+                        ? mgr.getDeclaredMethod(sDex.dndDeviceChangedMethod,
+                                int.class, boolean.class, boolean.class)
+                        : mgr.getDeclaredMethod(sDex.dndDeviceChangedMethod,
+                                boolean.class, int.class, boolean.class);
+                m.setAccessible(true);
+                return m;
+            } catch (Throwable ignored) {
+            }
         }
         if (!isNewGen()) {
             try {
@@ -243,14 +373,26 @@ public final class Targets {
 
     /* ================= 闹钟 ================= */
 
-    /** AlarmDataController 或其混淆名 (…clock.manager.d) */
+    /** AlarmDataController 或其混淆名 */
     public static Class<?> alarmControllerClass() throws ClassNotFoundException {
+        if (sDex != null && !sDex.alarmControllerClass.isEmpty()) {
+            try {
+                return Xp.findClass(sDex.alarmControllerClass);
+            } catch (Throwable ignored) {
+            }
+        }
         return pick("com.heytap.wearable.watch.clock.manager.AlarmDataController",
                 "com.heytap.wearable.watch.clock.manager.d");
     }
 
-    /** ClockLinkManager 或其混淆名 (…clock.manager.f) */
+    /** ClockLinkManager 或其混淆名 */
     public static Class<?> clockLinkManagerClass() throws ClassNotFoundException {
+        if (sDex != null && !sDex.clockLinkManagerClass.isEmpty()) {
+            try {
+                return Xp.findClass(sDex.clockLinkManagerClass);
+            } catch (Throwable ignored) {
+            }
+        }
         return pick("com.heytap.wearable.watch.clock.manager.ClockLinkManager",
                 "com.heytap.wearable.watch.clock.manager.f");
     }
@@ -289,10 +431,19 @@ public final class Targets {
 
     /* ================= DM 传输层 ================= */
 
-    /** DMHeytap (旧) / ys.n (新) — 静态字段 managerApi / devicePrimary 两代同名 */
+    /** DMHeytap (旧) / ys.n / ft.n / up.n (新) — 静态字段 managerApi / devicePrimary 同名 */
     public static Class<?> dmHolderClass() throws ClassNotFoundException {
+        if (sDex != null && !sDex.dmHolderClass.isEmpty()) {
+            try {
+                return Xp.findClass(sDex.dmHolderClass);
+            } catch (Throwable ignored) {
+            }
+        }
         if (gen() == GEN_611) {
-            return Xp.findClass("ft.n");
+            try {
+                return Xp.findClass("ft.n");
+            } catch (Throwable ignored) {
+            }
         }
         return pick("com.heytap.health.devicemanager.client.DMHeytap", "ys.n");
     }
@@ -321,7 +472,7 @@ public final class Targets {
     /**
      * 主设备消息发送通道:
      * 旧 DMHeytap.devicePrimary.messageApi (DMClientPrimary)
-     * 新 ys.n.devicePrimary.b (dt.h, d(MessageEvent)Z)
+     * 新 dmHolder.devicePrimary.b (dt.h / zp.h, d(MessageEvent)Z)
      */
     public static Object primaryMessageApi() {
         try {
@@ -333,10 +484,41 @@ public final class Targets {
             if (api != null) {
                 return api;
             }
-            return Xp.getObjectField(dp, "b");
+            api = Xp.getObjectField(dp, "b");
+            if (api != null) {
+                return api;
+            }
+            Class<?> msgEvt = Xp.findClass("com.oplus.wearable.linkservice.sdk.common.MessageEvent");
+            for (Field f : dp.getClass().getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                f.setAccessible(true);
+                Object cand = f.get(dp);
+                if (cand != null && findMessageSendMethod(cand.getClass(), msgEvt) != null) {
+                    return cand;
+                }
+            }
+            return null;
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    private static Method findMessageSendMethod(Class<?> type, Class<?> eventClass) {
+        Method m = messageSender(type, "sendMessage", eventClass);
+        if (m != null) return m;
+        m = messageSender(type, "d", eventClass);
+        if (m != null) return m;
+        for (Method cand : type.getDeclaredMethods()) {
+            Class<?>[] pts = cand.getParameterTypes();
+            if (!Modifier.isStatic(cand.getModifiers()) && !cand.isBridge() && !cand.isSynthetic()
+                    && pts.length == 1 && pts[0] == eventClass && cand.getReturnType() == boolean.class) {
+                cand.setAccessible(true);
+                return cand;
+            }
+        }
+        return null;
     }
 
     /** 只调用已知发送入口，不能把 equals(Object) 或其他单参方法当成发送成功。 */
@@ -360,10 +542,7 @@ public final class Targets {
         try {
             Object api = primaryMessageApi();
             if (api == null || evt == null) return false;
-            Method method = messageSender(api.getClass(), "sendMessage", evt.getClass());
-            if (method == null && isNewGen()) {
-                method = messageSender(api.getClass(), "d", evt.getClass());
-            }
+            Method method = findMessageSendMethod(api.getClass(), evt.getClass());
             if (method == null) return false;
             Object result = method.invoke(api, evt);
             return method.getReturnType() == void.class || Boolean.TRUE.equals(result);
@@ -377,30 +556,79 @@ public final class Targets {
 
     /** SystemUtils (旧 com.heytap.health.base.app.SystemUtils / 新 …base.app.v) */
     public static Class<?> systemUtilsClass() throws ClassNotFoundException {
+        if (sDex != null && !sDex.systemUtilsClass.isEmpty()) {
+            try {
+                return Xp.findClass(sDex.systemUtilsClass);
+            } catch (Throwable ignored) {
+            }
+        }
         return pick("com.heytap.health.base.app.SystemUtils", "com.heytap.health.base.app.v");
     }
 
-    /** App 全局 Context: 旧 GlobalApplicationHolder.getAppContext() / 新 base.base.m.a() 静态 */
+    /** App 全局 Context: 优先 GlobalApplicationHolder / BaseApplication 静态字段 / ActivityThread */
     public static Context appContext() {
         try {
             Class<?> holder = Xp.findClass("com.heytap.health.base.base.GlobalApplicationHolder");
-            Object c = Xp.callStaticMethod(holder, "getAppContext");
+            Method getCtx = holder.getDeclaredMethod("getAppContext");
+            getCtx.setAccessible(true);
+            Object c = getCtx.invoke(null);
             if (c instanceof Context) {
                 return (Context) c;
             }
         } catch (Throwable ignoredOld) {
         }
         try {
-            Class<?> m = Xp.findClass(gen() == GEN_611
-                    ? "com.badlogic.gdx.scenes.scene2d.ui.s" : "com.heytap.health.base.base.m");
-            Object c = Xp.getStaticObjectField(m, "a");
-            if (!(c instanceof Context) && gen() != GEN_611) {
-                c = Xp.callStaticMethod(m, "a");
+            Class<?> baseApp = Xp.findClass("com.heytap.health.base.base.BaseApplication");
+            for (Field f : baseApp.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) && Context.class.isAssignableFrom(f.getType())) {
+                    f.setAccessible(true);
+                    Object v = f.get(null);
+                    if (v instanceof Context) {
+                        return (Context) v;
+                    }
+                }
             }
-            if (c instanceof Context) {
-                return (Context) c;
+        } catch (Throwable ignoredBaseApp) {
+        }
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) {
+                return (Context) app;
             }
-        } catch (Throwable ignoredNew) {
+        } catch (Throwable ignoredAt) {
+        }
+        for (String clsName : new String[]{
+                "com.heytap.health.base.base.n",
+                "com.badlogic.gdx.scenes.scene2d.ui.s",
+                "com.heytap.health.base.base.m"
+        }) {
+            try {
+                Class<?> m = Xp.findClass(clsName);
+                Object c = null;
+                try {
+                    Field fa = m.getDeclaredField("a");
+                    if (Modifier.isStatic(fa.getModifiers())) {
+                        fa.setAccessible(true);
+                        c = fa.get(null);
+                    }
+                } catch (Throwable ignoredField) {
+                }
+                if (!(c instanceof Context)) {
+                    try {
+                        Method ma = m.getDeclaredMethod("a");
+                        if (Modifier.isStatic(ma.getModifiers())) {
+                            ma.setAccessible(true);
+                            c = ma.invoke(null);
+                        }
+                    } catch (Throwable ignoredMethod) {
+                    }
+                }
+                if (c instanceof Context) {
+                    return (Context) c;
+                }
+            } catch (Throwable ignoredNew) {
+            }
         }
         return null;
     }

@@ -119,7 +119,11 @@ public final class AmapFluidBridge {
             }
             Class<?> transceiver = null;
             try {
-                transceiver = Xp.findClass("ig0.n");
+                dev.ohealth.bridge.CoreDexResolver.Targets dex = Targets.coreDex();
+                String transceiverName = (dex != null && !dex.fluidTransceiverClass.isEmpty())
+                        ? dex.fluidTransceiverClass
+                        : "ig0.n";
+                transceiver = Xp.findClass(transceiverName);
             } catch (Throwable ignored) {
             }
             AmapFluidBridge bridge = new AmapFluidBridge(
@@ -551,12 +555,17 @@ public final class AmapFluidBridge {
 
     boolean postBaiduGuide(Context context, int cardId, String title, String body,
                            FluidTemplateSpec spec, int level) {
-        if (!enabled || readyConnectId() == null) {
+        if (!enabled) {
+            return false;
+        }
+        if (readyConnectId() == null) {
+            Xp.log(TAG, "baidu_guide skipped: watch not ready cardId=" + cardId);
             return false;
         }
         try {
             post.invoke(postTarget, FluidCardPayload.build(BaiduTransitHook.BAIDU_MAP_PKG, title, body, spec,
                     cardId, level));
+            Xp.log(TAG, "baidu_guide posted cardId=" + cardId + " type=" + spec.keyTypes + " level=" + level);
             context.getSharedPreferences("ohealth_bridge_baidu", Context.MODE_PRIVATE)
                     .edit().putBoolean("card_active_" + cardId, true).apply();
             try {

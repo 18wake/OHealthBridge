@@ -39,7 +39,7 @@ import dev.ohealth.bridge.Xp;
 final class DexKitResolver {
 
     private static final String TAG = "OHealthBridge.Fluid";
-    private static final String PREF_NAME = "ohealth_fluid_dexkit_cache_v1";
+    private static final String PREF_NAME = "ohealth_fluid_dexkit_cache_v2";
 
     private static volatile boolean sLibAttempted = false;
     private static volatile boolean sLibLoaded = false;
@@ -241,7 +241,7 @@ final class DexKitResolver {
                             .usingStrings("NTF_FluidInjector", "remove: card id missing")));
             putIfFound(result, "convert_fluid_new", findMethod(bridge,
                     MethodMatcher.create().paramCount(3)
-                            .usingStrings("ALL_STEPS", "KEY_D12_IMAGE", "key_process_transit_node_names")));
+                            .usingStrings("ALL_STEPS", "KEY_D12_IMAGE")));
             final ClassData cfgCls = findClass(bridge,
                     ClassMatcher.create().usingStrings(
                             "com.baidu.BaiduMap", "com.autonavi.minimap", "com.sdu.didi.psnger"));
