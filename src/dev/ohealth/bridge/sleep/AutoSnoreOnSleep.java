@@ -54,6 +54,7 @@ public final class AutoSnoreOnSleep {
     private static final String ACTION_SNORE_AUDIO_BROADCAST =
             "com.heytap.health.sleep.broadcast.audio";
     private static final String SNORE_STATE_FILE = "ohealth_snore_state";
+    private static final String SNORE_BLOCKED_FILE = "ohealth_snore_blocked";
     private static final String EXTRA_FOREGROUND_START =
             "dev.ohealth.bridge.EXTRA_SNORE_FOREGROUND_START";
     private static final String MONITOR_CHANNEL_ID = "auto_snore_monitoring";
@@ -62,7 +63,9 @@ public final class AutoSnoreOnSleep {
     private static final long MAIN_PROCESS_RESTART_DELAY_MS = 700L;
     private static final long FOREGROUND_RETRY_MS = 500L;
     private static final long RETURN_HOME_MS = 1_200L;
-    private static final long DIRECT_START_VERIFY_MS = 1_500L;
+    private static final long DIRECT_START_POLL_MS = 1_000L;
+    private static final long DIRECT_START_TIMEOUT_MS = 12_000L;
+    private static final long DIRECT_START_ALIVE_TIMEOUT_MS = 20_000L;
 
     private static final AtomicLong LAST_TRANSPORT_TRIGGER = new AtomicLong(0L);
     private static final AtomicLong LAST_START = new AtomicLong(0L);
@@ -365,6 +368,8 @@ public final class AutoSnoreOnSleep {
     }
 
     private static void stopSnoreFromTransport(String source) {
+        LAST_TRANSPORT_TRIGGER.set(0L);
+        LAST_START.set(0L);
         Context context = sProcessContext != null ? sProcessContext : Targets.appContext();
         if (context == null) {
             return;
@@ -378,8 +383,6 @@ public final class AutoSnoreOnSleep {
             service.setClassName(Config.TARGET_PKG, AUDIO_RECORD_SERVICE);
             service.putExtra("AUDIO_RECORD_KEY", 1);
             context.startService(service);
-            LAST_TRANSPORT_TRIGGER.set(0L);
-            LAST_START.set(0L);
             writeSnoreState(context, findHealthMainPid(context), false);
             Xp.log(TAG, "Native snore stop command dispatched from " + source);
         } catch (Throwable t) {
@@ -399,21 +402,49 @@ public final class AutoSnoreOnSleep {
             return;
         }
 
+        final long startedAt = SystemClock.elapsedRealtime();
+        setSnoreBlocked(context, false);
         Xp.log(TAG, "Sleep trigger accepted from " + source
                 + "; attempting direct background snore start");
         if (tryDirectBackgroundStart(context, source)) {
-            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    if (!readNativeSnoreRecording(context)) {
-                        Xp.log(TAG, "Direct background start did not activate recording; falling back to foreground bridge");
-                        launchHealthForeground(context);
-                    }
-                }
-            }, DIRECT_START_VERIFY_MS);
+            scheduleDirectStartVerify(context, source, now, startedAt);
             return;
         }
         launchHealthForeground(context);
+    }
+
+    private static void scheduleDirectStartVerify(
+            final Context context,
+            final String source,
+            final long startToken,
+            final long startedAt) {
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (LAST_START.get() != startToken) {
+                    return;
+                }
+                if (readNativeSnoreRecording(context)) {
+                    Xp.log(TAG, "Direct background snore start confirmed active (" + source + ")");
+                    return;
+                }
+                if (isSnoreBlocked(context)) {
+                    Xp.log(TAG, "Direct background start rejected in main process; falling back to foreground bridge");
+                    launchHealthForeground(context);
+                    return;
+                }
+                long elapsed = SystemClock.elapsedRealtime() - startedAt;
+                int mainPid = findHealthMainPid(context);
+                long limit = mainPid > 0 ? DIRECT_START_ALIVE_TIMEOUT_MS : DIRECT_START_TIMEOUT_MS;
+                if (elapsed < limit) {
+                    scheduleDirectStartVerify(context, source, startToken, startedAt);
+                    return;
+                }
+                Xp.log(TAG, "Direct background start timed out after " + elapsed
+                        + "ms (mainPid=" + mainPid + "); falling back to foreground bridge");
+                launchHealthForeground(context);
+            }
+        }, DIRECT_START_POLL_MS);
     }
 
     private static boolean tryDirectBackgroundStart(Context sourceContext, String source) {
@@ -467,20 +498,31 @@ public final class AutoSnoreOnSleep {
                     }
                     int actionType = intent.getIntExtra("action_type", -1);
                     int mainPid = findHealthMainPid(ctx);
-                    if (actionType == 0) {
+                    if (mainPid <= 0 && sIsMainProcess) {
+                        mainPid = Process.myPid();
+                    }
+                    if (actionType == 1) {
                         boolean started = intent.getBooleanExtra(
                                 "broadcast_start_record_result_value", false);
+                        sRecordingActive = started;
                         writeSnoreState(ctx, mainPid, started);
                         Xp.log(TAG, "Native snore broadcast: start result=" + started
                                 + " pid=" + mainPid);
-                    } else if (actionType == 1) {
-                        writeSnoreState(ctx, mainPid, false);
-                        Xp.log(TAG, "Native snore broadcast: stopped pid=" + mainPid);
                     } else if (actionType == 2) {
                         boolean active = intent.getBooleanExtra(
                                 "broadcast_audio_state_value", false);
+                        sRecordingActive = active;
                         writeSnoreState(ctx, mainPid, active);
                         Xp.log(TAG, "Native snore broadcast: state=" + active
+                                + " pid=" + mainPid);
+                    } else if (actionType == 3) {
+                        boolean stopped = intent.getBooleanExtra(
+                                "broadcast_stop_record_result_value", true);
+                        if (stopped) {
+                            sRecordingActive = false;
+                            writeSnoreState(ctx, mainPid, false);
+                        }
+                        Xp.log(TAG, "Native snore broadcast: stop result=" + stopped
                                 + " pid=" + mainPid);
                     }
                 }
@@ -528,6 +570,34 @@ public final class AutoSnoreOnSleep {
                 fos.write(payload.getBytes(StandardCharsets.UTF_8));
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static void setSnoreBlocked(Context ctx, boolean blocked) {
+        if (ctx == null) {
+            return;
+        }
+        try {
+            File file = new File(ctx.getCacheDir(), SNORE_BLOCKED_FILE);
+            if (blocked) {
+                try (FileOutputStream fos = new FileOutputStream(file)) {
+                    fos.write('1');
+                }
+            } else if (file.exists()) {
+                file.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isSnoreBlocked(Context ctx) {
+        if (ctx == null) {
+            return false;
+        }
+        try {
+            return new File(ctx.getCacheDir(), SNORE_BLOCKED_FILE).isFile();
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -802,9 +872,11 @@ public final class AutoSnoreOnSleep {
             } else {
                 service.startForeground(MONITOR_NOTIFICATION_ID, notification);
             }
+            setSnoreBlocked(service, false);
             Xp.log(TAG, "Microphone foreground enforced: " + phase);
             return true;
         } catch (Throwable t) {
+            setSnoreBlocked(service, true);
             Xp.log(TAG, "Unable to enforce microphone foreground: " + phase, t);
             return false;
         }
