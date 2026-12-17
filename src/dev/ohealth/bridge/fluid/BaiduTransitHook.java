@@ -9,10 +9,13 @@ import android.app.BroadcastOptions;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -21,6 +24,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import dev.ohealth.bridge.Config;
 import io.github.libxposed.api.XposedInterface;
@@ -76,6 +82,10 @@ public final class BaiduTransitHook {
             "com.baidu.baidumaps.desktopwidget.walkinfo.ExtBusGuideInfoManager";
     private static final String CLS_BUS_GUIDE_INFO =
             "com.baidu.baidumaps.desktopwidget.walkinfo.ExtBusGuideInfo";
+    private static final String CLS_BUS_OEM_REALTIME_INFO =
+            "com.baidu.baidumaps.desktopwidget.walkinfo.BusOemRealtimeInfo";
+    private static final String CLS_BUS_OEM_GUIDE_MANAGER =
+            "com.baidu.baidumaps.route.busnavi.oem.BusOemGuideManager";
     private static final String CLS_WALK_GUIDE_INFO =
             "com.baidu.baidumaps.desktopwidget.walkinfo.ExtGuideInfo";
     private static final String CLS_CAR_GUIDE_INFO =
@@ -200,6 +210,8 @@ public final class BaiduTransitHook {
             failedHooks.add("ExtGuideInfoUtils#toJson");
         }
         hookBusGuideDispatch(cl, toJson, proc, xp, failedHooks);
+        hookBusOemRealtime(cl, proc, xp);
+        hookBusOemRealtimeRefresh(cl, proc, xp);
         hookInnerClientDispatches(cl, subTypeClass, toJson, proc, xp, failedHooks);
         hookExtGuideServiceDestroy(cl, proc, xp);
 
@@ -353,6 +365,22 @@ public final class BaiduTransitHook {
                         if (info != null) {
                             final Object tObj = finalGetType != null ? finalGetType.invoke(info) : null;
                             final int type = (tObj instanceof Integer) ? (Integer) tObj : -1;
+                            if (type == 1) {
+                                sBusNavActive = true;
+                                sPendingInitialRealtime = true;
+                                sLastOemRealtimeJson = "";
+                            } else if (type == 3) {
+                                sBusNavActive = true;
+                                if (sPendingInitialRealtime) {
+                                    sPendingInitialRealtime = false;
+                                    triggerBusRealtimeRefresh(350L, xp);
+                                }
+                            } else if (type == 9) {
+                                sBusNavActive = true;
+                            } else if (type == 8 || type == 11 || type == 12) {
+                                sBusNavActive = false;
+                                sPendingInitialRealtime = false;
+                            }
                             final String json = serializeJson(toJson, info);
                             if (json != null && !json.isEmpty()) {
                                 sendToOHealth(SCENE_BUS, type, json, proc, xp);
@@ -370,6 +398,227 @@ public final class BaiduTransitHook {
             xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc + "] hook bus dispatch failed: " + t);
             failedHooks.add("公交引导(ExtBusGuideInfoManager)");
         }
+    }
+
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static volatile long sLastOemRealtimeMs = 0L;
+    private static volatile String sLastOemRealtimeJson = "";
+    private static volatile boolean sBusNavActive = false;
+    private static volatile boolean sPendingInitialRealtime = false;
+    private static volatile Object sBusOemGuideInstance;
+    private static volatile Method sBusOemOnRealtimeMethod;
+
+    private static void hookBusOemRealtime(ClassLoader cl, final String proc, final XposedInterface xp) {
+        try {
+            final Class<?> mgrCls = Class.forName(CLS_BUS_GUIDE_MANAGER, false, cl);
+            final List<Method> targets = new ArrayList<>();
+            for (String mName : new String[]{"t0", "u0"}) {
+                try {
+                    final Method m = mgrCls.getDeclaredMethod(mName, List.class);
+                    m.setAccessible(true);
+                    targets.add(m);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (targets.isEmpty()) {
+                for (Method cand : mgrCls.getDeclaredMethods()) {
+                    if (cand.getReturnType() != void.class
+                            || cand.getParameterCount() != 1
+                            || cand.getParameterTypes()[0] != List.class
+                            || "o0".equals(cand.getName())) {
+                        continue;
+                    }
+                    cand.setAccessible(true);
+                    targets.add(cand);
+                }
+            }
+            if (targets.isEmpty()) {
+                xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc + "] BusOemRealtime target not found");
+                return;
+            }
+            for (int i = 0; i < targets.size(); i++) {
+                final Method target = targets.get(i);
+                xp.hook(target).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        try {
+                            if (!sBusNavActive) {
+                                return chain.proceed();
+                            }
+                            final Object arg0 = chain.getArg(0);
+                            if (arg0 instanceof List) {
+                                final String json = serializeOemRealtimeList((List<?>) arg0);
+                                if (json != null && !json.isEmpty()) {
+                                    final long now = System.currentTimeMillis();
+                                    if (!json.equals(sLastOemRealtimeJson)
+                                            || (now - sLastOemRealtimeMs) >= 500L) {
+                                        sLastOemRealtimeJson = json;
+                                        sLastOemRealtimeMs = now;
+                                        sendToOHealth(SCENE_BUS, 4, json, proc, xp);
+                                    }
+                                }
+                            }
+                        } catch (Throwable t) {
+                            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] oem realtime error: " + t);
+                        }
+                        return chain.proceed();
+                    }
+                });
+                xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc
+                        + "] hooked " + target.getDeclaringClass().getSimpleName()
+                        + "#" + target.getName() + " (BusOemRealtimeInfo)");
+            }
+        } catch (Throwable t) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc + "] hook BusOemRealtime failed: " + t);
+        }
+    }
+
+    private static void hookBusOemRealtimeRefresh(ClassLoader cl, final String proc, final XposedInterface xp) {
+        try {
+            final Class<?> cls = Class.forName(CLS_BUS_OEM_GUIDE_MANAGER, false, cl);
+            final Field instField = cls.getDeclaredField("INSTANCE");
+            instField.setAccessible(true);
+            sBusOemGuideInstance = instField.get(null);
+
+            final Method onRt = cls.getDeclaredMethod("onRealtimeInfo");
+            onRt.setAccessible(true);
+            sBusOemOnRealtimeMethod = onRt;
+
+            final Method needBack = cls.getDeclaredMethod("isNeedRealTimeBusOnBack");
+            needBack.setAccessible(true);
+            xp.hook(needBack).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    if (sBusNavActive) {
+                        return true;
+                    }
+                    return chain.proceed();
+                }
+            });
+            xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc
+                    + "] hooked BusOemGuideManager#isNeedRealTimeBusOnBack()");
+        } catch (Throwable t) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc
+                    + "] hook BusOemRealtimeRefresh failed: " + t);
+        }
+    }
+
+    private static void triggerBusRealtimeRefresh(long delayMs, final XposedInterface xp) {
+        final Object inst = sBusOemGuideInstance;
+        final Method onRt = sBusOemOnRealtimeMethod;
+        if (inst == null || onRt == null) {
+            return;
+        }
+        MAIN_HANDLER.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!sBusNavActive) {
+                    return;
+                }
+                try {
+                    onRt.invoke(inst);
+                } catch (Throwable t) {
+                    xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] triggerBusRealtimeRefresh failed: " + t);
+                }
+            }
+        }, delayMs);
+    }
+
+    private static String serializeOemRealtimeList(List<?> list) {
+        if (list == null || list.isEmpty()) {
+            return null;
+        }
+        final JSONArray arr = new JSONArray();
+        for (int i = 0; i < list.size(); i++) {
+            final Object item = list.get(i);
+            if (item == null || !CLS_BUS_OEM_REALTIME_INFO.equals(item.getClass().getName())) {
+                continue;
+            }
+            final JSONObject obj = new JSONObject();
+            try {
+                Object typeObj = callZeroArg(item, "r");
+                if (typeObj == null) typeObj = readFieldObj(item, "a");
+                obj.put("type", typeObj != null ? String.valueOf(typeObj) : "");
+
+                String line = firstStr(callZeroArg(item, "i"), readFieldObj(item, "b"));
+                if (line.isEmpty()) {
+                    line = firstStr(callZeroArg(item, "j"), readFieldObj(item, "c"));
+                }
+                obj.put("line_name", line);
+                obj.put("station_name", firstStr(readFieldObj(item, "e")));
+
+                Object remStopsObj = callZeroArg(item, "n");
+                if (remStopsObj == null) remStopsObj = readFieldObj(item, "r");
+                obj.put("remain_station_num",
+                        remStopsObj instanceof Number ? ((Number) remStopsObj).intValue() : -1);
+
+                obj.put("remain_time", firstStr(callZeroArg(item, "o"), readFieldObj(item, "o")));
+                obj.put("arrive_time", firstStr(callZeroArg(item, "c"), readFieldObj(item, "y")));
+                obj.put("arrive_schedule", firstStr(callZeroArg(item, "b"), readFieldObj(item, "x")));
+
+                Object arrStatusObj = callZeroArg(item, "a");
+                if (arrStatusObj == null) arrStatusObj = readFieldObj(item, "s");
+                obj.put("arrival_status",
+                        arrStatusObj instanceof Number ? ((Number) arrStatusObj).intValue() : 0);
+
+                obj.put("etw_text", firstStr(callZeroArg(item, "e"), readFieldObj(item, "k")));
+                Object etwTimeObj = callZeroArg(item, "f");
+                if (etwTimeObj == null) etwTimeObj = readFieldObj(item, "j");
+                obj.put("etw_time",
+                        etwTimeObj instanceof Number ? ((Number) etwTimeObj).intValue() : -1);
+
+                obj.put("headway", firstStr(callZeroArg(item, "h"), readFieldObj(item, "g")));
+                Object stepIdxObj = readFieldObj(item, "A");
+                obj.put("step_index",
+                        stepIdxObj instanceof Number ? ((Number) stepIdxObj).intValue() : -1);
+
+                Object hasVehObj = callZeroArg(item, "g");
+                obj.put("has_vehicle", Boolean.TRUE.equals(hasVehObj));
+                arr.put(obj);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (arr.length() == 0) {
+            return null;
+        }
+        try {
+            final JSONObject root = new JSONObject();
+            root.put("oemRealtimeList", arr);
+            return root.toString();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object callZeroArg(Object obj, String methodName) {
+        try {
+            final Method m = obj.getClass().getMethod(methodName);
+            return m.invoke(obj);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object readFieldObj(Object obj, String fieldName) {
+        try {
+            final Field f = obj.getClass().getDeclaredField(fieldName);
+            f.setAccessible(true);
+            return f.get(obj);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String firstStr(Object... values) {
+        for (int i = 0; i < values.length; i++) {
+            if (values[i] instanceof String) {
+                final String t = ((String) values[i]).trim();
+                if (!t.isEmpty() && !"null".equalsIgnoreCase(t)) {
+                    return t;
+                }
+            }
+        }
+        return "";
     }
 
     private static void hookInnerClientDispatches(ClassLoader cl, Class<?> subscribeTypeClass,
@@ -395,6 +644,8 @@ public final class BaiduTransitHook {
                 @Override
                 public Object intercept(XposedInterface.Chain chain) throws Throwable {
                     try {
+                        sBusNavActive = false;
+                        sPendingInitialRealtime = false;
                         sendToOHealth(SCENE_END, 0, END_ALL, proc, xp);
                     } catch (Throwable ignored) {
                     }
@@ -494,6 +745,10 @@ public final class BaiduTransitHook {
                         final Object subType = chain.getArg(0);
                         final String val = subType != null ? readFieldString(subType, "mValue") : null;
                         if (val != null && ALLOWED_SUBSCRIBES.contains(val)) {
+                            if (SUBSCRIBE_BUS.equals(val)) {
+                                sBusNavActive = false;
+                                sPendingInitialRealtime = false;
+                            }
                             sendToOHealth(SCENE_END, 0, val, proc, xp);
                         }
                     } catch (Throwable t) {
