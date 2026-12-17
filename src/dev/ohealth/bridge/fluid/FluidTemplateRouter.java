@@ -2163,11 +2163,18 @@ final class FluidTemplateRouter {
      * {@code "bike"}（骑行）/ {@code "walk"}（步行）/ {@code "car"}（驾车）。
      */
     static byte[] drawNavModeIconPng(String mode) {
+        return drawNavModeIconPng(mode, 48);
+    }
+
+    static byte[] drawNavModeIconPng(String mode, int size) {
         try {
-            final int size = 48;
             final Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             final Canvas canvas = new Canvas(bmp);
             canvas.drawColor(0x00000000);
+            if (size != 48) {
+                final float scale = size / 48f;
+                canvas.scale(scale, scale);
+            }
 
             final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
             stroke.setColor(0xFFFFFFFF);

@@ -68,6 +68,7 @@ final class BaiduTransitBridge {
     private static final Pattern DUR_HOUR_PATTERN = Pattern.compile("(\\d+)\\s*(?:小时|时)");
     private static final Pattern DUR_MIN_PATTERN = Pattern.compile("(\\d+)\\s*(?:分钟|分)");
     private static final Pattern DUR_SEC_PATTERN = Pattern.compile("(\\d+)\\s*秒");
+    private static final Pattern STOPS_PATTERN = Pattern.compile("(\\d+)\\s*站");
 
     private static final AtomicBoolean REGISTERED = new AtomicBoolean(false);
     private static volatile ClassLoader sClassLoader;
@@ -103,13 +104,17 @@ final class BaiduTransitBridge {
 
     private static final class StepInfo {
         String lineName = "";
+        String direction = "";
         String startName = "";
         String endName = "";
         int stopNum = -1;
         int stepType = -1;
         int durationSec = -1;
+        int distanceMeters = -1;
         int lineColor = 0;
         boolean isSubway = false;
+        String entrancePort = "";
+        String exitPort = "";
     }
 
     private static final class TransitSession {
@@ -139,6 +144,8 @@ final class BaiduTransitBridge {
         String stepArriveClock = "";
         int etaRemainSec = -1;
         boolean inTransfer = false;
+        boolean waitingTransfer = false;
+        boolean navStarted = false;
         long lastBindMs = 0L;
 
         // 换乘步行/骑行引导信息（type=9 transferWalkBikeInfo）
@@ -150,12 +157,20 @@ final class BaiduTransitBridge {
         int transferBwalkFlag = 0;
 
         // 实时候车信息（type=4）
+        boolean rtIsSubway = false;
         String rtLineName = "";
         String rtStationName = "";
         int rtRemainStations = -1;
         int rtRemainSec = -1;
         String rtEtwText = "";
         String rtArriveClock = "";
+        int rtArrivalStatus = 0;
+        String rtArriveSchedule = "";
+        String rtHeadway = "";
+        String rtRealtimeText = "";
+        String rtDirection = "";
+        int rtStepIndex = -1;
+        long rtOemUpdatedMs = 0L;
 
         int lastVibFp = 0;
         String lastRenderSig = "";
@@ -187,6 +202,8 @@ final class BaiduTransitBridge {
             stepArriveClock = "";
             etaRemainSec = -1;
             inTransfer = false;
+            waitingTransfer = false;
+            navStarted = false;
             lastBindMs = 0L;
             transferGuideInfo = "";
             transferDisInfo = "";
@@ -194,14 +211,26 @@ final class BaiduTransitBridge {
             transferTimeInfo = "";
             transferIconBase64 = "";
             transferBwalkFlag = 0;
+            clearRealtime();
+            lastVibFp = 0;
+            lastRenderSig = "";
+        }
+
+        void clearRealtime() {
+            rtIsSubway = false;
             rtLineName = "";
             rtStationName = "";
             rtRemainStations = -1;
             rtRemainSec = -1;
             rtEtwText = "";
             rtArriveClock = "";
-            lastVibFp = 0;
-            lastRenderSig = "";
+            rtArrivalStatus = 0;
+            rtArriveSchedule = "";
+            rtHeadway = "";
+            rtRealtimeText = "";
+            rtDirection = "";
+            rtStepIndex = -1;
+            rtOemUpdatedMs = 0L;
         }
 
         StepInfo currentStep() {
@@ -654,12 +683,16 @@ final class BaiduTransitBridge {
             removeBusCard(cl, "bus type=" + type);
             return;
         }
+        if (type == 4 && !sBusSession.navStarted) {
+            return;
+        }
 
         sBusLastActiveMs = System.currentTimeMillis();
 
         switch (type) {
             case 1: // NAV_START
                 sBusSession.reset();
+                sBusSession.navStarted = true;
                 if (sTransport != null && sContext != null) {
                     sTransport.clearBaiduFocusCards(sContext);
                 }
@@ -670,18 +703,37 @@ final class BaiduTransitBridge {
                 return;
             case 3: // BIND_DATA（当前所在站 / 剩余站数 / 进出站口）
                 parseBindData(root, sBusSession);
+                sBusSession.navStarted = true;
                 sBusSession.lastBindMs = System.currentTimeMillis();
                 sBusSession.inTransfer = false;
+                final StepInfo curStepBind = sBusSession.currentStep();
+                if (curStepBind != null && !curStepBind.lineName.isEmpty()) {
+                    final boolean atTransferAlighting = sBusSession.waitingTransfer
+                            || (sBusSession.remainStations <= 0 && !sBusSession.isStartPoint
+                            && sBusSession.nextTransitStep() != null
+                            && (sBusSession.isEndPoint || sBusSession.maxRemainInStep > 0
+                            || sameStationName(sBusSession.curStation, curStepBind.endName)));
+                    if (!atTransferAlighting) {
+                        sBusSession.clearRealtime();
+                    }
+                }
                 pushTransitCard(cl, sBusSession, false);
                 return;
             case 4: // REALTIME（实时公交/地铁到站）
-                parseRealtime(root, sBusSession);
                 final StepInfo cur = sBusSession.currentStep();
-                final boolean onTransitStep = cur != null && !cur.lineName.isEmpty()
-                        && !sBusSession.isStartPoint;
-                final boolean ridingRecent = onTransitStep && !sBusSession.curStation.isEmpty()
-                        && (System.currentTimeMillis() - sBusSession.lastBindMs) < RIDING_PRIORITY_MS;
-                if (!ridingRecent) {
+                final boolean isRidingTransit = cur != null && !cur.lineName.isEmpty()
+                        && !sBusSession.inTransfer && !sBusSession.waitingTransfer;
+                if (isRidingTransit || sBusSession.isFinalStep) {
+                    return;
+                }
+                parseRealtime(root, sBusSession);
+                if (sBusSession.lastBindMs <= 0L && !sBusCardInjected) {
+                    return;
+                }
+                if (!sBusSession.steps.isEmpty() && (cur == null || cur.lineName.isEmpty()
+                        || sBusSession.inTransfer || sBusSession.waitingTransfer)) {
+                    pushTransitCard(cl, sBusSession, sBusSession.inTransfer);
+                } else if (sBusSession.steps.isEmpty()) {
                     pushRealtimeCard(cl, sBusSession);
                 }
                 return;
@@ -692,6 +744,7 @@ final class BaiduTransitBridge {
                 }
                 return;
             case 9: // TRANSFER（换乘提示 + transferWalkBikeInfo 换乘步行/骑行引导）
+                sBusSession.navStarted = true;
                 sBusSession.inTransfer = true;
                 parseBindData(root, sBusSession);
                 parseTransferWalkBike(root, sBusSession);
@@ -981,6 +1034,18 @@ final class BaiduTransitBridge {
                                                        byte[] arrowPng, byte[] appIcon,
                                                        int progress, int accentColor,
                                                        int redLightSeconds) {
+        return build2NodeNavSpec(sceneName, mode, line1, line2, remainSummary,
+                distText, turnSearchText, arrowPng, appIcon, progress, accentColor,
+                redLightSeconds, "目的地");
+    }
+
+    private static FluidTemplateSpec build2NodeNavSpec(String sceneName, String mode,
+                                                       String line1, String line2,
+                                                       String remainSummary,
+                                                       String distText, String turnSearchText,
+                                                       byte[] arrowPng, byte[] appIcon,
+                                                       int progress, int accentColor,
+                                                       int redLightSeconds, String rightNodeLabel) {
         final FluidTemplateSpec spec = new FluidTemplateSpec(sceneName, "center:common");
         spec.addText("B1", line1, 0xFFFFFFFF, 0);
         if (!line2.isEmpty()) {
@@ -1018,9 +1083,11 @@ final class BaiduTransitBridge {
         //   1) 将转向箭头 D1 放在左侧、双行文字放在右侧；
         //   2) 绘制 2 节点单段进度条（起点 ○ ────── 终点 ○）；
         //   3) 用 percent (0~100) 实时驱动 D12 出行图标沿进度条滑动；
-        //   4) 将 KEY_D13_NODES[0] 左对齐、[1]("目的地") 右对齐。
+        //   4) 将 KEY_D13_NODES[0] 左对齐、[1] 右对齐。
         final int safePct = clampPercent(progress);
         final byte[] d12 = FluidTemplateRouter.drawNavModeIconPng(mode);
+        final String safeRight = (rightNodeLabel != null && !rightNodeLabel.isEmpty())
+                ? rightNodeLabel : "目的地";
         spec.process = new FluidTemplateSpec.ProcessSpec(
                 1,
                 1,
@@ -1028,7 +1095,7 @@ final class BaiduTransitBridge {
                 0x33FFFFFF,
                 accentColor,
                 d12,
-                new String[]{shortStr(remainSummary, 16), "目的地"}
+                new String[]{shortStr(remainSummary, 16), safeRight}
         );
         spec.setGradient(0xFF19222C, 0xFF0C1016);
         spec.legacyB1 = line1;
@@ -1291,9 +1358,17 @@ final class BaiduTransitBridge {
         final StepInfo info = new StepInfo();
         info.stepType = stepObj.optInt("type", -1);
         info.durationSec = parseDurationSeconds(stepObj.opt("duration"));
+        int distMeters = stepObj.has("distance") ? stepObj.optInt("distance", -1) : -1;
+        if (distMeters < 0) {
+            distMeters = parseDistanceMeters(stepObj.optString("distance", ""));
+        }
+        info.distanceMeters = distMeters;
         final JSONObject vehicle = stepObj.optJSONObject("vehicle");
         if (vehicle != null) {
             info.lineName = vehicle.optString("name", "").trim();
+            info.direction = firstNonEmpty(
+                    vehicle.optString("direct_text", ""),
+                    stepObj.optString("direct_text", ""));
             info.startName = vehicle.optString("start_name", "").trim();
             info.endName = vehicle.optString("end_name", "").trim();
             info.stopNum = vehicle.optInt("stop_num", -1);
@@ -1306,6 +1381,28 @@ final class BaiduTransitBridge {
                     || info.lineName.contains("地铁")
                     || info.lineName.contains("号线")
                     || info.lineName.contains("轻轨");
+            final JSONObject startInfo = stepObj.optJSONObject("start_info");
+            info.entrancePort = firstNonEmpty(
+                    extractPortName(vehicle, "entrance_port"),
+                    extractPortName(stepObj, "entrance_port"),
+                    extractPortName(stepObj, "start_port_name"),
+                    extractPortName(stepObj, "get_on_entrance"),
+                    extractPortName(vehicle, "start_port_name"),
+                    extractPortName(vehicle, "get_on_entrance"),
+                    startInfo != null ? startInfo.optString("in_name", "") : "",
+                    startInfo != null ? startInfo.optString("port_name", "") : ""
+            );
+            final JSONObject endInfo = stepObj.optJSONObject("end_info");
+            info.exitPort = firstNonEmpty(
+                    extractPortName(vehicle, "exit_port"),
+                    extractPortName(stepObj, "exit_port"),
+                    extractPortName(stepObj, "end_port_name"),
+                    extractPortName(stepObj, "get_off_entrance"),
+                    extractPortName(vehicle, "end_port_name"),
+                    extractPortName(vehicle, "get_off_entrance"),
+                    endInfo != null ? endInfo.optString("out_name", "") : "",
+                    endInfo != null ? endInfo.optString("port_name", "") : ""
+            );
         }
         out.add(info);
     }
@@ -1324,6 +1421,11 @@ final class BaiduTransitBridge {
                 session.stepArriveClock = "";
                 session.isTransferStation = false;
                 session.stationIndexInStep = -1;
+                session.isSubway = false;
+                session.entrancePort = "";
+                session.exitPort = "";
+                session.waitingTransfer = false;
+                session.lastVibFp = 0;
             }
         }
         session.stepType = bind.optInt("step_type", session.stepType);
@@ -1362,11 +1464,11 @@ final class BaiduTransitBridge {
         if (!dis.isEmpty()) {
             session.remainDis = dis;
         }
-        final String startPort = bind.optString("start_port_name", "").trim();
+        final String startPort = extractPortName(bind, "start_port_name");
         if (!startPort.isEmpty()) {
             session.entrancePort = startPort;
         }
-        final String endPort = bind.optString("end_port_name", "").trim();
+        final String endPort = extractPortName(bind, "end_port_name");
         if (!endPort.isEmpty()) {
             session.exitPort = endPort;
         }
@@ -1427,14 +1529,17 @@ final class BaiduTransitBridge {
     }
 
     private static void parseRealtime(JSONObject root, TransitSession session) {
-        final JSONArray list = root.optJSONArray("extRealtimeInfoList");
+        final JSONArray oemList = root.optJSONArray("oemRealtimeList");
+        final boolean isOem = oemList != null && oemList.length() > 0;
+        final JSONArray list = isOem ? oemList : root.optJSONArray("extRealtimeInfoList");
         if (list == null || list.length() == 0) {
             return;
         }
         final StepInfo cur = session.currentStep();
         final int targetStepIdx;
         if (session.stepIndex >= 0) {
-            if (cur != null && !cur.lineName.isEmpty()) {
+            if (cur != null && !cur.lineName.isEmpty()
+                    && !session.inTransfer && !session.waitingTransfer) {
                 targetStepIdx = session.stepIndex;
             } else {
                 targetStepIdx = session.nextTransitStepIndex();
@@ -1442,42 +1547,223 @@ final class BaiduTransitBridge {
         } else {
             targetStepIdx = -1;
         }
-        JSONObject item = null;
-        if (targetStepIdx >= 0) {
-            for (int i = 0; i < list.length(); i++) {
-                final JSONObject cand = list.optJSONObject(i);
-                if (cand != null && cand.optInt("step_index", -1) == targetStepIdx) {
-                    item = cand;
-                    break;
-                }
-            }
-        }
-        if (item == null) {
-            item = list.optJSONObject(0);
-        }
+        final StepInfo targetStep = (targetStepIdx >= 0 && targetStepIdx < session.steps.size())
+                ? session.steps.get(targetStepIdx) : null;
+        final JSONObject item = pickBestRealtimeItem(list, targetStepIdx, targetStep);
         if (item == null) {
             return;
         }
-        final String line = item.optString("line_name", "").trim();
-        if (!line.isEmpty()) {
-            session.rtLineName = line;
+        final String candLine = firstNonEmpty(
+                item.optString("line_name", ""),
+                item.optString("lineName", ""));
+        final String candDir = firstNonEmpty(
+                item.optString("lineDirection", ""),
+                item.optString("line_direction", ""),
+                item.optString("direct_text", ""));
+        final boolean hasFreshOem = (System.currentTimeMillis() - session.rtOemUpdatedMs) < 15000L;
+        final boolean sameOemTarget = (session.rtStepIndex >= 0 && targetStepIdx >= 0
+                && session.rtStepIndex == targetStepIdx)
+                || sameLineName(session.rtLineName, candLine);
+        if (!isOem && hasFreshOem && sameOemTarget
+                && (session.rtRemainStations >= 0 || session.rtRemainSec > 0)) {
+            final boolean lineSwitched = !candLine.isEmpty()
+                    && !sameLineName(session.rtLineName, candLine);
+            if (!candLine.isEmpty()) {
+                session.rtLineName = candLine;
+            }
+            if (!candDir.isEmpty()) {
+                session.rtDirection = candDir;
+            }
+            if (lineSwitched) {
+                session.rtRemainStations = -1;
+                session.rtRemainSec = -1;
+                session.rtArrivalStatus = 0;
+            }
+            final String rtTextOnly = firstNonEmpty(
+                    item.optString("realtimeText", ""),
+                    item.optString("etw_text", ""));
+            if (!rtTextOnly.isEmpty()) {
+                session.rtRealtimeText = rtTextOnly;
+                if (isHeadwayOrStatusText(rtTextOnly)) {
+                    session.rtRemainSec = -1;
+                    session.rtRemainStations = -1;
+                    session.rtArrivalStatus = 0;
+                } else {
+                    if (rtTextOnly.contains("即将") || rtTextOnly.contains("到站")
+                            || rtTextOnly.contains("进站")) {
+                        session.rtArrivalStatus = 1;
+                    }
+                    final int parsedStops = parseRemainStopsFromText(rtTextOnly);
+                    if (parsedStops >= 0) {
+                        session.rtRemainStations = parsedStops;
+                    }
+                    final int parsedSec = parseDurationSeconds(rtTextOnly);
+                    if (parsedSec > 0) {
+                        session.rtRemainSec = parsedSec;
+                    }
+                }
+            }
+            return;
         }
-        final String st = item.optString("station_name", "").trim();
-        if (!st.isEmpty()) {
-            session.rtStationName = st;
+
+        session.clearRealtime();
+        session.rtDirection = candDir;
+        if (isOem) {
+            session.rtOemUpdatedMs = System.currentTimeMillis();
         }
-        if (item.has("remain_station_num")) {
-            session.rtRemainStations = item.optInt("remain_station_num", -1);
+        final boolean hasVehicle = !isOem || item.optBoolean("has_vehicle", true);
+        final String rawType = firstNonEmpty(
+                item.optString("type", ""),
+                item.optString("vehicleType", ""));
+        final String line = candLine;
+        session.rtLineName = line;
+        session.rtIsSubway = "SUBWAY".equalsIgnoreCase(rawType)
+                || line.contains("地铁") || line.contains("号线") || line.contains("轻轨");
+        session.rtStationName = firstNonEmpty(
+                item.optString("station_name", ""),
+                item.optString("stationName", ""));
+        final int stepIdx = item.optInt("step_index", -1);
+        session.rtStepIndex = stepIdx >= 0 ? stepIdx : targetStepIdx;
+        if (hasVehicle && item.has("remain_station_num")) {
+            final int rawStops = item.optInt("remain_station_num", -1);
+            session.rtRemainStations = rawStops >= 0 ? (isOem ? (rawStops + 1) : rawStops) : -1;
         }
-        int rtSec = parseDurationSeconds(item.opt("remain_time"));
-        if (rtSec <= 0) {
-            rtSec = item.optInt("etw_time", -1);
+        session.rtEtwText = firstNonEmpty(
+                item.optString("etw_text", ""),
+                item.optString("etwText", ""));
+        final String remTimeRaw = item.optString("remain_time", "").trim();
+        if (hasVehicle && !isHeadwayOrStatusText(remTimeRaw)) {
+            int rtSec = parseDurationSeconds(item.opt("remain_time"));
+            if (rtSec <= 0 && !isHeadwayOrStatusText(session.rtEtwText)) {
+                rtSec = item.optInt("etw_time", -1);
+            }
+            if (rtSec > 0) {
+                session.rtRemainSec = rtSec;
+            }
         }
-        if (rtSec > 0) {
-            session.rtRemainSec = rtSec;
+        session.rtArriveClock = extractClockTime(firstNonEmpty(
+                item.optString("arrive_time", ""),
+                item.optString("arriveTime", "")));
+        session.rtArrivalStatus = item.optInt("arrival_status", 0);
+        session.rtArriveSchedule = item.optString("arrive_schedule", "").trim();
+        session.rtHeadway = item.optString("headway", "").trim();
+        session.rtRealtimeText = firstNonEmpty(
+                item.optString("realtimeText", ""),
+                item.optString("realtime_text", ""));
+        final boolean headwayOrStatus = isHeadwayOrStatusText(session.rtRealtimeText)
+                || isHeadwayOrStatusText(session.rtEtwText);
+        if (headwayOrStatus) {
+            session.rtRemainSec = -1;
+            session.rtRemainStations = -1;
+            session.rtArrivalStatus = 0;
+        } else {
+            if (session.rtArrivalStatus != 1 && (remTimeRaw.contains("即将")
+                    || remTimeRaw.contains("0分钟")
+                    || session.rtRealtimeText.contains("即将")
+                    || session.rtRealtimeText.contains("到站")
+                    || session.rtRealtimeText.contains("进站"))) {
+                session.rtArrivalStatus = 1;
+            }
+            if (hasVehicle && session.rtRemainSec <= 0 && !session.rtRealtimeText.isEmpty()) {
+                final int parsedSec = parseDurationSeconds(session.rtRealtimeText);
+                if (parsedSec > 0) {
+                    session.rtRemainSec = parsedSec;
+                }
+            }
+            if (hasVehicle && session.rtRemainStations < 0) {
+                final int parsedStops = parseRemainStopsFromText(
+                        !session.rtRealtimeText.isEmpty() ? session.rtRealtimeText : session.rtEtwText);
+                if (parsedStops >= 0) {
+                    session.rtRemainStations = parsedStops;
+                }
+            }
         }
-        session.rtEtwText = item.optString("etw_text", "").trim();
-        session.rtArriveClock = extractClockTime(item.optString("arrive_time", ""));
+        if (session.rtArriveClock.isEmpty() && !session.rtRealtimeText.isEmpty()) {
+            session.rtArriveClock = extractClockTime(session.rtRealtimeText);
+        }
+        if (isOem && !hasVehicle && session.rtRealtimeText.isEmpty() && session.rtEtwText.isEmpty()) {
+            session.rtRealtimeText = "等待首站发车";
+        }
+        Log.i(TAG, "[BAIDU_RT] oem=" + isOem + " line=" + session.rtLineName
+                + " stops=" + session.rtRemainStations + " sec=" + session.rtRemainSec
+                + " status=" + session.rtArrivalStatus + " step=" + session.rtStepIndex
+                + " rtText=" + session.rtRealtimeText);
+    }
+
+    private static boolean isHeadwayOrStatusText(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        return text.contains("等待")
+                || text.contains("发车")
+                || text.contains("一趟")
+                || text.contains("一班")
+                || text.contains("间隔")
+                || text.contains("信号中断")
+                || text.contains("停运")
+                || text.contains("暂未");
+    }
+
+    private static int parseRemainStopsFromText(String text) {
+        if (text == null || text.isEmpty()) {
+            return -1;
+        }
+        final Matcher m = STOPS_PATTERN.matcher(text);
+        if (!m.find()) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(m.group(1));
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+    }
+
+    private static JSONObject pickBestRealtimeItem(JSONArray list, int targetStepIdx, StepInfo targetStep) {
+        boolean hasAnyStepIndex = false;
+        for (int i = 0; i < list.length(); i++) {
+            final JSONObject cand = list.optJSONObject(i);
+            if (cand != null && cand.optInt("step_index", -1) >= 0) {
+                hasAnyStepIndex = true;
+                break;
+            }
+        }
+        final boolean mixedBusCandidates = !hasAnyStepIndex && targetStep != null && !targetStep.isSubway;
+        JSONObject bestMatched = null;
+        int bestScore = Integer.MIN_VALUE;
+        for (int i = 0; i < list.length(); i++) {
+            final JSONObject cand = list.optJSONObject(i);
+            if (cand == null) continue;
+            final int candStep = cand.optInt("step_index", -1);
+            final String candLine = firstNonEmpty(
+                    cand.optString("line_name", ""),
+                    cand.optString("lineName", ""));
+            final boolean stepMatch = targetStepIdx >= 0 && candStep == targetStepIdx;
+            final boolean lineMatch = targetStep != null && !targetStep.lineName.isEmpty()
+                    && sameLineName(candLine, targetStep.lineName);
+            if (!mixedBusCandidates && !stepMatch && !lineMatch) continue;
+            int score;
+            if (mixedBusCandidates) {
+                score = Math.max(0, 20 - i) + (lineMatch ? 5 : 0);
+            } else {
+                score = stepMatch ? 1000 : 500;
+            }
+            if (cand.optBoolean("has_vehicle", false)) score += 200;
+            int stops = cand.optInt("remain_station_num", -1);
+            final String candRtText = firstNonEmpty(
+                    cand.optString("realtimeText", ""),
+                    cand.optString("etw_text", ""));
+            if (stops < 0 && !candRtText.isEmpty()) {
+                stops = parseRemainStopsFromText(candRtText);
+            }
+            if (stops >= 0) score += 100 - Math.min(99, stops);
+            if (!cand.optString("remain_time", "").trim().isEmpty() || !candRtText.isEmpty()) score += 50;
+            if (score > bestScore) {
+                bestScore = score;
+                bestMatched = cand;
+            }
+        }
+        return bestMatched != null ? bestMatched : list.optJSONObject(0);
     }
 
     private static void parseEta(JSONObject root, TransitSession session) {
@@ -1562,6 +1848,12 @@ final class BaiduTransitBridge {
                 ? effectiveStep.endName
                 : (!s.endPointName.isEmpty() ? s.endPointName : (nextStep != null ? "换乘站" : "下车站"));
         final boolean hasTransfer = nextStep != null || (s.steps.isEmpty() && s.isTransferStation);
+        final String effectiveExitPort = firstNonEmpty(
+                effectiveStep != null ? effectiveStep.exitPort : "",
+                s.exitPort);
+        final String subwayExitLabel = isSubway ? formatExitPort(effectiveExitPort) : "";
+        final boolean isSameStationTransfer = hasTransfer
+                && computeSameStationTransfer(s, effectiveStep, nextStep, endName, subwayExitLabel);
 
         final byte[] appIcon = appIcon();
         final byte[] icon = appIcon != null
@@ -1631,13 +1923,19 @@ final class BaiduTransitBridge {
                 injectBusIfChanged(cl, s, line1, line2, walkSpec, 8300 + Math.max(0, s.stepIndex));
                 return;
             }
+            if (nextStep != null) {
+                s.waitingTransfer = true;
+                pushTransitWalkStepCard(cl, s, nextStep, true, isSameStationTransfer);
+                return;
+            }
 
             spec = new FluidTemplateSpec("transit-arrive", "center:public-transit-arrive");
             final String statusText = nextLine.isEmpty() ? "请准备换乘" : ("换乘 " + nextLine);
             final String mainTitle = !s.curStation.isEmpty() ? s.curStation : endName;
             title = mainTitle + " " + statusText;
+            final String exitDisp = !subwayExitLabel.isEmpty() ? subwayExitLabel : effectiveExitPort;
             body = !s.entrancePort.isEmpty() ? ("进站口 " + s.entrancePort)
-                    : (!s.exitPort.isEmpty() ? ("出站口 " + s.exitPort) : statusText);
+                    : (!exitDisp.isEmpty() ? ("出站口 " + exitDisp) : statusText);
 
             spec.addSpanText("B1", mainTitle + " 换乘", Arrays.asList(
                     new FluidTemplateSpec.SpanItem(" 换乘 ", 0xFFFFFFFF, 0xFFFF9800),
@@ -1666,17 +1964,24 @@ final class BaiduTransitBridge {
             spec.defaultC = title;
             vibFp = 8300 + Math.max(0, s.stepIndex);
         } else if (isArrived) {
+            if (hasTransfer && nextStep != null) {
+                s.waitingTransfer = true;
+                pushTransitWalkStepCard(cl, s, nextStep, true, isSameStationTransfer);
+                return;
+            }
             spec = new FluidTemplateSpec("transit-arrive", "center:public-transit-arrive");
             final String mainTitle = !s.curStation.isEmpty() ? s.curStation : endName;
             final String nextLine = nextStep != null ? nextStep.lineName : "";
             final String statusText;
+            final String exitSuffix = !subwayExitLabel.isEmpty() && !isSameStationTransfer
+                    ? (" · 出口 " + subwayExitLabel)
+                    : (!effectiveExitPort.isEmpty() ? (" · " + effectiveExitPort) : "");
             if (hasTransfer && !nextLine.isEmpty()) {
-                statusText = "下车换乘 " + nextLine
-                        + (!s.exitPort.isEmpty() ? (" · " + s.exitPort) : "");
+                statusText = "下车换乘 " + nextLine + exitSuffix;
             } else if (hasTransfer) {
-                statusText = !s.exitPort.isEmpty() ? ("已到换乘站 · " + s.exitPort) : "已到换乘站 · 请下车换乘";
+                statusText = !exitSuffix.isEmpty() ? ("已到换乘站" + exitSuffix) : "已到换乘站 · 请下车换乘";
             } else {
-                statusText = !s.exitPort.isEmpty() ? ("已到站 · " + s.exitPort) : "已到站 · 请下车";
+                statusText = !exitSuffix.isEmpty() ? ("已到站" + exitSuffix) : "已到站 · 请下车";
             }
             title = (hasTransfer ? "换乘 " : (lineName + " ")) + mainTitle;
             body = statusText;
@@ -1718,6 +2023,7 @@ final class BaiduTransitBridge {
             spec.defaultC = title;
             vibFp = hasTransfer ? (8300 + Math.max(0, s.stepIndex)) : 8200;
         } else {
+            s.waitingTransfer = false;
             spec = new FluidTemplateSpec("public-transit", "center:public-transit1");
             final String curNode = !s.curStation.isEmpty()
                     ? s.curStation : (!startName.isEmpty() ? startName : lineName);
@@ -1727,9 +2033,17 @@ final class BaiduTransitBridge {
                     : (effectiveStep != null && effectiveStep.stopNum > 0 && atStartStation
                     ? effectiveStep.stopNum : -1);
             final String remainLabel = displayRemain > 0 ? ("剩" + displayRemain + "站") : "";
-            final String headerRight = !remainLabel.isEmpty()
-                    ? (remainLabel + " · 下站" + shortStr(midNode, 6))
-                    : ("下一站 " + shortStr(midNode, 8));
+            final boolean isArrivingSoon = displayRemain == 1
+                    || (displayRemain <= 1 && !atStartStation && sameStationName(midNode, endName));
+            final boolean showSubwayExit = isSubway && !subwayExitLabel.isEmpty() && !isSameStationTransfer;
+            final String headerRight;
+            if (isArrivingSoon && showSubwayExit) {
+                headerRight = "即将到站 · " + shortStr(endName, 5) + " " + subwayExitLabel;
+            } else if (!remainLabel.isEmpty()) {
+                headerRight = remainLabel + " · 下站" + shortStr(midNode, 6);
+            } else {
+                headerRight = "下一站 " + shortStr(midNode, 8);
+            }
             title = lineName + " " + headerRight;
 
             final StringBuilder sub = new StringBuilder();
@@ -1741,9 +2055,13 @@ final class BaiduTransitBridge {
             if (hasTransfer && nextStep != null && !nextStep.lineName.isEmpty()) {
                 if (sub.length() > 0) sub.append(" · ");
                 sub.append("换乘").append(nextStep.lineName);
-            } else if (!s.exitPort.isEmpty()) {
+            }
+            if (showSubwayExit && (isArrivingSoon || !hasTransfer)) {
                 if (sub.length() > 0) sub.append(" · ");
-                sub.append(s.exitPort);
+                sub.append("出口 ").append(subwayExitLabel);
+            } else if (!hasTransfer && !effectiveExitPort.isEmpty()) {
+                if (sub.length() > 0) sub.append(" · ");
+                sub.append(effectiveExitPort);
             }
             if (!s.etaText.isEmpty()) {
                 if (sub.length() > 0) sub.append(" · ");
@@ -1759,31 +2077,21 @@ final class BaiduTransitBridge {
             spec.addText("C2", body, 0xCCFFFFFF, 0);
 
             // 真实站点进度条：
-            // - 若存在换乘：中间换乘节点（⇄）展示真实换乘站名，末尾接「步行」（有步行换乘段）
-            //   或中间标注「同站换乘」末尾接下一段下车站终点（同站换乘）。
+            // - 若存在换乘：中间换乘节点（⇄）直接展示「同站换乘」或「步行换乘」，末尾接下一段下车站终点，
+            //   不再单独切分一段「步行」，跨方式换乘（地铁⇄公交）固定归为「步行换乘」。
             // - 无换乘：当前站 → 下一站 → 下车站。
             final String[] nodes;
             final int[] colors;
             final boolean[] transfers;
             final int[] types;
             if (hasTransfer && nextStep != null) {
-                final int nextIdx = s.nextTransitStepIndex();
-                final boolean hasWalkBetween = nextIdx > s.stepIndex + 1;
-                final boolean sameStation = sameStationName(endName, nextStep.startName);
-                final boolean isSameStationTransfer = sameStation
-                        || (!hasWalkBetween && nextStep.startName.isEmpty());
-                if (isSameStationTransfer) {
-                    final String nextEnd = !nextStep.endName.isEmpty()
-                            ? shortStr(nextStep.endName, 6)
-                            : (!nextStep.lineName.isEmpty() ? shortStr(nextStep.lineName, 6) : "目的地");
-                    final int nextColor = nextStep.lineColor != 0
-                            ? nextStep.lineColor : (nextStep.isSubway ? 0xFF18C964 : 0xFF009DFF);
-                    nodes = new String[]{shortStr(curNode, 6), "同站换乘", nextEnd};
-                    colors = new int[]{lineColor, lineColor, nextColor};
-                } else {
-                    nodes = new String[]{shortStr(curNode, 6), shortStr(endName, 6), "步行"};
-                    colors = new int[]{lineColor, lineColor, 0xFFFF9800};
-                }
+                final String nextEnd = !nextStep.endName.isEmpty()
+                        ? shortStr(nextStep.endName, 6)
+                        : (!nextStep.lineName.isEmpty() ? shortStr(nextStep.lineName, 6) : "目的地");
+                final int nextColor = nextStep.lineColor != 0
+                        ? nextStep.lineColor : (nextStep.isSubway ? 0xFF18C964 : 0xFF009DFF);
+                nodes = new String[]{shortStr(curNode, 6), isSameStationTransfer ? "同站换乘" : "步行换乘", nextEnd};
+                colors = new int[]{lineColor, lineColor, nextColor};
                 transfers = new boolean[]{false, true, false};
                 types = new int[]{0, 1, 2};
             } else if (sameStationName(midNode, endName)) {
@@ -1803,12 +2111,17 @@ final class BaiduTransitBridge {
             spec.transitProcess = new FluidTemplateSpec.TransitProcessSpec(
                     nodes, colors, transfers, types, 0, isAtStation, hasTransfer);
 
-            // 桌面指示窗不显示车次/地铁线路名，只保留「剩余几站 + 当前段到达时间」
+            // 桌面指示窗不显示车次/地铁线路名，只保留「剩余几站 + 当前段到达时间/即将到站地铁出口」
             final String segArrivalClock = resolveCurrentSegmentArrivalClock(
                     s, effectiveStep, displayRemain, hasTransfer);
-            final String rightMetric = !segArrivalClock.isEmpty()
-                    ? segArrivalClock
-                    : compactEtaLabel(!s.etaText.isEmpty() ? s.etaText : s.totalDur);
+            final String rightMetric;
+            if (isArrivingSoon && showSubwayExit) {
+                rightMetric = subwayExitLabel;
+            } else {
+                rightMetric = !segArrivalClock.isEmpty()
+                        ? segArrivalClock
+                        : compactEtaLabel(!s.etaText.isEmpty() ? s.etaText : s.totalDur);
+            }
             if (!remainLabel.isEmpty()) {
                 spec.indicatorText = remainLabel;
                 spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
@@ -1831,41 +2144,160 @@ final class BaiduTransitBridge {
             spec.legacyB1 = title;
             spec.legacyC1 = body;
             spec.defaultC = title;
-            vibFp = transitVibFp(displayRemain);
+            vibFp = isArrivingSoon ? 8101 : transitVibFp(displayRemain);
         }
 
         injectBusIfChanged(cl, s, title, body, spec, vibFp);
     }
 
+    private static boolean computeSameStationTransfer(TransitSession s, StepInfo curStep,
+                                                      StepInfo nextStep, String endName,
+                                                      String subwayExitLabel) {
+        if (nextStep == null) {
+            return false;
+        }
+        final boolean isSubway = s.isSubway || (curStep != null && curStep.isSubway);
+        if (isSubway != nextStep.isSubway) {
+            return false;
+        }
+        final int nextIdx = s.nextTransitStepIndex();
+        final boolean hasWalkBetween = nextIdx > s.stepIndex + 1;
+        final boolean sameStation = sameStationName(endName, nextStep.startName);
+        if (!hasWalkBetween && nextStep.startName.isEmpty()) {
+            return true;
+        }
+        if (!sameStation) {
+            return false;
+        }
+        if (isSubway) {
+            return !hasWalkBetween || subwayExitLabel.isEmpty();
+        }
+        if (!hasWalkBetween) {
+            return true;
+        }
+        int walkMeters = 0;
+        boolean hasDist = false;
+        for (int i = s.stepIndex + 1; i < nextIdx && i < s.steps.size(); i++) {
+            final int d = s.steps.get(i).distanceMeters;
+            if (d >= 0) {
+                walkMeters += d;
+                hasDist = true;
+            }
+        }
+        return !hasDist || walkMeters <= 60;
+    }
+
     /** 公交/地铁行程中的步行衔接段（含两段乘车之间的「换乘步行」以及起终点步行）。 */
     private static void pushTransitWalkStepCard(ClassLoader cl, TransitSession s, StepInfo nextStep) {
+        pushTransitWalkStepCard(cl, s, nextStep, false, false);
+    }
+
+    private static void pushTransitWalkStepCard(ClassLoader cl, TransitSession s, StepInfo nextStep,
+                                                boolean isTransferArrival, boolean isSameStationTransfer) {
         final StepInfo prevStep = s.prevTransitStep();
-        final boolean isTransferWalk = prevStep != null && nextStep != null
-                && !nextStep.lineName.isEmpty();
+        final boolean isTransferWalk = isTransferArrival
+                || (prevStep != null && nextStep != null && !nextStep.lineName.isEmpty());
         final String destName = !s.endPointName.isEmpty()
                 ? s.endPointName
                 : (nextStep != null && !nextStep.startName.isEmpty() ? nextStep.startName : "目的地");
+        final String fullStationLabel;
+        if (nextStep != null) {
+            String baseStation = !nextStep.startName.isEmpty() ? nextStep.startName : destName;
+            if (nextStep.isSubway && !baseStation.isEmpty()
+                    && !"目的地".equals(baseStation) && !baseStation.endsWith("站")) {
+                baseStation = baseStation + "站";
+            }
+            final String entranceRaw = isTransferArrival
+                    ? firstNonEmpty(nextStep.entrancePort, s.entrancePort)
+                    : firstNonEmpty(nextStep.entrancePort, s.exitPort, s.entrancePort);
+            final String entranceLabel = nextStep.isSubway ? formatExitPort(entranceRaw) : "";
+            fullStationLabel = (!entranceLabel.isEmpty() && !baseStation.contains(entranceLabel))
+                    ? (baseStation + "(" + entranceLabel + ")")
+                    : baseStation;
+        } else {
+            fullStationLabel = !destName.isEmpty() ? destName : "目的地";
+        }
+
         final String line1;
         final String line2;
-        if (s.isFinalStep && s.isEndPoint) {
+        String nextLabelForInd = "";
+        if (s.isFinalStep && s.isEndPoint && !isTransferArrival) {
             line1 = "已到达目的地";
             line2 = "本次行程结束";
-        } else if (isTransferWalk) {
-            line1 = "换乘 " + nextStep.lineName;
-            line2 = "步行前往 " + shortStr(destName, 8)
-                    + (!s.entrancePort.isEmpty() ? (" · " + s.entrancePort) : "");
+        } else if (nextStep != null) {
+            final String nextLabel = formatNextVehicleLabel(s, nextStep);
+            nextLabelForInd = nextLabel;
+            final boolean rtSwitchedLine = !nextLabel.isEmpty() && !s.rtLineName.isEmpty()
+                    && !sameLineName(s.rtLineName, nextStep.lineName);
+            final String displayLineRaw = (!nextLabel.isEmpty() && !s.rtLineName.isEmpty())
+                    ? s.rtLineName : nextStep.lineName;
+            final String linePrefix = compactLinePrefix(displayLineRaw);
+            if (!nextLabel.isEmpty()) {
+                line1 = !linePrefix.isEmpty() ? (nextLabel + " " + linePrefix) : nextLabel;
+            } else if (!linePrefix.isEmpty()) {
+                line1 = linePrefix;
+            } else {
+                line1 = isTransferWalk ? "步行换乘" : "候车";
+            }
+            final String rawDir = rtSwitchedLine
+                    ? firstNonEmpty(s.rtDirection, nextStep.direction)
+                    : firstNonEmpty(nextStep.direction,
+                    isRealtimeMatchingNextStep(s, nextStep) ? s.rtDirection : "");
+            final String dirLabel = formatDirectionLabel(rawDir);
+            line2 = !dirLabel.isEmpty() ? (fullStationLabel + " →" + dirLabel) : fullStationLabel;
         } else {
-            line1 = "步行前往 " + shortStr(destName, 8);
-            line2 = (nextStep != null && !nextStep.lineName.isEmpty())
-                    ? ("随后乘坐 " + nextStep.lineName + (!s.entrancePort.isEmpty() ? (" · " + s.entrancePort) : ""))
-                    : (!s.remainDis.isEmpty() ? ("本段剩余 " + s.remainDis) : "步行衔接");
+            line1 = shortStr(destName, 10);
+            line2 = !s.remainDis.isEmpty() ? ("本段剩余 " + s.remainDis) : "步行衔接";
         }
-        final String remainSummary = buildRemainSummary(
-                !s.remainDis.isEmpty() ? ("剩余" + s.remainDis) : s.totalDis,
-                !s.etaText.isEmpty() ? s.etaText : s.totalDur,
-                isTransferWalk ? "步行换乘" : "步行前往");
 
-        final byte[] arrowPng = FluidTemplateRouter.turnArrowPng("直行");
+        final String walkDisText;
+        final int walkMins;
+        final String remainSummary;
+        final StepInfo curWalkStep = s.currentStep();
+        if (isTransferArrival && isSameStationTransfer) {
+            walkDisText = "";
+            walkMins = -1;
+            remainSummary = "同站换乘";
+        } else if (isTransferArrival && curWalkStep != null && !curWalkStep.lineName.isEmpty()) {
+            int stepDist = -1;
+            int stepDur = -1;
+            final int nextIdx = s.nextTransitStepIndex();
+            if (s.stepIndex + 1 < nextIdx && s.stepIndex + 1 < s.steps.size()) {
+                final StepInfo walkSeg = s.steps.get(s.stepIndex + 1);
+                stepDist = walkSeg.distanceMeters;
+                stepDur = walkSeg.durationSec;
+            }
+            if (stepDist > 0) {
+                walkDisText = stepDist >= 1000
+                        ? String.format(Locale.US, "%.1f公里", stepDist / 1000.0)
+                        : (stepDist + "米");
+            } else {
+                walkDisText = "";
+            }
+            if (stepDur > 0) {
+                walkMins = Math.max(1, (stepDur + 30) / 60);
+            } else if (stepDist > 0) {
+                walkMins = Math.max(1, (int) Math.round(stepDist / 75.0));
+            } else {
+                walkMins = -1;
+            }
+            final String walkTimeText = walkMins > 0 ? (walkMins + "分钟") : "";
+            remainSummary = buildRemainSummary(
+                    !walkDisText.isEmpty() ? ("剩余" + walkDisText) : "",
+                    walkTimeText,
+                    "步行换乘");
+        } else {
+            walkDisText = s.remainDis;
+            walkMins = resolveWalkRemainMinutes(s, curWalkStep);
+            final String walkTimeText = walkMins > 0 ? (walkMins + "分钟") : "";
+            remainSummary = buildRemainSummary(
+                    !walkDisText.isEmpty() ? ("剩余" + walkDisText) : "",
+                    walkTimeText,
+                    isTransferWalk ? "步行换乘" : "步行中");
+        }
+
+        final int accentColor = isTransferWalk ? 0xFFFF9800 : 0xFF2B8CFF;
+        final byte[] walkIcon = FluidTemplateRouter.drawNavModeIconPng("walk", 120);
         final byte[] appIcon = appIcon();
         final FluidTemplateSpec spec = build2NodeNavSpec(
                 isTransferWalk ? "transit-transfer-walk" : "transit-walk",
@@ -1873,46 +2305,127 @@ final class BaiduTransitBridge {
                 line1,
                 line2,
                 remainSummary,
-                !s.remainDis.isEmpty() ? s.remainDis : (isTransferWalk ? "换乘中" : ""),
+                !walkDisText.isEmpty() ? walkDisText : (isTransferWalk ? "换乘中" : ""),
                 "直行",
-                arrowPng,
+                walkIcon,
                 appIcon,
-                (s.isFinalStep && s.isEndPoint) ? 100 : 0,
-                isTransferWalk ? 0xFFFF9800 : 0xFF2B8CFF,
-                0
+                (s.isFinalStep && s.isEndPoint && !isTransferArrival) ? 100 : 0,
+                accentColor,
+                0,
+                "目的地"
         );
-        final String compactEta = compactEtaLabel(!s.etaText.isEmpty() ? s.etaText : s.totalDur);
-        if (!compactEta.isEmpty() && !compactEta.equals(spec.indicatorText)) {
-            spec.addText("B0", compactEta, isTransferWalk ? 0xFFFFD166 : 0xFF66E0A3, 0);
-            spec.indicatorRightText = compactEta;
-            spec.indicatorRightColor = isTransferWalk ? 0xFFFFD166 : 0xFF66E0A3;
+        if (nextStep != null && !(s.isFinalStep && s.isEndPoint && !isTransferArrival)) {
+            for (int i = spec.images.size() - 1; i >= 0; i--) {
+                final String lv = spec.images.get(i).level;
+                if ("A".equals(lv) || "A1".equals(lv)) {
+                    spec.images.remove(i);
+                }
+            }
+            if (appIcon != null) {
+                spec.addImage("A1", appIcon, false);
+            }
+            for (int i = spec.texts.size() - 1; i >= 0; i--) {
+                final String lv = spec.texts.get(i).level;
+                if ("B".equals(lv) || "B0".equals(lv)) {
+                    spec.texts.remove(i);
+                }
+            }
+            spec.indicatorText = "";
+            spec.indicatorRightText = "";
+            String rtStops = "";
+            String rtTime = "";
+            if (isRealtimeMatchingNextStep(s, nextStep)) {
+                final boolean rtSubway = nextStep.isSubway || s.rtIsSubway;
+                if (s.rtArrivalStatus == 1 || (!rtSubway && s.rtRemainStations == 0)) {
+                    rtStops = rtSubway ? "即将到站" : "即将进站";
+                } else if (!rtSubway && s.rtRemainStations > 0) {
+                    rtStops = "剩" + s.rtRemainStations + "站";
+                }
+                if (s.rtRemainSec > 0) {
+                    rtTime = Math.max(1, (s.rtRemainSec + 30) / 60) + "分";
+                } else if (!s.rtArriveClock.isEmpty()) {
+                    rtTime = s.rtArriveClock;
+                }
+            }
+            if (!rtStops.isEmpty() || !rtTime.isEmpty()) {
+                if (!rtStops.isEmpty() && !rtTime.isEmpty()) {
+                    spec.indicatorText = rtStops;
+                    spec.addText("B", rtStops, 0xFFFFFFFF, 0);
+                    spec.indicatorRightText = rtTime;
+                    spec.indicatorRightColor = 0xFF66E0A3;
+                    spec.addText("B0", rtTime, 0xFF66E0A3, 0);
+                } else if (!rtStops.isEmpty()) {
+                    spec.indicatorText = rtStops;
+                    spec.addText("B", rtStops, 0xFFFFFFFF, 0);
+                } else {
+                    spec.indicatorText = rtTime;
+                    spec.addText("B", rtTime, 0xFF66E0A3, 0);
+                }
+            } else if (isTransferArrival) {
+                spec.indicatorText = isSameStationTransfer ? "同站换乘" : "去换乘";
+                spec.addText("B", spec.indicatorText, 0xFFFFD166, 0);
+                final String lineShort = compactLinePrefix(nextStep.lineName);
+                if (!lineShort.isEmpty()) {
+                    spec.indicatorRightText = lineShort;
+                    spec.indicatorRightColor = 0xFFFFFFFF;
+                    spec.addText("B0", lineShort, 0xFFFFFFFF, 0);
+                }
+            } else if (!nextLabelForInd.isEmpty()) {
+                spec.indicatorText = shortStr(nextLabelForInd, 6);
+                spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
+            } else {
+                final String lineShort = compactLinePrefix(nextStep.lineName);
+                spec.indicatorText = !lineShort.isEmpty() ? shortStr(lineShort, 6) : "候车";
+                spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
+            }
+        } else {
+            final String walkTimeShort = walkMins > 0 ? (walkMins + "分") : "";
+            if (!walkTimeShort.isEmpty() && !walkTimeShort.equals(spec.indicatorText)) {
+                spec.addText("B0", walkTimeShort, isTransferWalk ? 0xFFFFD166 : 0xFF66E0A3, 0);
+                spec.indicatorRightText = walkTimeShort;
+                spec.indicatorRightColor = isTransferWalk ? 0xFFFFD166 : 0xFF66E0A3;
+            }
         }
-        final int vibFp = (s.isFinalStep && s.isEndPoint) ? 8200
-                : (isTransferWalk ? (8300 + Math.max(0, s.stepIndex)) : 8100);
+        final boolean nextArrivingSoon = nextStep != null
+                && (s.rtArrivalStatus == 1 || (!nextStep.isSubway && s.rtRemainStations == 0))
+                && isRealtimeMatchingNextStep(s, nextStep);
+        final int vibFp = (s.isFinalStep && s.isEndPoint && !isTransferArrival) ? 8200
+                : (nextArrivingSoon ? 8101
+                : (isTransferWalk ? (8300 + Math.max(0, s.stepIndex)) : 8100));
         injectBusIfChanged(cl, s, line1, line2, spec, vibFp);
     }
 
     private static void pushRealtimeCard(ClassLoader cl, TransitSession s) {
-        if (s.rtLineName.isEmpty() && s.rtRemainStations < 0 && s.rtEtwText.isEmpty()) {
+        if (s.rtLineName.isEmpty() && s.rtRemainStations < 0 && s.rtRemainSec <= 0
+                && s.rtEtwText.isEmpty() && s.rtRealtimeText.isEmpty()) {
             return;
         }
-        final boolean isSubway = s.rtLineName.contains("地铁")
+        final boolean isSubway = s.rtIsSubway || s.rtLineName.contains("地铁")
                 || s.rtLineName.contains("号线") || s.rtLineName.contains("轻轨");
         final int lineColor = isSubway ? 0xFF18C964 : 0xFF009DFF;
-        final String routeLabel = !s.rtLineName.isEmpty() ? s.rtLineName : "实时公交";
+        final String routeLabel = !s.rtLineName.isEmpty() ? s.rtLineName : (isSubway ? "实时地铁" : "实时公交");
         final String etaLabel;
-        if (s.rtRemainStations == 0) {
-            etaLabel = "即将进站";
-        } else if (s.rtRemainStations > 0) {
+        if (s.rtArrivalStatus == 1 || (!isSubway && s.rtRemainStations == 0)) {
+            etaLabel = isSubway ? "即将到站" : "即将进站";
+        } else if (!isSubway && s.rtRemainStations > 0) {
             final int mins = s.rtRemainSec > 0 ? Math.max(1, (s.rtRemainSec + 30) / 60) : -1;
             etaLabel = s.rtRemainStations + "站" + (mins > 0 ? (" · " + mins + "分") : "");
+        } else if (s.rtRemainSec > 0) {
+            final int mins = Math.max(1, (s.rtRemainSec + 30) / 60);
+            etaLabel = mins + "分钟";
+        } else if (!s.rtRealtimeText.isEmpty()) {
+            etaLabel = s.rtRealtimeText;
         } else if (!s.rtEtwText.isEmpty()) {
             etaLabel = s.rtEtwText;
+        } else if (!s.rtArriveClock.isEmpty()) {
+            etaLabel = s.rtArriveClock + "到站";
         } else {
             etaLabel = "候车中";
         }
         final String dirText = !s.rtStationName.isEmpty()
-                ? ("候车站 " + s.rtStationName) : (!s.rtEtwText.isEmpty() ? s.rtEtwText : "实时公交");
+                ? ("候车站 " + s.rtStationName)
+                : (!s.rtRealtimeText.isEmpty() ? s.rtRealtimeText
+                : (!s.rtEtwText.isEmpty() ? s.rtEtwText : routeLabel));
 
         final FluidTemplateSpec spec = new FluidTemplateSpec(
                 "realtime-vehicle", "center:realtime_vehicle_arrival");
@@ -1960,7 +2473,8 @@ final class BaiduTransitBridge {
         spec.legacyC1 = dirText;
         spec.defaultC = spec.legacyB1;
 
-        injectBusIfChanged(cl, s, spec.legacyB1, dirText, spec, transitVibFp(s.rtRemainStations));
+        final int rtVibFp = s.rtArrivalStatus == 1 ? 8101 : transitVibFp(s.rtRemainStations);
+        injectBusIfChanged(cl, s, spec.legacyB1, dirText, spec, rtVibFp);
     }
 
     private static void injectBusIfChanged(ClassLoader cl, TransitSession s,
@@ -1971,7 +2485,8 @@ final class BaiduTransitBridge {
         sLastBusSpec = spec;
         final String renderSig = spec.keyTypes + "|" + title + "|" + body + "|" + spec.indicatorText
                 + "|" + spec.indicatorRightText + "|" + s.remainStations + "|" + s.rtRemainStations
-                + "|" + s.stepIndex;
+                + "|" + s.rtRemainSec + "|" + s.rtArriveClock + "|" + s.rtArrivalStatus
+                + "|" + s.rtRealtimeText + "|" + s.rtEtwText + "|" + s.stepIndex;
         final boolean walkActive = isWalkNavActive();
         final boolean isAlert = isTransitAlertFp(vibFp);
         final boolean alertTriggered = isAlert && vibFp != s.lastVibFp;
@@ -2430,6 +2945,196 @@ final class BaiduTransitBridge {
         return eta.replace("预计", "").replace("大约", "").replace("约", "")
                 .replace("剩余", "").replace("剩", "").replace("分钟", "分")
                 .replace("小时", "时").replace(" ", "").trim();
+    }
+
+    private static String extractPortName(JSONObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) {
+            return "";
+        }
+        final JSONObject nested = obj.optJSONObject(key);
+        if (nested != null) {
+            final String name = nested.optString("name", "").trim();
+            return "null".equalsIgnoreCase(name) ? "" : name;
+        }
+        final String str = obj.optString(key, "").trim();
+        return "null".equalsIgnoreCase(str) ? "" : str;
+    }
+
+    private static String firstNonEmpty(String... values) {
+        for (int i = 0; i < values.length; i++) {
+            if (values[i] != null) {
+                final String t = values[i].trim();
+                if (!t.isEmpty() && !"null".equalsIgnoreCase(t)) {
+                    return t;
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String formatExitPort(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        final String t = raw.trim();
+        if (t.isEmpty() || "null".equalsIgnoreCase(t) || "-".equals(t) || "--".equals(t)) {
+            return "";
+        }
+        return t.contains("口") ? t : (t + "口");
+    }
+
+    private static boolean isRealtimeMatchingNextStep(TransitSession s, StepInfo nextStep) {
+        if (nextStep == null) {
+            return false;
+        }
+        final int nextIdx = s.nextTransitStepIndex();
+        return (nextIdx >= 0 && s.rtStepIndex == nextIdx)
+                || sameLineName(s.rtLineName, nextStep.lineName)
+                || (s.rtLineName.isEmpty() && (s.rtArrivalStatus == 1
+                || s.rtRemainStations >= 0 || s.rtRemainSec > 0
+                || !s.rtRealtimeText.isEmpty() || !s.rtEtwText.isEmpty()));
+    }
+
+    private static String formatNextVehicleLabel(TransitSession s, StepInfo nextStep) {
+        if (!isRealtimeMatchingNextStep(s, nextStep)) {
+            return "";
+        }
+        final boolean isSubway = nextStep.isSubway || s.rtIsSubway;
+        if (s.rtArrivalStatus == 1 || (!isSubway && s.rtRemainStations == 0)) {
+            return isSubway ? "即将到站" : "即将进站";
+        }
+        if (!isSubway) {
+            final StringBuilder sb = new StringBuilder();
+            if (s.rtRemainStations > 0) {
+                sb.append(s.rtRemainStations).append("站");
+            }
+            if (s.rtRemainSec > 0) {
+                if (sb.length() > 0) sb.append(" ");
+                sb.append(Math.max(1, (s.rtRemainSec + 30) / 60)).append("分");
+            }
+            if (sb.length() > 0) {
+                return sb.toString();
+            }
+            if (!s.rtRealtimeText.isEmpty()) {
+                return s.rtRealtimeText.contains("等待首站发车") ? "等待首站发车" : s.rtRealtimeText;
+            }
+            if (!s.rtEtwText.isEmpty()) {
+                return s.rtEtwText.contains("等待首站发车") ? "等待首站发车" : s.rtEtwText;
+            }
+            if (!s.rtHeadway.isEmpty()) {
+                return "等待首站发车";
+            }
+            return "";
+        }
+        if (s.rtRemainSec > 0) {
+            return Math.max(1, (s.rtRemainSec + 30) / 60) + "分";
+        }
+        if (!s.rtArriveClock.isEmpty()) {
+            return s.rtArriveClock + "到";
+        }
+        if (!s.rtArriveSchedule.isEmpty()) {
+            return s.rtArriveSchedule;
+        }
+        if (!s.rtRealtimeText.isEmpty()) {
+            return s.rtRealtimeText;
+        }
+        if (!s.rtEtwText.isEmpty()) {
+            return s.rtEtwText;
+        }
+        return s.rtHeadway;
+    }
+
+    private static int resolveWalkRemainMinutes(TransitSession s, StepInfo curStep) {
+        if (s.stepRemainSec > 0) {
+            return Math.max(1, (s.stepRemainSec + 30) / 60);
+        }
+        if (curStep != null && curStep.durationSec > 0) {
+            return Math.max(1, (curStep.durationSec + 30) / 60);
+        }
+        final int meters = parseDistanceMeters(s.remainDis);
+        if (meters > 0) {
+            return Math.max(1, (int) Math.round(meters / 75.0));
+        }
+        return -1;
+    }
+
+    private static int parseDistanceMeters(String dis) {
+        if (dis == null || dis.isEmpty()) {
+            return -1;
+        }
+        final Matcher m = Pattern.compile("(\\d+(?:\\.\\d+)?)").matcher(dis);
+        if (!m.find()) {
+            return -1;
+        }
+        try {
+            final double val = Double.parseDouble(m.group(1));
+            if (dis.contains("公里") || dis.toLowerCase(Locale.US).contains("km")) {
+                return (int) Math.round(val * 1000.0);
+            }
+            return (int) Math.round(val);
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+    }
+
+    private static String compactLinePrefix(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String t = raw.trim();
+        if (t.isEmpty() || "null".equalsIgnoreCase(t)) {
+            return "";
+        }
+        final int paren = t.indexOf('(');
+        if (paren > 0) {
+            t = t.substring(0, paren).trim();
+        }
+        final int cnParen = t.indexOf('（');
+        if (cnParen > 0) {
+            t = t.substring(0, cnParen).trim();
+        }
+        if (t.startsWith("轨道交通") && t.length() > 4) {
+            t = t.substring(4).trim();
+        } else if (t.startsWith("地铁") && t.length() > 2) {
+            t = t.substring(2).trim();
+        } else if (t.startsWith("公交") && t.length() > 2) {
+            t = t.substring(2).trim();
+        }
+        return t;
+    }
+
+    private static String formatDirectionLabel(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String t = raw.trim();
+        if (t.isEmpty() || "null".equalsIgnoreCase(t)) {
+            return "";
+        }
+        for (String prefix : new String[]{"开往", "去往", "往", "->", "→"}) {
+            if (t.startsWith(prefix)) {
+                t = t.substring(prefix.length()).trim();
+            }
+        }
+        if (t.endsWith("方向") && t.length() > 2) {
+            t = t.substring(0, t.length() - 2).trim();
+        }
+        if (t.isEmpty()) {
+            return "";
+        }
+        return shortStr(t, 20) + "方向";
+    }
+
+    private static boolean sameLineName(String a, String b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty()) {
+            return false;
+        }
+        final String na = a.replace("地铁", "").replace("公交", "").replace(" ", "").trim();
+        final String nb = b.replace("地铁", "").replace("公交", "").replace(" ", "").trim();
+        if (na.isEmpty() || nb.isEmpty()) {
+            return false;
+        }
+        return na.equals(nb) || na.contains(nb) || nb.contains(na);
     }
 
     private static String shortStr(String s, int maxChars) {
