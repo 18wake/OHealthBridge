@@ -865,7 +865,11 @@ public final class MilinkWatchCard {
                     }
                     if (!ours) return chain.proceed();
                     if (!jumpHooked) {
-                        launchOHealth(((View) inst).getContext());
+                        try {
+                            launchOHealth(((View) inst).getContext());
+                        } catch (Throwable t) {
+                            Xp.log(TAG, "WatchCard moreClick context unavailable", t);
+                        }
                         return null;
                     }
                     sRedirectMoreToOHealth.set(Boolean.TRUE);
@@ -946,11 +950,21 @@ public final class MilinkWatchCard {
                                 if (id == null) sActiveBatteryViews.remove(bv);
                                 else sActiveBatteryViews.put(bv, id);
                             }
-                            if (sOnline && id != null && id.equals(sLastCardId)) {
-                                boolean charging = sBatteryCharging;
-                                if (Boolean.TRUE.equals(chain.getArg(1)) != charging) {
-                                    override = new Object[]{chain.getArg(0), charging};
+                            Boolean charging = null;
+                            if (id != null && sLastSyncMs == 0L) {
+                                // UI 首次绑定可能早于 init 同步。仅使用本卡有效快照，不改全局状态。
+                                WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(bv.getContext());
+                                if (WatchPolicy.matchesOnlineCard(id, snap.mac, snap.percent, snap.ts,
+                                        System.currentTimeMillis())) {
+                                    charging = snap.charging;
                                 }
+                            }
+                            if (sLastSyncMs != 0L) {
+                                charging = sOnline && id != null && id.equals(sLastCardId)
+                                        ? Boolean.valueOf(sBatteryCharging) : null;
+                            }
+                            if (charging != null && !charging.equals(chain.getArg(1))) {
+                                override = new Object[]{chain.getArg(0), charging};
                             }
                         }
                     } catch (Throwable ignored) {

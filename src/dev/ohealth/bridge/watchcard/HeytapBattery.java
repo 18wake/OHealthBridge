@@ -145,11 +145,12 @@ public final class HeytapBattery {
         WatchState.invalidateCache();
         WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(WatchState.context());
         long now = System.currentTimeMillis();
-        if (WatchPolicy.online(current, snap.mac, snap.percent, snap.ts, now)) {
-            if (now - snap.ts >= 45000L) {
-                WatchState.renewBattery(snap);
-            }
-            if (!current.equals(sOnlineMac)) {
+        if (current != null) {
+            // 快照缺失、切表或读取失败不代表蓝牙断开。
+            if (!WatchPolicy.canRenew(current, snap.mac, snap.percent, snap.ts, now)) return;
+            long age = now - snap.ts;
+            if (age >= 45000L && !WatchState.renewBattery(snap)) return;
+            if (age > WatchPolicy.ONLINE_MAX_AGE_MS || !current.equals(sOnlineMac)) {
                 WatchState.notifyStateChanged(null);
             }
             sOnlineMac = current;

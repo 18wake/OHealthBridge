@@ -128,10 +128,11 @@ public final class WatchState {
         sCached = null;
     }
 
-    static void renewBattery(BatterySnapshot snapshot) {
+    static boolean renewBattery(BatterySnapshot snapshot) {
         Bundle in = new Bundle();
         in.putLong("ts", snapshot.ts);
-        call(null, "renewBattery", snapshot.mac, in);
+        Bundle out = call(null, "renewBattery", snapshot.mac, in);
+        return out != null && out.getBoolean("ok", false);
     }
 
     static void markOffline(BatterySnapshot snapshot) {

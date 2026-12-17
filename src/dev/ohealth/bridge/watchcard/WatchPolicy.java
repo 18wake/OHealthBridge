@@ -9,7 +9,6 @@ final class WatchPolicy {
     static final String MILINK = "com.milink.service";
     static final String CARD_PREFIX = "ohealth_watch_";
     static final long ONLINE_MAX_AGE_MS = 120000L;
-    static final long SAMPLE_MAX_AGE_MS = 15 * 60_000L;
     private static final Pattern CARD_ID = Pattern.compile(CARD_PREFIX + "[0-9a-f]{12}");
     private static final Pattern MAC = Pattern.compile("[0-9a-fA-F]{12}");
 
@@ -53,14 +52,16 @@ final class WatchPolicy {
         return ownsCard(active) && ownsCard(id) && !active.equals(id);
     }
 
-    static boolean canRenew(String current, String mac, int percent, long ts, long sampled, long now) {
-        return online(current, mac, percent, ts, now) && sampled > 0 && sampled <= ts
-                && now - sampled < SAMPLE_MAX_AGE_MS;
+    // 连接仍在时允许从进程休眠中恢复。明确断开的记录 (ts=0) 必须等新报文。
+    static boolean canRenew(String current, String mac, int percent, long ts, long now) {
+        return current != null && current.equals(mac) && percent >= 0 && percent <= 100
+                && ts > 0 && ts <= now + 5000L;
     }
 
-    // 最后一次续签也不能使两分钟在线窗口越过样本寿命。
-    static long renewalTimestamp(long sampled, long now) {
-        return Math.min(now, sampled + SAMPLE_MAX_AGE_MS - ONLINE_MAX_AGE_MS);
+    static boolean matchesOnlineCard(String id, String mac, int percent, long ts, long now) {
+        String normalized = normalize(mac);
+        return online(normalized, mac, percent, ts, now)
+                && (CARD_PREFIX + normalized.toLowerCase(Locale.US)).equals(id);
     }
 
     static boolean allowQuerySync(boolean readingHealth, long now, long lastSync, long interval) {
@@ -68,8 +69,7 @@ final class WatchPolicy {
     }
 
     static boolean online(String currentMac, String sampleMac, int percent, long ts, long now) {
-        return currentMac != null && currentMac.equals(sampleMac) && percent >= 0 && percent <= 100
-                && ts > 0 && ts <= now + 5000L && ts >= now - ONLINE_MAX_AGE_MS;
+        return canRenew(currentMac, sampleMac, percent, ts, now) && ts >= now - ONLINE_MAX_AGE_MS;
     }
 
     static boolean canClaimFind(String arg, long current, String state, long claimed) {
