@@ -25,21 +25,18 @@ public final class SystemServerSnoreHook {
     private SystemServerSnoreHook() {
     }
 
-    public static void install(XposedInterface xp, ClassLoader cl) {
+    public static synchronized void install(XposedInterface xp, ClassLoader cl) {
         if (xp == null || cl == null) {
             return;
         }
-        synchronized (SystemServerSnoreHook.class) {
-            if (sInstalled) {
-                return;
-            }
-            sInstalled = true;
+        if (sInstalled) {
+            return;
         }
 
+        int hookedCount = 0;
         try {
             Class<?> cls = Class.forName(ACTIVE_SERVICES_CLASS, false, cl);
             Method[] methods = cls.getDeclaredMethods();
-            int hookedCount = 0;
             for (int i = 0; i < methods.length; i++) {
                 final Method method = methods[i];
                 final String name = method.getName();
@@ -71,8 +68,10 @@ public final class SystemServerSnoreHook {
                 }
             }
             Xp.log(TAG, "ActiveServices FGS exemption hooks installed: count=" + hookedCount);
+            sInstalled = hookedCount > 0;
         } catch (Throwable t) {
-            sInstalled = false;
+            // Partial success must not be re-hooked on retry.
+            sInstalled = hookedCount > 0;
             Xp.log(TAG, "ActiveServices FGS hook installation failed", t);
         }
     }
@@ -108,11 +107,8 @@ public final class SystemServerSnoreHook {
                 return false;
             }
         }
-        for (int i = 0; i < args.size(); i++) {
-            if (TARGET_PKG.equals(args.get(i))) {
-                return true;
-            }
-        }
+        // Only exempt an explicit ServiceRecord match for the snore service;
+        // a bare package argument must not exempt every FGS of the health app.
         return false;
     }
 

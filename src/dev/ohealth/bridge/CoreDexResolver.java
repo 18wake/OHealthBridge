@@ -124,8 +124,48 @@ public final class CoreDexResolver {
         }
 
         Targets resolved = runDexKitScan(module, appInfo.sourceDir);
-        if (!resolved.dmHolderClass.isEmpty() || !resolved.dndManagerClass.isEmpty()
-                || !resolved.handshakeClass.isEmpty()) {
+        if (!resolved.dmHolderClass.isEmpty() ||
+                !resolved.dndManagerClass.isEmpty() ||
+                !resolved.dndInitMethod.isEmpty() ||
+                !resolved.dndSyncMethod.isEmpty() ||
+                !resolved.dndDeviceChangedMethod.isEmpty() ||
+                !resolved.dndRepoCompanionClass.isEmpty() ||
+                !resolved.dndIsPhoneSupportMethod.isEmpty() ||
+                !resolved.dndReadPhoneMethod.isEmpty() ||
+                !resolved.dndChangePhoneMethod.isEmpty() ||
+                !resolved.dndReadDeviceMethod.isEmpty() ||
+                !resolved.dndMsgProcessorClass.isEmpty() ||
+                !resolved.handshakeClass.isEmpty() ||
+                !resolved.systemUtilsClass.isEmpty() ||
+                !resolved.sysRomVersionMethod.isEmpty() ||
+                !resolved.sysLinkageRomMethod.isEmpty() ||
+                !resolved.sysOplusRomMethod.isEmpty() ||
+                !resolved.alarmControllerClass.isEmpty() ||
+                !resolved.clockLinkManagerClass.isEmpty() ||
+                !resolved.fluidSupportClass.isEmpty() ||
+                !resolved.fluidSupportMethod.isEmpty() ||
+                !resolved.fluidSecondSupportClass.isEmpty() ||
+                !resolved.fluidSecondSupportMethod.isEmpty() ||
+                !resolved.fluidDeviceSupportClass.isEmpty() ||
+                !resolved.fluidDeviceSupportMethod.isEmpty() ||
+                !resolved.fluidConvertClass.isEmpty() ||
+                !resolved.fluidConvertMethod.isEmpty() ||
+                !resolved.fluidCompatClass.isEmpty() ||
+                !resolved.fluidCompatMethod.isEmpty() ||
+                !resolved.fluidTravelSupportClass.isEmpty() ||
+                !resolved.fluidTravelSupportMethod.isEmpty() ||
+                !resolved.fluidGameSupportClass.isEmpty() ||
+                !resolved.fluidGameSupportMethod.isEmpty() ||
+                !resolved.fluidTransceiverClass.isEmpty() ||
+                !resolved.fluidUiDataClass.isEmpty() ||
+                !resolved.fluidInstalledItemClass.isEmpty() ||
+                !resolved.sleepModeManagerClass.isEmpty() ||
+                !resolved.sleepModeMergeMethod.isEmpty() ||
+                !resolved.sleepStateProcessorClass.isEmpty() ||
+                !resolved.sleepProtoBuilderClass.isEmpty() ||
+                !resolved.sleepProtoBuilderMethod.isEmpty() ||
+                !resolved.sleepLinkageZenClass.isEmpty() ||
+                !resolved.sleepLinkageZenMethod.isEmpty()) {
             writeCache(cacheFile, apkStamp, resolved);
             sCachedTargets = resolved;
         }
@@ -177,7 +217,17 @@ public final class CoreDexResolver {
                             .addField(FieldMatcher.create().name("devicePrimary"))
                             .addField(FieldMatcher.create().name("managerApi"))));
             if (dmCandidates != null && !dmCandidates.isEmpty()) {
-                t.dmHolderClass = dmCandidates.get(0).getName();
+                String dmName = dmCandidates.get(0).getName();
+                boolean unambiguous = dmName != null;
+                for (ClassData cd : dmCandidates) {
+                    if (cd == null || !dmName.equals(cd.getName())) {
+                        unambiguous = false;
+                        break;
+                    }
+                }
+                if (unambiguous) {
+                    t.dmHolderClass = dmName;
+                }
             }
 
             // 2. DoNotDisturbManager
@@ -190,7 +240,18 @@ public final class CoreDexResolver {
                                 .returnType(void.class)
                                 .usingStrings("zen_mode_ext_info", "zen_mode")));
                 if (initCandidates != null && !initCandidates.isEmpty()) {
-                    dndMgrCls = initCandidates.get(0).getDeclaredClass();
+                    ClassData firstCls = initCandidates.get(0).getDeclaredClass();
+                    boolean unambiguous = firstCls != null;
+                    for (MethodData md : initCandidates) {
+                        ClassData cd = md.getDeclaredClass();
+                        if (cd == null || !firstCls.getName().equals(cd.getName())) {
+                            unambiguous = false;
+                            break;
+                        }
+                    }
+                    if (unambiguous) {
+                        dndMgrCls = firstCls;
+                    }
                 }
             }
             if (dndMgrCls != null) {
@@ -211,6 +272,7 @@ public final class CoreDexResolver {
                                 .returnType(void.class)));
                 if (strVoidMethods != null) {
                     MethodData chosenSync = null;
+                    int noMacCount = 0;
                     for (MethodData md : strVoidMethods) {
                         if ("syncPhoneAndDeviceDND".equals(md.getMethodName())) {
                             chosenSync = md;
@@ -218,7 +280,9 @@ public final class CoreDexResolver {
                         }
                         List<String> strs = md.getUsingStrings();
                         if (strs == null || !strs.contains("mac")) {
-                            chosenSync = md;
+                            noMacCount++;
+                            // Ambiguous candidates must not silently last-win.
+                            chosenSync = noMacCount == 1 ? md : null;
                         }
                     }
                     if (chosenSync != null) {

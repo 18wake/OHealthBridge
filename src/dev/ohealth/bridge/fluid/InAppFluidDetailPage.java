@@ -43,14 +43,32 @@ final class InAppFluidDetailPage {
     private static final String FRAGMENT_CLS =
             "com.heytap.health.watch.notification.impl.ui.BreenoAdviceFragment";
     private static final long WATCH_GATE_RETRY_MS = 3_000L;
+    private static final int WATCH_GATE_MAX_RETRIES = 20;
 
     private static volatile boolean sWatchGateHooked;
     private static volatile boolean sWatchGateRetryScheduled;
+    private static volatile int sWatchGateRetryCount;
 
     private InAppFluidDetailPage() {
     }
 
     private static File markerFile(Context ctx, String pkg) {
+        Context app = ctx.getApplicationContext();
+        if (app == null) {
+            app = ctx;
+        }
+        final File dir = new File(app.getFilesDir(), DISABLED_DIR);
+        // Hex encoding is collision-free (unlike ':'/'/' -> '_').
+        final byte[] bytes = pkg.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        final StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return new File(dir, sb.toString());
+    }
+
+    private static File legacyMarkerFile(Context ctx, String pkg) {
         Context app = ctx.getApplicationContext();
         if (app == null) {
             app = ctx;
@@ -64,7 +82,7 @@ final class InAppFluidDetailPage {
         if (ctx == null || pkg == null || pkg.isEmpty()) {
             return true;
         }
-        return !markerFile(ctx, pkg).exists();
+        return !markerFile(ctx, pkg).exists() && !legacyMarkerFile(ctx, pkg).exists();
     }
 
     static void setAppEnabled(Context ctx, String pkg, boolean enabled) {
@@ -76,6 +94,10 @@ final class InAppFluidDetailPage {
             if (enabled) {
                 if (f.exists()) {
                     f.delete();
+                }
+                final File legacy = legacyMarkerFile(ctx, pkg);
+                if (legacy.exists()) {
+                    legacy.delete();
                 }
             } else {
                 final File dir = f.getParentFile();
@@ -137,21 +159,29 @@ final class InAppFluidDetailPage {
             return;
         }
         synchronized (InAppFluidDetailPage.class) {
-            if (sWatchGateHooked || sWatchGateRetryScheduled) {
+            if (sWatchGateHooked || sWatchGateRetryScheduled
+                    || sWatchGateRetryCount >= WATCH_GATE_MAX_RETRIES) {
                 return;
             }
             sWatchGateRetryScheduled = true;
+            sWatchGateRetryCount++;
         }
         try {
             new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
                 @Override
                 public void run() {
+                    synchronized (InAppFluidDetailPage.class) {
+                        sWatchGateRetryScheduled = false;
+                    }
                     if (!sWatchGateHooked) {
-                        hookWatchSendGate(cl, xp);
+                        installWatchSendGate(cl, xp);
                     }
                 }
             }, WATCH_GATE_RETRY_MS);
         } catch (Throwable t) {
+            synchronized (InAppFluidDetailPage.class) {
+                sWatchGateRetryScheduled = false;
+            }
             Xp.log(TAG, "Schedule watch send gate retry failed: " + t.getClass().getSimpleName());
         }
     }

@@ -51,6 +51,7 @@ public final class WatchPolicyTest {
         // 静置、满电、旧版无 sample 字段、进程休眠后，允许连接端续签。
         long old = now - 30 * 60_000L;
         check(canRenew(mac, mac, 100, old, now));
+        check(canRenew("01:23:45:ab:cd:ef", mac, 100, old, now));
         check(!online(mac, mac, 100, old, now));
         check(canRenew(mac, mac, 80, now - ONLINE_MAX_AGE_MS - 1, now));
         check(!canRenew(mac, mac, 80, 0, now));

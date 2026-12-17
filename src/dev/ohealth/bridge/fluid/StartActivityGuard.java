@@ -174,7 +174,7 @@ final class StartActivityGuard {
             }
             for (final String key : extras.keySet()) {
                 final Object v = extras.get(key);
-                if (v instanceof String && ((String) v).contains(".")) {
+                if (v instanceof String && isValidAppPkg((String) v)) {
                     return (String) v;
                 }
             }
@@ -182,6 +182,55 @@ final class StartActivityGuard {
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    /** Package-like check for the extras fallback scan; allows a flag_service_id colon suffix. */
+    private static boolean isValidAppPkg(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        final int colon = s.indexOf(':');
+        final String pkg = colon >= 0 ? s.substring(0, colon) : s;
+        if (colon >= 0) {
+            final String suffix = s.substring(colon + 1);
+            if (suffix.isEmpty() || suffix.indexOf(':') >= 0) {
+                return false;
+            }
+            for (int i = 0; i < suffix.length(); i++) {
+                final char c = suffix.charAt(i);
+                if (!isAsciiLetterOrDigit(c) && c != '_' && c != '-' && c != '.') {
+                    return false;
+                }
+            }
+        }
+        int dotCount = 0;
+        boolean segmentStart = true;
+        for (int i = 0; i < pkg.length(); i++) {
+            final char c = pkg.charAt(i);
+            if (c == '.') {
+                if (segmentStart) {
+                    return false;
+                }
+                dotCount++;
+                segmentStart = true;
+            } else if (segmentStart) {
+                if (!isAsciiLetter(c)) {
+                    return false;
+                }
+                segmentStart = false;
+            } else if (!isAsciiLetterOrDigit(c) && c != '_') {
+                return false;
+            }
+        }
+        return dotCount > 0 && !segmentStart;
+    }
+
+    private static boolean isAsciiLetter(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    private static boolean isAsciiLetterOrDigit(char c) {
+        return isAsciiLetter(c) || (c >= '0' && c <= '9');
     }
 
     /** execStartActivity 正常返回一个 ActivityResult；构造一个"取消"结果绕过真实启动。 */

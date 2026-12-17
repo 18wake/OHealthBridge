@@ -54,7 +54,9 @@ final class WatchPolicy {
 
     // 连接仍在时允许从进程休眠中恢复。明确断开的记录 (ts=0) 必须等新报文。
     static boolean canRenew(String current, String mac, int percent, long ts, long now) {
-        return current != null && current.equals(mac) && percent >= 0 && percent <= 100
+        String normalizedCurrent = normalize(current);
+        return normalizedCurrent != null && normalizedCurrent.equals(normalize(mac))
+                && percent >= 0 && percent <= 100
                 && ts > 0 && ts <= now + 5000L;
     }
 
