@@ -13,6 +13,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -86,6 +87,17 @@ public final class BaiduTransitHook {
             "com.baidu.baidumaps.desktopwidget.walkinfo.BusOemRealtimeInfo";
     private static final String CLS_BUS_OEM_GUIDE_MANAGER =
             "com.baidu.baidumaps.route.busnavi.oem.BusOemGuideManager";
+    private static final String CLS_BSD_WIDGET2 =
+            "com.baidu.baidumaps.route.bus.detail2.BSDWidget2";
+    private static final String CLS_BSD_TIMER_CALLBACK =
+            "com.baidu.baidumaps.route.bus.detail2.BSDWidget2$MyTimerCallback";
+    private static final String CLS_BSD_PAGE_CONTROLLER =
+            "com.baidu.baidumaps.route.bus.controller.BSDPageController";
+    private static final String CLS_BUS_TIMER_UTIL =
+            "com.baidu.baidumaps.route.bus.busutil.BusSolutionTimerUtil";
+    private static final int MAX_RT_BUS_INTERVAL_SEC = 10;
+    private static final long RT_BUS_KEEPALIVE_MS = 12_000L;
+    private static final long RT_BUS_STALE_MS = 11_000L;
     private static final String CLS_WALK_GUIDE_INFO =
             "com.baidu.baidumaps.desktopwidget.walkinfo.ExtGuideInfo";
     private static final String CLS_CAR_GUIDE_INFO =
@@ -212,6 +224,7 @@ public final class BaiduTransitHook {
         hookBusGuideDispatch(cl, toJson, proc, xp, failedHooks);
         hookBusOemRealtime(cl, proc, xp);
         hookBusOemRealtimeRefresh(cl, proc, xp);
+        hookBusRealtimeTimer(cl, proc, xp);
         hookInnerClientDispatches(cl, subTypeClass, toJson, proc, xp, failedHooks);
         hookExtGuideServiceDestroy(cl, proc, xp);
 
@@ -369,17 +382,21 @@ public final class BaiduTransitHook {
                                 sBusNavActive = true;
                                 sPendingInitialRealtime = true;
                                 sLastOemRealtimeJson = "";
+                                scheduleRtBusKeepalive(xp);
                             } else if (type == 3) {
                                 sBusNavActive = true;
+                                scheduleRtBusKeepalive(xp);
                                 if (sPendingInitialRealtime) {
                                     sPendingInitialRealtime = false;
                                     triggerBusRealtimeRefresh(350L, xp);
                                 }
                             } else if (type == 9) {
                                 sBusNavActive = true;
+                                scheduleRtBusKeepalive(xp);
                             } else if (type == 8 || type == 11 || type == 12) {
                                 sBusNavActive = false;
                                 sPendingInitialRealtime = false;
+                                stopRtBusKeepalive();
                             }
                             final String json = serializeJson(toJson, info);
                             if (json != null && !json.isEmpty()) {
@@ -407,6 +424,17 @@ public final class BaiduTransitHook {
     private static volatile boolean sPendingInitialRealtime = false;
     private static volatile Object sBusOemGuideInstance;
     private static volatile Method sBusOemOnRealtimeMethod;
+    private static final ThreadLocal<Boolean> sInBusOnRealtime = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> sInRtBusTimerCallback = new ThreadLocal<>();
+    private static volatile WeakReference<Object> sLastBsdWidget;
+    private static volatile Method sBsdUpdateRtBusMethod;
+    private static volatile Method sBusTimerCancelMethod;
+    private static volatile long sLastRtBusTickMs = 0L;
+    private static volatile Runnable sRtBusKeepaliveTask;
+    private static volatile Object sSavedBusLeg;
+    private static volatile int sSavedBusStepIndex = 0;
+    private static volatile Method sFindBusStepsMethod;
+    private static volatile Method sProcessPushRtMethod;
 
     private static void hookBusOemRealtime(ClassLoader cl, final String proc, final XposedInterface xp) {
         try {
@@ -484,6 +512,48 @@ public final class BaiduTransitHook {
             onRt.setAccessible(true);
             sBusOemOnRealtimeMethod = onRt;
 
+            try {
+                for (Method cand : cls.getDeclaredMethods()) {
+                    if ("findBusSteps".equals(cand.getName()) && cand.getParameterCount() == 2) {
+                        cand.setAccessible(true);
+                        sFindBusStepsMethod = cand;
+                    } else if ("processAndPushRealtimeInfo".equals(cand.getName())
+                            && cand.getParameterCount() == 1) {
+                        cand.setAccessible(true);
+                        sProcessPushRtMethod = cand;
+                    } else if ("access$setLeg$p".equals(cand.getName())
+                            && cand.getParameterCount() == 1) {
+                        cand.setAccessible(true);
+                        xp.hook(cand).intercept(new XposedInterface.Hooker() {
+                            @Override
+                            public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                                final Object v = chain.getArg(0);
+                                if (v != null) {
+                                    sSavedBusLeg = v;
+                                }
+                                return chain.proceed();
+                            }
+                        });
+                    } else if ("access$setStepIndex$p".equals(cand.getName())
+                            && cand.getParameterCount() == 1) {
+                        cand.setAccessible(true);
+                        xp.hook(cand).intercept(new XposedInterface.Hooker() {
+                            @Override
+                            public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                                final Object v = chain.getArg(0);
+                                if (v instanceof Integer && (Integer) v >= 0) {
+                                    sSavedBusStepIndex = (Integer) v;
+                                }
+                                return chain.proceed();
+                            }
+                        });
+                    }
+                }
+            } catch (Throwable t) {
+                xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc
+                        + "] hook BusOemGuideManager helpers failed: " + t);
+            }
+
             final Method needBack = cls.getDeclaredMethod("isNeedRealTimeBusOnBack");
             needBack.setAccessible(true);
             xp.hook(needBack).intercept(new XposedInterface.Hooker() {
@@ -497,9 +567,369 @@ public final class BaiduTransitHook {
             });
             xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc
                     + "] hooked BusOemGuideManager#isNeedRealTimeBusOnBack()");
+
+            xp.hook(onRt).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    if (!sBusNavActive) {
+                        return chain.proceed();
+                    }
+                    final Object rIdx = readStaticFieldObj(cls, "mRouteIndex");
+                    final Object sIdx = readStaticFieldObj(cls, "stepIndex");
+                    final Object legObj = readStaticFieldObj(cls, "leg");
+                    final int routeIdx = rIdx instanceof Integer ? (Integer) rIdx : -1;
+                    final int stepIdx = sIdx instanceof Integer ? (Integer) sIdx : -1;
+                    if (routeIdx >= 0 && legObj != null) {
+                        sSavedBusLeg = legObj;
+                        if (stepIdx >= 0) {
+                            sSavedBusStepIndex = stepIdx;
+                        }
+                        sInBusOnRealtime.set(Boolean.TRUE);
+                        try {
+                            return chain.proceed();
+                        } finally {
+                            sInBusOnRealtime.remove();
+                        }
+                    }
+
+                    Object fallbackLeg = sSavedBusLeg;
+                    final int fallbackStep = Math.max(0, sSavedBusStepIndex);
+                    if (fallbackLeg == null) {
+                        fallbackLeg = resolveLegFromWidget();
+                    }
+                    if (fallbackLeg != null && sBusOemGuideInstance != null
+                            && sFindBusStepsMethod != null && sProcessPushRtMethod != null) {
+                        try {
+                            final Object steps = sFindBusStepsMethod.invoke(
+                                    sBusOemGuideInstance, fallbackLeg, fallbackStep);
+                            if (steps != null) {
+                                sProcessPushRtMethod.invoke(sBusOemGuideInstance, steps);
+                            }
+                            return null;
+                        } catch (Throwable t) {
+                            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc
+                                    + "] onRealtimeInfo fallback failed: " + t);
+                        }
+                    }
+                    sInBusOnRealtime.set(Boolean.TRUE);
+                    try {
+                        return chain.proceed();
+                    } finally {
+                        sInBusOnRealtime.remove();
+                    }
+                }
+            });
+            try {
+                for (Method cand : cls.getDeclaredMethods()) {
+                    if ("onNavEndUpdate".equals(cand.getName()) && cand.getParameterCount() == 1) {
+                        cand.setAccessible(true);
+                        xp.hook(cand).intercept(new XposedInterface.Hooker() {
+                            @Override
+                            public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                                final Object legObj = readStaticFieldObj(cls, "leg");
+                                if (legObj != null) {
+                                    sSavedBusLeg = legObj;
+                                }
+                                final Object sIdxObj = readStaticFieldObj(cls, "stepIndex");
+                                if (sIdxObj instanceof Integer && (Integer) sIdxObj >= 0) {
+                                    sSavedBusStepIndex = (Integer) sIdxObj;
+                                }
+                                try {
+                                    return chain.proceed();
+                                } finally {
+                                    final Object reasonObj = chain.getArg(0);
+                                    final String reasonStr = reasonObj != null
+                                            ? String.valueOf(reasonObj) : "";
+                                    if ("USER_CANCEL".equals(reasonStr)
+                                            || "ARRIVE_DESTINATION".equals(reasonStr)) {
+                                        sSavedBusLeg = null;
+                                        sSavedBusStepIndex = 0;
+                                    }
+                                }
+                            }
+                        });
+                        xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc
+                                + "] hooked BusOemGuideManager#onNavEndUpdate");
+                        break;
+                    }
+                }
+            } catch (Throwable t) {
+                xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc
+                        + "] hook onNavEndUpdate failed: " + t);
+            }
+            try {
+                final Method otherNavi = cls.getDeclaredMethod("isOtherNaviBindSuccess");
+                otherNavi.setAccessible(true);
+                xp.hook(otherNavi).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        if (sBusNavActive && Boolean.TRUE.equals(sInBusOnRealtime.get())) {
+                            return false;
+                        }
+                        return chain.proceed();
+                    }
+                });
+                xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc
+                        + "] hooked BusOemGuideManager#onRealtimeInfo/isOtherNaviBindSuccess");
+            } catch (Throwable t) {
+                xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc
+                        + "] hook isOtherNaviBindSuccess failed: " + t);
+            }
         } catch (Throwable t) {
             xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc
                     + "] hook BusOemRealtimeRefresh failed: " + t);
+        }
+    }
+
+    private static void hookBusRealtimeTimer(ClassLoader cl, final String proc, final XposedInterface xp) {
+        // Block A: 步行导航或详情页不在栈顶时，允许定时器回调触发实时公交/地铁 HTTP 刷新，并捕获 BSDWidget2 实例供保活兜底
+        try {
+            final Class<?> cbCls = Class.forName(CLS_BSD_TIMER_CALLBACK, false, cl);
+            final Class<?> ctrlCls = Class.forName(CLS_BSD_PAGE_CONTROLLER, false, cl);
+            final Method onReminded = cbCls.getDeclaredMethod("onReminded", Context.class);
+            onReminded.setAccessible(true);
+            final Method isAtTop = ctrlCls.getDeclaredMethod("isBusSolutionDetailPageAtTop");
+            isAtTop.setAccessible(true);
+
+            try {
+                final Class<?> widgetCls = Class.forName(CLS_BSD_WIDGET2, false, cl);
+                final Method updateRtBus = widgetCls.getDeclaredMethod("updateRtBus", int.class);
+                updateRtBus.setAccessible(true);
+                sBsdUpdateRtBusMethod = updateRtBus;
+
+                final Method onStart = widgetCls.getDeclaredMethod("onStart");
+                onStart.setAccessible(true);
+                xp.hook(onStart).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        final Object self = chain.getThisObject();
+                        if (self != null) {
+                            sLastBsdWidget = new WeakReference<>(self);
+                            if (sBusNavActive) {
+                                scheduleRtBusKeepalive(xp);
+                            }
+                        }
+                        return chain.proceed();
+                    }
+                });
+
+                final Method onDestroyExit = widgetCls.getDeclaredMethod("onDestroyWhenExitPage");
+                onDestroyExit.setAccessible(true);
+                xp.hook(onDestroyExit).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        sLastBsdWidget = null;
+                        return chain.proceed();
+                    }
+                });
+                xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc
+                        + "] hooked BSDWidget2#onStart/onDestroyWhenExitPage");
+            } catch (Throwable t) {
+                xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc
+                        + "] hook BSDWidget2 lifecycle failed: " + t);
+            }
+
+            xp.hook(onReminded).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    if (!sBusNavActive) {
+                        return chain.proceed();
+                    }
+                    sLastRtBusTickMs = System.currentTimeMillis();
+                    if (sLastBsdWidget == null || sLastBsdWidget.get() == null) {
+                        final Object owner = readFieldObj(chain.getThisObject(), "this$0");
+                        if (owner != null) {
+                            sLastBsdWidget = new WeakReference<>(owner);
+                        }
+                    }
+                    sInRtBusTimerCallback.set(Boolean.TRUE);
+                    try {
+                        return chain.proceed();
+                    } finally {
+                        sInRtBusTimerCallback.remove();
+                    }
+                }
+            });
+            xp.hook(isAtTop).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    if (sBusNavActive && Boolean.TRUE.equals(sInRtBusTimerCallback.get())) {
+                        return true;
+                    }
+                    return chain.proceed();
+                }
+            });
+            xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc
+                    + "] hooked BSDWidget2$MyTimerCallback#onReminded/isBusSolutionDetailPageAtTop");
+        } catch (Throwable t) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc
+                    + "] hook BusRealtimeTimer callback failed: " + t);
+        }
+
+        // Block B: 将实时公交/地铁列表刷新间隔封顶为 <= 10 秒，并在公交导航期间阻止其它页面取消全局刷新定时器
+        try {
+            final Class<?> utilCls = Class.forName(CLS_BUS_TIMER_UTIL, false, cl);
+            Method getInterval = null;
+            try {
+                final Class<?> busCls = Class.forName("com.baidu.entity.pb.Bus", false, cl);
+                getInterval = utilCls.getDeclaredMethod("getRtbusUpdateInterval", busCls);
+            } catch (Throwable ignored) {
+                for (Method cand : utilCls.getDeclaredMethods()) {
+                    if ("getRtbusUpdateInterval".equals(cand.getName())
+                            && cand.getParameterCount() == 1
+                            && cand.getReturnType() == int.class) {
+                        getInterval = cand;
+                        break;
+                    }
+                }
+            }
+            if (getInterval != null) {
+                getInterval.setAccessible(true);
+                xp.hook(getInterval).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        final Object ret = chain.proceed();
+                        if (ret instanceof Integer) {
+                            final int sec = (Integer) ret;
+                            if (sec <= 0) {
+                                return sBusNavActive ? MAX_RT_BUS_INTERVAL_SEC : ret;
+                            }
+                            if (sec > MAX_RT_BUS_INTERVAL_SEC) {
+                                return MAX_RT_BUS_INTERVAL_SEC;
+                            }
+                        }
+                        return ret;
+                    }
+                });
+                xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc
+                        + "] hooked BusSolutionTimerUtil#getRtbusUpdateInterval (<= "
+                        + MAX_RT_BUS_INTERVAL_SEC + "s)");
+            } else {
+                xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc
+                        + "] BusSolutionTimerUtil#getRtbusUpdateInterval not found");
+            }
+
+            try {
+                final Method cancelTimer = utilCls.getDeclaredMethod("cancelRefreshTimer");
+                cancelTimer.setAccessible(true);
+                sBusTimerCancelMethod = cancelTimer;
+                xp.hook(cancelTimer).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        if (sBusNavActive) {
+                            return null;
+                        }
+                        return chain.proceed();
+                    }
+                });
+                xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc
+                        + "] hooked BusSolutionTimerUtil#cancelRefreshTimer");
+            } catch (Throwable t) {
+                xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc
+                        + "] hook cancelRefreshTimer failed: " + t);
+            }
+        } catch (Throwable t) {
+            xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc
+                    + "] hook BusSolutionTimerUtil failed: " + t);
+        }
+    }
+
+    private static synchronized void scheduleRtBusKeepalive(final XposedInterface xp) {
+        if (!sBusNavActive || sRtBusKeepaliveTask != null) {
+            return;
+        }
+        if (sLastRtBusTickMs == 0L) {
+            sLastRtBusTickMs = System.currentTimeMillis();
+        }
+        final Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                if (!sBusNavActive || sRtBusKeepaliveTask != this) {
+                    return;
+                }
+                final long now = System.currentTimeMillis();
+                if ((now - sLastRtBusTickMs) >= RT_BUS_STALE_MS) {
+                    final WeakReference<Object> ref = sLastBsdWidget;
+                    final Object widget = ref != null ? ref.get() : null;
+                    final Method update = sBsdUpdateRtBusMethod;
+                    if (widget != null && update != null) {
+                        sLastRtBusTickMs = now;
+                        try {
+                            update.invoke(widget, 2);
+                        } catch (Throwable t) {
+                            xp.log(Log.WARN, TAG,
+                                    "[BAIDU_GUIDE] keepalive updateRtBus failed: " + t);
+                        }
+                    }
+                }
+                if (sBusNavActive && sRtBusKeepaliveTask == this) {
+                    MAIN_HANDLER.postDelayed(this, RT_BUS_KEEPALIVE_MS);
+                }
+            }
+        };
+        sRtBusKeepaliveTask = task;
+        MAIN_HANDLER.postDelayed(task, RT_BUS_KEEPALIVE_MS);
+    }
+
+    private static Object resolveLegFromWidget() {
+        try {
+            final WeakReference<Object> ref = sLastBsdWidget;
+            final Object widget = ref != null ? ref.get() : null;
+            if (widget == null) {
+                return null;
+            }
+            final Object ctrl = readFieldObj(widget, "mController");
+            if (ctrl == null) {
+                return null;
+            }
+            final Object model = callZeroArg(ctrl, "getBSDPModel");
+            if (model == null) {
+                return null;
+            }
+            final Object idxObj = readFieldObj(model, "mCurrentRouteIndex");
+            final int routeIdx = idxObj instanceof Integer ? Math.max(0, (Integer) idxObj) : 0;
+            Object bus = callZeroArg(model, "getOriginBus");
+            if (bus == null) {
+                bus = callZeroArg(model, "getBus");
+            }
+            if (bus == null) {
+                return null;
+            }
+            final Object routes = bus.getClass().getMethod("getRoutes", int.class).invoke(bus, routeIdx);
+            if (routes == null) {
+                return null;
+            }
+            try {
+                return routes.getClass().getMethod("getLegs", int.class).invoke(routes, 0);
+            } catch (Throwable ignored) {
+                final Object legsList = callZeroArg(routes, "getLegsList");
+                if (legsList instanceof List && !((List<?>) legsList).isEmpty()) {
+                    return ((List<?>) legsList).get(0);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void stopRtBusKeepalive() {
+        final Runnable task;
+        synchronized (BaiduTransitHook.class) {
+            task = sRtBusKeepaliveTask;
+            sRtBusKeepaliveTask = null;
+            sLastRtBusTickMs = 0L;
+            sSavedBusLeg = null;
+            sSavedBusStepIndex = 0;
+        }
+        if (task != null) {
+            MAIN_HANDLER.removeCallbacks(task);
+        }
+        final Method cancel = sBusTimerCancelMethod;
+        if (!sBusNavActive && cancel != null) {
+            try {
+                cancel.invoke(null);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -599,6 +1029,16 @@ public final class BaiduTransitHook {
         }
     }
 
+    private static Object readStaticFieldObj(Class<?> cls, String fieldName) {
+        try {
+            final Field f = cls.getDeclaredField(fieldName);
+            f.setAccessible(true);
+            return f.get(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static Object readFieldObj(Object obj, String fieldName) {
         try {
             final Field f = obj.getClass().getDeclaredField(fieldName);
@@ -646,6 +1086,7 @@ public final class BaiduTransitHook {
                     try {
                         sBusNavActive = false;
                         sPendingInitialRealtime = false;
+                        stopRtBusKeepalive();
                         sendToOHealth(SCENE_END, 0, END_ALL, proc, xp);
                     } catch (Throwable ignored) {
                     }
@@ -748,6 +1189,7 @@ public final class BaiduTransitHook {
                             if (SUBSCRIBE_BUS.equals(val)) {
                                 sBusNavActive = false;
                                 sPendingInitialRealtime = false;
+                                stopRtBusKeepalive();
                             }
                             sendToOHealth(SCENE_END, 0, val, proc, xp);
                         }
