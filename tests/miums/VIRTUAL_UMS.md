@@ -11,7 +11,7 @@
 | 模块进程 | VirtualUmsProvider 管理导航决策、实例、快照、过期、UPK 文件与校验，并通过通用 `UmsSubscriptionLedger` 保管权威订阅。相同内容续期不改变代次。未续期的导航最多保留 120 秒，结束快照最多保留 3 秒。仅模块、健康及本机 shell/root 可读取，模板覆盖仅限模块和调试身份。 |
 | 引擎选择 | VirtualUmsBootstrap 提供插件和缺失的 ColorOS 兼容类。步行、骑行和驾驶使用 Standard 页与版本 `1000004`；`mode=103` 的公交地铁按卡片选择 Lite 与版本 `1000010`。D12 模式图标按业务选择，汽车轮廓由模块绘制后放入原始图片资源。 |
 | 订阅与投递 | UMS 账本以 `serviceId + serviceInstanceId + subscriptionId` 登记宿主通道，决定代次、领取尝试、精确确认、退避重试和重连。当前只注册高德导航，但账本不解析导航字段。`NativeSeedlingClient` 只保存实时回调 owner、执行原生投递并回报确认、销毁和重连。Provider 暂时不可达时，健康只对已经登记过的通道使用本地快照做有限降级投递；恢复后重新以 UMS 账本为准。详细协议见 [UMS_SUBSCRIPTIONS.md](UMS_SUBSCRIPTIONS.md)。 |
-| 手表 | NavigationTransport 在公共交通实例期间让服务号 `536879184` 进入健康原生 `NTF_FluidTrafficTravel` 处理器，并在异步转换线程保留 `center:public-transit1` 与站点 `ProcessInfo`，不再降成 `center:compat`。Standard 卡继续按原通用处理器发送。用 navigation output、转换器日志和手表视觉三层确认。 |
+| 手表 | NavigationTransport 在公共交通实例期间让服务号 `536879184` 进入健康原生 `NTF_FluidTrafficTravel` 处理器，并在异步转换线程保留 `center:public-transit1` 与站点 `ProcessInfo`，不再降成 `center:compat`。Standard 卡继续按原通用处理器发送。native 模式同时拦截已被 MiUMS 接管的 Amap 原始通知，避免健康旧流程先发一张普通卡。 |
 | 提醒档位 | 健康转换会为 Standard 每次发送写入 `KEY_NOTIFY_LEVEL=1/2`，兼容卡注入器强制写 `1`。NavigationTransport 在最终发送前按业务状态覆写：新导航或新行程首卡为 `1`（弹卡并提醒），后续更新为 `0` 且 `KEY_NOTIFY_FORCE_SHOW=true`（原地静默刷新）。结束或清除会重置状态。 |
 | 失联清理 | 公交地铁在原生模式下每次有效更新都会顺延 90 秒存活期，正常结束立即撤卡。高德后台被杀导致后续更新中断时，到到期时间由健康 transport 主动移除旧卡。 |
 
@@ -26,6 +26,8 @@ Standard 导航页负责高德步行、骑行和驾驶。公交、地铁共用 L
 2.100.14 的实机合成验收中，Lite 模板加载需要 `OplusTypeCastingHelper.typeCasting()` 将 Android `Configuration` 包装为 `OplusBaseConfiguration`，并读取默认的 OPPO 字体扩展字段。该兼容只在插件加载缺失 OPPO 类时生效。活动 Provider 快照决定 `u0()` 返回 `LITE` 或 `STANDARD`，因此同一导航服务可按卡片选择不同引擎；版本 `1000010` 对应原生公共交通，版本 `1000004` 对应现有 Standard 导航页。
 
 2.100.19 修复了 Lite 原生视图已经成功解析、手表却继续显示普通卡的两个断点。健康 6.11.10 的 `j.h()` 只把服务号 `536879317` 交给交通卡处理器，而实际手机侧导航实例使用 `536879184`；模块仅在当前 Seedling 节点树或活动快照属于公共交通时补上该归类，使 `l0.j()` 从 `CP1` 解析 `metroValue` 并生成 `center:public-transit1` 与 `key_process_transit_node_*`。随后 `jg0.f.f()` 在独立转换线程里再次读取 `o3()`，创建线程的 ThreadLocal 已不可见；转换 Hook 只在 Bundle 为高德且类型以 `center:public-transit` 开头时临时禁用兼容闸门，从而保留原生类型和 `ProcessInfo`。
+
+2.100.21～2.100.25 排查了“先旧卡后新卡”和多张历史卡残留。旧卡来源是 native 模式仍把普通 Amap 导航通知交回健康旧监听流程，现已仅在 MiUMS 能处理该通知时拦截原流程；新增卡会清扫历史 `cardId`，但 `d0.i` 只有在 `Targets.isCurrentConnected()`、`ig0.n.d` 监听服务和 `jg0.p.a` 转换器全部就绪后才会产生真正的 `cid=215` 移除消息。实测 64～100 共 37 个旧 ID 全部进入 `Health_onSendResult: remove sbn` 并以 `success=1` 发出，清扫水位独立存于 `miums_card_cleanup`，不会随快照 `.clear()` 丢失。Standard/Lite 引擎变化也会关闭旧订阅并生成新实例，先撤旧卡再建新卡。
 
 实机合成验收记录：首帧 `types=center:public-transit1 transitNodes=3`，更新复用同一 callbackId 与 cardId，节点变为 4 且提醒档位 `0→0`；转换日志为 `converter native transit`，无 `center:compat`，`cid=214 success=1`。清空后同一实例走 `channel destroyed → Health_sendDismissAllCards → ULELite destroy`，`cid=219 success=1`。同一版本的驾驶回归仍进入 Standard，输出 `common=true progress=true labels=true modeIcon=true transitNodes=0`。
 

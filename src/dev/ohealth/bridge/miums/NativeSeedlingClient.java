@@ -41,6 +41,7 @@ public final class NativeSeedlingClient {
             Uri.parse("content://com.oplus.card.server.health.provider");
     private static final String CLIENT_NAME = "seedling_client_health";
     private static final String LOCAL_PREFS = "miums_local_snapshot";
+    private static final String CLEANUP_PREFS = "miums_card_cleanup";
     private static final String SERVICE_ID = "536879184";
     private static final String SUBSCRIBER = "com.heytap.health";
     private static final String SERVER = "provider";
@@ -330,9 +331,27 @@ public final class NativeSeedlingClient {
         }
     }
 
+    /** 监听服务和事件转换器都就绪后，d0.i 才能把历史卡转换为移除消息。 */
+    private static boolean watchNotificationReady(ClassLoader cl) {
+        if (cl == null) return false;
+        try {
+            Class<?> manager = Class.forName("ig0.n", false, cl);
+            Field listener = manager.getDeclaredField("d");
+            listener.setAccessible(true);
+            if (listener.get(null) == null) return false;
+            Object converter = manager.getField("c").get(null);
+            Field implementation = converter.getClass().getDeclaredField("a");
+            implementation.setAccessible(true);
+            return implementation.get(converter) != null;
+        } catch (Throwable ignored) {
+            // 其他健康版本若混淆名变化，保留原有注入器行为，避免永久卡住清扫。
+            return true;
+        }
+    }
+
     /**
      * 健康每次重建卡都会拿到新的 cardId；进程被杀或升级安装后旧表项不会再被关闭。
-     * 新卡建立前按递增水位补发旧 ID 的逐卡移除，只处理高德包，不碰其他通知。
+     * 按递增水位补发旧 ID 的逐卡移除，只处理高德包，不碰其他通知。
      * 窗口限制在最近 64 个 ID，避免异常大的计数一次阻塞蓝牙发送队列。
      */
     private static void sweepStaleAmapCards(ClassLoader cl, int currentCardId) {
@@ -343,8 +362,8 @@ public final class NativeSeedlingClient {
             }, 500L, TimeUnit.MILLISECONDS);
             return;
         }
-        SharedPreferences prefs = context.getSharedPreferences(LOCAL_PREFS, Context.MODE_PRIVATE);
-        int last = prefs.getInt("amap_card_sweep_ready_v1", 63);
+        SharedPreferences prefs = context.getSharedPreferences(CLEANUP_PREFS, Context.MODE_PRIVATE);
+        int last = prefs.getInt("amap_card_sweep_through", 63);
         int windowStart = Math.max(64, currentCardId - 64);
         if (last < windowStart - 1) last = windowStart - 1;
         int end = currentCardId - 1;
@@ -362,7 +381,7 @@ public final class NativeSeedlingClient {
                 bundle.putInt("sbn_id", id);
                 remove.invoke(instance, bundle);
             }
-            prefs.edit().putInt("amap_card_sweep_ready_v1", end).apply();
+            prefs.edit().putInt("amap_card_sweep_through", end).apply();
             log("stale cards removed=" + firstRemoved + ".." + end + " keep=" + currentCardId);
         } catch (Throwable t) {
             log("stale card cleanup unavailable " + t.getClass().getSimpleName());
@@ -911,12 +930,21 @@ public final class NativeSeedlingClient {
             }
             connected = online;
             if (online) {
-                int keepCardId;
+                boolean ready = watchNotificationReady(sAppCl);
+                int keepCardId = -1;
                 synchronized (NativeSeedlingClient.class) {
-                    keepCardId = pendingStaleCleanupCardId;
-                    pendingStaleCleanupCardId = -1;
+                    if (pendingStaleCleanupCardId >= 0 && ready) {
+                        keepCardId = pendingStaleCleanupCardId;
+                        pendingStaleCleanupCardId = -1;
+                    } else if (pendingStaleCleanupCardId >= 0) {
+                        keepCardId = 0;
+                    }
                 }
-                if (keepCardId >= 0) sweepStaleAmapCards(sAppCl, keepCardId);
+                if (keepCardId > 0) {
+                    sweepStaleAmapCards(sAppCl, keepCardId);
+                } else if (keepCardId == 0) {
+                    schedule(500L);
+                }
             }
             if (pendingWrite || pendingClear || providerDown) {
                 long delay = deliverLocally(context, state, endpoints);
