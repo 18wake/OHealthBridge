@@ -8,7 +8,7 @@ SDK="$(cygpath -u "${ANDROID_HOME:-$ROOT/../analysis/tools/android-sdk}")"
 BT="$SDK/build-tools/36.0.0"
 AJAR="$SDK/platforms/android-34/android.jar"
 BUILD="$ROOT/build"
-OUT_APK="$ROOT/OHealthBridge-v2.96.27.apk"
+OUT_APK="$ROOT/OHealthBridge-v2.100.26.apk"
 KOTLIN_LIB="${KOTLIN_LIB:-}"
 if [ -z "$KOTLIN_LIB" ]; then
     PROFILE_DIR="$(cygpath -u "$USERPROFILE" 2>/dev/null || echo "$USERPROFILE")"
@@ -51,7 +51,40 @@ resolve_release_digest() {
         echo "== signing: resolve latest official GitHub Release ==" >&2
         command -v powershell.exe >/dev/null || fail "Provide a trusted OHEALTH_RELEASE_APK or OHEALTH_RELEASE_CERT_SHA256."
         urls="$(powershell.exe -NoProfile -NonInteractive -Command '$ErrorActionPreference="Stop"; $r=Invoke-RestMethod -Uri "https://api.github.com/repos/18wake/OHealthBridge/releases/latest"; $r.assets | Where-Object { $_.name -like "*.apk" } | ForEach-Object { $_.browser_download_url }' | tr -d '\r')" || fail "Cannot query official Release; ask the maintainer for a trusted reference APK or fingerprint."
-        [ -n "$urls" ] && [[ "$urls" != *
+        [ -n "$urls" ] && [[ "$urls" != *$'\n'* ]] || fail "Expected one official Release APK."
+        tmp="$(mktemp -d)" || fail "Cannot prepare Release verification."
+        reference="$tmp/reference.apk"
+        curl -fsSL "$urls" -o "$reference" || fail "Cannot download official Release APK."
+    fi
+    if [ -n "$reference" ]; then
+        reference="$(cygpath -u "$reference")" || fail "Invalid reference path."
+        badging="$("$AAPT" dump badging "$reference")" || fail "Invalid reference APK."
+        [[ "$badging" == "package: name='dev.ohealth.bridge' "* ]] || fail "Unexpected reference package."
+        digest="$(apk_cert_digest "$reference")" || fail "Release verification failed."
+        if [ -n "$tmp" ]; then rm -f "$tmp/reference.apk"; rmdir "$tmp"; fi
+        [ -z "$pinned" ] || [ "$digest" = "$pinned" ] || fail "Release certificate does not match pin."
+        pinned="$digest"
+    fi
+    [ -n "$pinned" ] || fail "No trusted Release certificate."
+    printf '%s\n' "$pinned"
+}
+resolve_signing_key() {
+    local report digest
+    [ -n "${OHEALTH_KEYSTORE:-}" ] && [ -n "${OHEALTH_KEY_ALIAS:-}" ] \
+        || fail "Set OHEALTH_KEYSTORE and OHEALTH_KEY_ALIAS to an existing authorized key."
+    KS="$(cygpath -u "$OHEALTH_KEYSTORE")"
+    KS_ALIAS="$OHEALTH_KEY_ALIAS"
+    [ -f "$KS" ] && [ -n "${OHEALTH_KS_PASS:-}" ] || fail "Signing key or local credentials unavailable."
+    export OHB_STORE_PASS="$OHEALTH_KS_PASS" OHB_KEY_PASS="${OHEALTH_KEY_PASS:-$OHEALTH_KS_PASS}"
+    unset OHEALTH_KS_PASS OHEALTH_KEY_PASS
+    report="$(keytool -J-Duser.language=en -list -v -keystore "$(to_win "$KS")" \
+        -alias "$KS_ALIAS" -storepass:env OHB_STORE_PASS)" || fail "Cannot open signing key."
+    [[ "$report" == *"Entry type: PrivateKeyEntry"* ]] || fail "Alias is not a private key."
+    digest="$(printf '%s\n' "$report" | awk '/SHA256:/{print $NF; exit}')"
+    digest="$(normalize_digest "$digest")"
+    [ "$digest" = "$RELEASE_CERT" ] || fail "Signing key does not match the official Release."
+}
+
 [ -f "$AJAR" ]   || { echo "missing android.jar: $AJAR"; exit 1; }
 [ -f "$AAPT" ]   || { echo "missing aapt: $AAPT"; exit 1; }
 [ -f "$BT/lib/d8.jar" ] || { echo "missing d8.jar"; exit 1; }
@@ -118,6 +151,7 @@ D8 --release --min-api 26 --lib "$AJAR" --classpath "$(to_win "$BUILD/apistub")"
 echo "== 4. package resources/manifest =="
 "$AAPT" package -f \
     -M "$ROOT/AndroidManifest.xml" \
+    -A "$ROOT/assets" \
     -S "$ROOT/res" \
     -I "$AJAR" \
     -F "$BUILD/unsigned/base.apk"

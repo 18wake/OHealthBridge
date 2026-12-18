@@ -78,6 +78,13 @@ public final class CameraSettings {
         return value == null || value;
     }
 
+    /** 原生 Seedling 实验模式；旧版配置没有此键时默认关闭。 */
+    public static boolean isNativeSeedlingEnabled(XposedModule module, Context context) {
+        attach(module);
+        Boolean value = read(context, "native_seedling_enabled");
+        return value != null && value;
+    }
+
     public static boolean isAudioBridgeEnabled(XposedModule module, Context context) {
         attach(module);
         Boolean value = read(context, "audio_bridge_enabled");

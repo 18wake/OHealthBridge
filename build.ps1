@@ -7,7 +7,7 @@ if (-not $SDK) { $SDK = Join-Path (Split-Path $ROOT) 'analysis\tools\android-sdk
 $BT = Join-Path $SDK 'build-tools\36.0.0'
 $AJ = Join-Path $SDK 'platforms\android-34\android.jar'
 $BUILD = Join-Path $ROOT 'build'
-$OUT = Join-Path $ROOT 'OHealthBridge-v2.96.27.apk'
+$OUT = Join-Path $ROOT 'OHealthBridge-v2.100.26.apk'
 $KotlinLib = $env:KOTLIN_LIB
 if (-not $KotlinLib) {
     $compiler = Get-ChildItem "$env:USERPROFILE\.gradle\wrapper\dists" -Filter 'kotlin-compiler-embeddable-1.9.23.jar' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -86,7 +86,7 @@ Write-Output "3 dex=$LASTEXITCODE"
 if ($LASTEXITCODE -ne 0) { Get-Content "$BUILD\log3.txt"; exit 1 }
 
 # 4. package
-& "$BT\aapt.exe" package -f -M "$ROOT\AndroidManifest.xml" -S "$ROOT\res" -I $AJ -F "$BUILD\unsigned\base.apk" > "$BUILD\log4.txt" 2>&1
+& "$BT\aapt.exe" package -f -M "$ROOT\AndroidManifest.xml" -A "$ROOT\assets" -S "$ROOT\res" -I $AJ -F "$BUILD\unsigned\base.apk" > "$BUILD\log4.txt" 2>&1
 Write-Output "4 aapt=$LASTEXITCODE"
 Push-Location "$BUILD\dex"; & "$BT\aapt.exe" add "$BUILD\unsigned\base.apk" classes.dex > $null 2>&1; Pop-Location
 Push-Location $ROOT; & "$BT\aapt.exe" add "$BUILD\unsigned\base.apk" META-INF/xposed/java_init.list META-INF/xposed/module.prop META-INF/xposed/scope.list META-INF/OHealthFluidUnlock-LICENSE.txt META-INF/DexKit-LICENSE.txt META-INF/FlatBuffers-LICENSE.txt META-INF/libxposed-service-LICENSE.txt > $null 2>&1; Pop-Location

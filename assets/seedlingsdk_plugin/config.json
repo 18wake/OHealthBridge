@@ -1,0 +1,23 @@
+{
+  "hashLite": {
+    "hash": "5981c671724888db44f8c8b7839186d99bc145512c9f50e6f51ba73d768d8ddc",
+    "encryptedHash": "Gr2B3BakiOMJ5wd9uJ1kb/8OMrBBFUrfA+S2AHAysOo6GuDhgJKcQz2GyD9rLY+8K7ElZLlF+llcE+ifbeTGnPd5pLs93wf6SvcU17nfbpZ8+3J/lD+7eSB3Ya4+K+wACSkmRDaXjrHN1jsV/9HWrK7nsclz+Q1AWX73BJvr/so\u003d",
+    "oaepHash": "JrGgG3bHksVDGcGZ26Rb1JLRCqTT/ZbwxiUZHqZiiPdVBEYkLzwyuZ09wIaWO+TbSTgDe3OqDgK5UGjf5QI4NqSwzWq72jrNlAbkz3Ctq9BfU4chml+GYN44uOWxT3g3ILrKdk4XL0qgFEtFsof85Bb27zSzqdnh9cdss+8Od/U\u003d"
+  },
+  "hashStandard": {
+    "hash": "5981c671724888db44f8c8b7839186d99bc145512c9f50e6f51ba73d768d8ddc",
+    "encryptedHash": "Gr2B3BakiOMJ5wd9uJ1kb/8OMrBBFUrfA+S2AHAysOo6GuDhgJKcQz2GyD9rLY+8K7ElZLlF+llcE+ifbeTGnPd5pLs93wf6SvcU17nfbpZ8+3J/lD+7eSB3Ya4+K+wACSkmRDaXjrHN1jsV/9HWrK7nsclz+Q1AWX73BJvr/so\u003d",
+    "oaepHash": "KVebmtAZI2RrS3C44WTbp/Srx3RiCoZV/sdQUDx/8ZmwTud1/HuTpMRPjuq+ovla0zTFHio+a/neUxTaULlesG9XOaQJ3B2zlEEwLTTqNQDCfaei8gKXfNQ7IXSifsjzI6FhrdhofG0nUtCMNUNSoxiXmAZTuYA57lV3J8SzN90\u003d",
+    "soHash": [
+      {
+        "hash": "a8b66e8a8eda80285d159b8d68a21a6b78c5cc8ea2e2b59492dd38708e858b10",
+        "encryptedHash": "g7jOyoKH2VMVnm9FnheHgBSXnFACdDBG/iJaa7XF0LgckJezisxmuwpdQI5ddVkQccOFtm+TrBhZ3hYqRX2D+lshofygyMw02RchQzymd2hrokKiCxRi0deToepxwE9NAGBhkE/L+1yf8Hm5NAB8xR/+37HXnOskYhEi3cHUJM4\u003d",
+        "oaepHash": "BiCgLSJlmjSP9ghWPPfQdQ1xpzgyLIKAoUZ31B8nTCeoIVZowxWk5TeoBz4XhjTw9S/Khthq56lW9DNgZH8tgfBtBQ0v9L1oa7kujHfViS23mTsESsl8Wh+9gIKS359HHbU56nrD9bf+o7oISf3B9ci4FjkgyRraZTIR4ZiTXXg\u003d",
+        "soName": "libuleflutter.so"
+      }
+    ]
+  },
+  "minSupportVersion": 13001001,
+  "version": 170240000,
+  "restartVersion": 0
+}

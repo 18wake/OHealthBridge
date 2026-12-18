@@ -323,7 +323,6 @@ final class AmapLocalGuidance {
             return;
         }
         cueManeuverId = maneuverId;
-        Xp.log(AmapSceneSource.TAG, "drive_cue id=" + maneuverId + " meters=" + distance);
         publishCue(trip);
     }
 
@@ -359,7 +358,6 @@ final class AmapLocalGuidance {
         cueManeuverId = maneuverId;
         AmapSceneData trip = new AmapSceneData(AmapSceneSource.DRIVE, false,
                 distance + "米 " + turn, road, -1, -1, -1);
-        Xp.log(AmapSceneSource.TAG, "drive_segment id=" + maneuverId + " meters=" + distance);
         publishCue(trip);
     }
 
@@ -389,11 +387,11 @@ final class AmapLocalGuidance {
 
     private static void publish(AmapSceneData trip, AtomicBoolean seen, String source) {
         try {
-            AmapSceneSource.send(trip);
+            AmapSceneSource.send(trip.withDetails(new JSONObject().put("source", "engine")));
             if (!trip.end && seen.compareAndSet(false, true)) {
                 Xp.log(AmapSceneSource.TAG, "local_event " + source);
             }
-        } catch (ReflectiveOperationException | RuntimeException e) {
+        } catch (ReflectiveOperationException | RuntimeException | org.json.JSONException e) {
             Xp.log(AmapSceneSource.TAG, "local_event_skipped " + e.getClass().getSimpleName());
         }
     }

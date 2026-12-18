@@ -101,6 +101,13 @@ public final class RemoteSettings {
     public static boolean writeFlags(boolean enabled, boolean fluidEnabled,
                                      boolean audioBridgeEnabled, boolean audioPreferPhoneEnabled,
                                      boolean watchCardEnabled) {
+        return writeFlags(enabled, fluidEnabled, audioBridgeEnabled, audioPreferPhoneEnabled,
+                watchCardEnabled, false);
+    }
+
+    public static boolean writeFlags(boolean enabled, boolean fluidEnabled,
+                                     boolean audioBridgeEnabled, boolean audioPreferPhoneEnabled,
+                                     boolean watchCardEnabled, boolean nativeSeedlingEnabled) {
         try {
             XposedService service = awaitService();
             if (service == null) {
@@ -119,6 +126,7 @@ public final class RemoteSettings {
                     .putBoolean("audio_bridge_enabled", audioBridgeEnabled)
                     .putBoolean("audio_prefer_phone_enabled", audioBridgeEnabled && audioPreferPhoneEnabled)
                     .putBoolean("watch_card_enabled", watchCardEnabled)
+                    .putBoolean("native_seedling_enabled", nativeSeedlingEnabled)
                     .commit();
         } catch (Throwable t) {
             return false;
