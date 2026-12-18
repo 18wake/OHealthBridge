@@ -42,7 +42,7 @@ import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.96.19";
+    public static final String MODULE_VERSION = "2.100.22";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -144,9 +144,7 @@ public class HookEntry extends XposedModule {
                     sInstalled = true;
                 }
                 Xp.setAppClassLoader(cl);
-                installMapWhenEnabled(new Runnable() {
-                    @Override public void run() { AmapRouteSource.install(HookEntry.this); }
-                });
+                installAmapWhenEnabled();
                 return;
             }
             if (AudioBridgeConstants.PKG_XIAOMI_INCALLUI.equals(pkg)) {
@@ -229,12 +227,22 @@ public class HookEntry extends XposedModule {
             if (hasAlarmSettingsPage && TARGET_PKG.equals(sProcessName)) {
                 AlarmSettingsPage.install();
             }
-            if (Config.get().fluidSync) {
+            boolean nativeSeedling = Config.get().nativeSeedling;
+            if (nativeSeedling) {
+                dev.ohealth.bridge.miums.VirtualUmsBootstrap.install(cl, this);
+            }
+            if (Config.get().fluidSync && !nativeSeedling) {
                 FluidGates.install(cl, this, isMainProcess());
             }
             if ((TARGET_PKG + ":transport").equals(sProcessName)) {
                 Diag.record("fluid_sync_enabled", String.valueOf(Config.get().fluidSync));
-                AmapFluidBridge.install(cl, this, Config.get().fluidSync);
+                Diag.record("native_seedling_enabled", String.valueOf(nativeSeedling));
+                if (nativeSeedling) {
+                    dev.ohealth.bridge.miums.NativeSeedlingClient.install(cl, this);
+                    AmapFluidBridge.installNative(cl, this);
+                } else {
+                    AmapFluidBridge.install(cl, this, Config.get().fluidSync);
+                }
             }
             installInitHooks();
             Diag.record("module_state", "installed_all_hooks");
@@ -251,6 +259,24 @@ public class HookEntry extends XposedModule {
                         Context context = (Context) chain.getArg(0);
                         if (context != null && dev.ohealth.bridge.ui.CameraSettings.isFluidEnabled(HookEntry.this, context)) {
                             install.run();
+                        }
+                        return result;
+                    }
+                });
+    }
+
+    /** 两个模式独立可用。原生取数只允许在高德主进程和用户显式启用时安装。 */
+    private void installAmapWhenEnabled() {
+        Xp.hookMethod(Application.class, "attachBaseContext", new Class<?>[]{Context.class},
+                new Xp.MethodHook() {
+                    @Override protected Object after(XposedInterface.Chain chain, Object result) {
+                        Context context = (Context) chain.getArg(0);
+                        if (context == null) return result;
+                        boolean nativeMode = dev.ohealth.bridge.ui.CameraSettings
+                                .isNativeSeedlingEnabled(HookEntry.this, context);
+                        if (nativeMode || dev.ohealth.bridge.ui.CameraSettings
+                                .isFluidEnabled(HookEntry.this, context)) {
+                            AmapRouteSource.install(HookEntry.this, nativeMode);
                         }
                         return result;
                     }

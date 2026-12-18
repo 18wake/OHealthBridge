@@ -1,0 +1,207 @@
+# 变更记录
+
+## 2.100.22（176，等待手表会话就绪后清旧卡）
+
+- `2.100.21` 在 `channelReady` 当场调用逐卡移除，日志出现 `Health_remove`，但此时健康 transport 刚启动、蓝牙和通知转换器尚未就绪，移除没有进入 `NTF_EventManager` 发送队列。
+- 清扫现在延迟到本进程首次确认 `Targets.isCurrentConnected()` 为真后执行，并使用新水位键 `amap_card_sweep_ready_v1` 重新覆盖历史 ID；确保每一条移除都进入通知发送链后再创建新卡帧。
+
+## 2.100.21（175，清理重复旧卡与历史遗留实例）
+
+- 修复 native 模式仍把高德原始系统通知交给健康旧监听流程的问题。旧路径会立即发送一张普通卡，MiUMS 原生卡随后再出现，形成“先旧卡、后新卡”。现在仅在通知确实由 MiUMS 原生处理器接管时拦截旧流程，普通高德营销通知继续放行。
+- 恢复并扩展孤儿卡清理：每次健康为新高德实例分配递增 `cardId` 时，在投递首帧前由健康原有 `ExternalFluidCloudInjector.remove` 逐 ID 清扫最近 64 个旧卡，并持久化已清扫水位。进程被杀、升级重启留下的旧 `cardId` 不再只能依赖一次 `DismissAll`。
+- 公交模式切换导致 Standard/Lite 引擎变化时，Provider 现在关闭旧订阅并生成新的服务实例时间戳，健康会先销毁旧实例，再创建新引擎实例。
+
+## 2.100.20（174，公交识别移出 Provider 热路径）
+
+- 公共交通归类完全依据当前 Seedling 节点树中的 `public-transit` 分类，不再为普通驾驶帧额外同步查询 Provider，避免 Provider 冻结或不可达时给每次卡片更新增加阻塞和错误日志。
+- `2.100.19` 已验证的原生 `center:public-transit1` 首帧、同卡更新、转换器类型保留和撤卡逻辑保持不变。
+- `2.100.20（174）` 已构建、签名并安装到实机；重启后合成公交首帧仍输出 `types=center:public-transit1`、`converter native transit nodes=3` 与 `cid=216 success=1`，456 项 JVM 检查通过。
+
+## 2.100.19（173，公交地铁接入原交通卡处理器）
+
+- 修复 Lite 原生公共交通视图已经解析成功、手表却仍收到普通兼容卡的问题。高德实际服务号 `536879184` 现在仅在公共交通快照时进入健康原生的 `NTF_FluidTrafficTravel` 处理器，读取 UPK 生成的 `center:public-transit1` 节点和 `CP1` 站点数据。
+- 健康转换器在异步线程仍会按旧兼容闸门把高德类型改写成 `center:compat`。新增仅针对公共交通 Bundle 的转换上下文，使最终手表协议保留 `center:public-transit1` 及 `ProcessInfo` 站点，不影响其他通知。
+- 撤销会把 Watch 入口改成 Notification 的实验 Hook，避免新插件因 `modular` 分类不支持而跳过模板创建。
+- 实机合成长度 3 的首帧输出 `types=center:public-transit1`，更新为 4 个站点时复用同一 callbackId/cardId，转换器记录 `converter native transit` 且不再出现 `center:compat`；清空后正常销毁并发送撤卡。驾驶 Standard 回归继续输出进度、节点与模式图标。456 项 JVM 检查通过；手表最终视觉待确认。
+
+## 2.100.18（172，开发中：UMS 侧导航订阅账本）
+
+- 将导航订阅的权威状态迁入虚拟 UMS：`VirtualUmsProvider` 新增通用 `UmsSubscriptionLedger`，以 `serviceId + serviceInstanceId + subscriptionId` 登记宿主通道，持久化令牌、目标代次、内容摘要、尝试次数、确认状态与租约。当前只注册高德导航，状态机不包含导航专用字段。
+- 健康进程的 `NativeSeedlingClient` 改为薄执行端：只保存本进程有效的 `callbackId → owner` 及其建立时的目标业务实例，通过 `miumsSubscribe`、`miumsPollDelivery`、`miumsDeliveryResult`、`miumsAck`、`miumsReconnect`、`miumsUnsubscribe` 与 UMS 协作。接收确认只入队，由工作线程回报，避免在原生回调线程同步跨进程。新通道不会再被 `pump` 的旧状态误判为过期；清空失败时保留实时通道，待 Provider 恢复后严格按“清空 → 写入新状态”顺序执行，仍在存活的原生通道会改绑到新业务实例。
+- 旧确认、旧会话和旧内容不会确认新代次；每代最多八次、80～600 毫秒退避；重连只重新开放当前业务会话的投递；销毁只撤销对应令牌。Provider 冻结时保留健康本地优先的有限降级投递；手表在失联期间重新上线也会立即从本地补发当前帧。恢复后重新以 UMS 账本为准。
+- 订阅持久化使用独立串行锁和账本同一临界区取得的版本检查点，防止旧快照覆盖新状态；登记、重连和写盘时清理过期租约。新增纯 JVM `UmsSubscriptionLedgerTest`，136 项检查通过；模块 82 个 Java 源文件静态编译通过。尚未构建/签名新 APK，跨进程 Bundle、持久化恢复及真机首卡、更新、撤卡、重连和冻结恢复待验证。
+
+## 2.100.17（171，清理失败初始化的历史幽灵卡）
+
+- 定位到手表残留的四张卡来自 2.100.11～2.100.13 调试期间未完成首帧的 cardId 80、81、82、83。它们未进入活动实例表，普通 Provider 清空只销毁当前成功卡，无法移除这些历史通知。
+- 健康 transport 启动并等待通知服务就绪后，通过 `ExternalFluidCloudInjector.doRemove` 按高德包名与四个旧 cardId 发送撤销，完成后持久化一次性标记。实机日志确认四个 `Health_remove` 与 `cid=219 success=1`。
+- 为 `wrapper.os.Trace` 补上视图追踪常量，减少新 Lite 路径的无关警告。2.100.14 的原生公交地铁验证不变，当前版本 2.100.17 已安装。
+
+## 2.100.14（168，原生公交地铁视图实机贯通）
+
+- 修正公交地铁按卡选择 Lite 的时机：在已稳定命中的 `u0()` 中读取当前活动 Provider 快照，结合实例 serviceId 决定引擎，不再依赖首次建卡时尚未生效的额外方法包装。Standard 快照继续返回 `STANDARD`，`mode=103` 返回 `LITE`。
+- 为新插件 Lite 字体路径补充 `OplusTypeCastingHelper.typeCasting()` 和 `OplusExtraConfiguration.mFlipFont/mFontVariationSettings` 等进程内兼容实现，使原生 `public-transit1` UPK 能够完成解析与视图创建。
+- 实机合成验证：公交地铁实例 `card:536879184&84&90` 使用 `engineType:LITE`、版本 `1000010`，创建 `com.oplus.ule.lite.sc`，记录 `onReadyToDrawFirstFrame`、`parseDataIfNeed success`、`update result isSucceed=true`、`startSeedling result:success`，并通过 cid=214 发往手表。进度更新复用同一 callbackId，不新建通道；提醒档位首帧 `0→1`，更新 `0→0`。
+- 同一进程切回驾驶后新实例 `card:536879184&85&90` 使用版本 `1000004` 与 `engineType:STANDARD`、视图 `t6.g` 并成功首帧，证实两引擎可按卡片共存。
+- 新 Lite 路径仍会打印可选的 `wrapper.os.Trace` 追踪字段警告和个别可选 ColorOS UI 包装类缺失提示，当前不阻断模板解析或首帧。332 项 JVM 检查通过；真实公交、地铁路线的视觉和持续更新待确认。
+
+## 2.100.11（165，公交地铁原生 Lite 视图）
+
+- 公交与地铁统一改走 MiUMS 原生实例订阅。Provider 在快照 `mode=103` 时发布独立版本 `1000010` 的 Lite UPK，其他导航继续使用版本 `1000004` 的 Standard UPK。
+- 新插件加载 `536879184` 的公共交通版本时按卡片选择 `x5.c0.LITE`，其余业务仍选择 `x5.c0.STANDARD`。Standard 与 Lite 共存，不再把公交地铁送到旧兼容注入器。
+- 新增 `536879184_transit_lite.upk`：保留高德配置、资源与操作，把展开区尾部改为新版插件原生 `public-transit1` 组件，数据使用 `metroValue.stationList/curIndex`。`NavigationData` 将高德 `transitNodes` 各阶段映射为站点列表，公交与地铁共用这一套结构。
+- 332 项 JVM 检查通过。原生 Lite 公共交通的实机显示、更新、震动与撤卡待验证。
+
+## 2.100.10（164，接入 UMS 17.24.8 插件）
+
+- 从用户提供的智慧建议服务 `com.oplus.pantanal.ums` 17.24.8（17024008）中提取并替换模块内置 Seedling 插件：配置版本 `170240000`，Lite 与 Standard APK 均为 12,008,097 字节，SHA-256 `5981c671724888db44f8c8b7839186d99bc145512c9f50e6f51ba73d768d8ddc`；`libuleflutter.so` 哈希保持 `a8b66e8a8eda80285d159b8d68a21a6b78c5cc8ea2e2b59492dd38708e858b10`。
+- 深入扫描 UMS APK 的 15 个内置仓库 UPK、其他压缩容器、dex、资源与插件：新插件已有公共交通展示组件，但 UMS APK 本身未携带高德公共交通业务 UPK；服务配置只登记 OPPO 自有智慧地铁 `536879177`。公交与地铁属于同一个公共交通场景，本次不拆成两套业务，也不把不匹配的 OPPO 乘车码模板冒充高德模板。
+- 326 项 JVM 检查通过。新插件已实机加载为 `sdplugin:v17.24.0-1bbb9f1a`，手写 Standard Hook 全部命中，合成驾驶卡进入 Standard 并成功首帧；旧版 ColorOS 配置补丁目标 `f8.t5` 在新插件中不存在，但不影响当前已验证路径。
+
+## 2.100.9（163，按交接包约定保持实例订阅）
+
+- 重新核对《流体云交接包-20261214.zip》：`Main2.hookUiDataInject` 获取 `createUIDataChannel` 的 callbackId，`pushToExistingCard` 对同一业务实例持续复用该通道；文档生命周期为 create → subscribed → show → update_data → hide → unsubscribed → destroy，没有独立的结束卡回调。
+- 修正公交地铁切换逻辑：只在离开原生 Standard 会话、进入公交卡时清理一次原生状态，后续每分钟更新不再调用 `NativeSeedlingClient.clear()`，不再反复清空虚拟实例快照和订阅表。
+- 326 项 JVM 检查通过。高德驾驶、步行和骑行继续使用同一实例 callbackId 持续更新；公交地铁目前仍由公共交通兼容卡承载，其每次更新复用同一兼容卡 ID，尚未改为虚拟 UMS 的原生实例订阅。
+
+## 2.100.8（162，结束帧提醒状态修正）
+
+- 修正 Standard 结束帧识别。健康转换后的结束文案存放在 `KEY_TEXTS` 的 `TextBean` 列表中，现在同时读取直接字符串和文本对象，退出或到达后正确复位提醒状态。
+- 326 项 JVM 检查通过。2.100.7 的合成发送已验证新卡首帧由原始 `0` 修正为 `1`、后续更新为 `0`；本版继续验证结束后新会话重新提醒。
+
+## 2.100.7（161，手表提醒与失联撤卡）
+
+- 记录完整提醒链路：健康 Standard 转换会为每次更新写入 `KEY_NOTIFY_LEVEL=1/2`，兼容卡注入器则强制写 `1`，最终由转换器装入手表通知协议。因此首卡与普通刷新没有独立的提醒策略，重复投递也会持续触发震动。
+- 在健康 transport 的最终发送出口统一恢复提醒档位。高德 Standard 新会话首帧使用 `notifyLevel=1`，后续内容和进度更新使用 `notifyLevel=0` 且保留 `forceShow=true`，原地静默刷新；结束、清除或切换到公交卡后重置，下次新导航首帧重新提醒。
+- 公交、地铁和打车兼容卡使用业务载荷给出的首帧/静默档位，修正兼容注入器固定写 `1` 的问题。公交地铁仍每分钟接收高德更新，但只在首卡出现时震动。
+- 原生模式的公交地铁卡增加 90 秒无更新撤卡：高德后台被系统杀掉而收不到结束事件时，自动撤销手表卡片。计时随每次有效更新顺延，正常退出仍立即撤卡；打车和其他卡保持原超时。
+- 326 项 JVM 检查通过。手表震动时机和进程被杀后的撤卡时点待实机确认。
+
+## 2.100.6（160，恢复公交地铁专用卡片）
+
+- 高德公交、地铁数据改由现有公共交通卡片处理，保留线路、当前站与下一站、剩余站数、步行换乘阶段和到站结束语义。此前原生模式把它送进仅支持步行和驾驶字段的 Standard 导航页，手表只能看到残缺的普通文字卡。
+- 公交开始时停止旧的 Standard 导航会话并撤销旧卡，阻止普通导航通知抢占公交卡。步行和驾驶继续使用 Standard 模板与汽车轮廓。
+- 320 项 JVM 检查通过。公交地铁的真机显示与撤卡待复测。
+
+## 2.100.5（159，导航快照本地优先）
+
+- 导航快照改为健康进程本地优先。Provider 被系统冻结时，首次建卡的快照也会先写入健康自己的持久镜像并进入待同步队列，`publishNavigation` 立即返回成功，不再依靠 3 秒重试窗口决定是否降级。
+- 已有订阅在冻结期间继续接收本地镜像更新。Provider 解冻后由后台任务写回最新快照并触发原生决策；Provider 冻结本身不再触发旧兼容卡，其他发布失败仍保留原有 3 秒保护与回退。休眠或长期冻结期间不维持前台服务，也不申请电池优化白名单。
+- 314 项 JVM 检查通过。冻结 Provider 时的首次建卡端到端恢复待实机专项复测。
+
+## 2.100.4（158，冻结 Provider 恢复增强）
+
+- 首次建立原生卡的 Provider 重试窗口从 1.5 秒延长到 3 秒，仍每 80 毫秒尝试一次并保留最新导航帧。实测一次系统冻结约 1.1 秒后恢复，延长窗口为解冻和 Binder 重试留出余量。
+- 首次原生投递失败、恢复成功或超时切换兼容卡时输出明确状态；Provider 调用异常按方法名和异常类进行限频诊断，不记录导航内容。
+- 314 项 JVM 检查通过。冻结进程下的首次建卡恢复待专项实机复测。
+
+## 2.100.3（157，驾驶图标与首帧降级修复）
+
+- 驾驶导航 111 与驾车眼镜入口 113 的 D12 进度图标改用汽车轮廓，不再误用高德 logo。图标由模块现有绘图逻辑生成并作为原生 Standard 图片资源投递，步行与骑行保持各自专用图标。
+- 定位到一次 Provider 写回失败时，`libbinder` 同步记录 `BR_FROZEN_REPLY` 和 `FAILED BINDER TRANSACTION`，说明目标进程当时被系统冻结；原路径依靠健康进程内的本地镜像继续更新的确恢复了该帧。为覆盖首次建卡也遇到同类瞬态 Binder 失败的情况，保留原生会话并在 1.5 秒内每 80 毫秒重试，期间继续使用最新导航帧。只有重试窗口结束仍不可用才切换旧兼容卡。
+- 314 项 JVM 检查通过。驾驶实机确认 D12 已显示汽车轮廓；冻结进程下的首次建卡自动恢复路径仍待专项复测。
+
+## 2.100.2（156，连续更新与回执绑定）
+
+- 高德同一帧经多个通道在数十毫秒内重复到达时，先用最新内容合成状态，再以 100 毫秒窗口合并为一次手表投递；窗口从首帧起算，退出导航和清除仍立即下发。
+- 数据通道回执绑定本次发出的内容。旧帧迟到的确认不会挡住新帧投递，未确认的帧继续按原有上限重试。
+- 304 项 JVM 检查通过。实机安装 2.100.2 后，合成进度从 30% 更新到 60% 时同一卡片只投递一次，健康标准发送成功；驾驶导航确认同一卡连续更新，同时暴露 D12 图标误用 logo 和启动时瞬时失败直接降级的问题，见下一修订。
+
+## 2.100.1（155，MIUMS 实测修订）
+
+- 修复健康 6.11.10 在缺少 ColorOS 系统组件时忽略高德导航进度的问题。仅对正在组装的虚拟高德导航卡生效，保留手表自身的能力判断。
+- 退出导航后过滤多通道重复发送的最后一帧，减少旧卡再次弹出。步骑消息缺少模式或进度时保留当前路程的有效信息。
+- 临时模板工具默认避开内置版本号，检查 Provider 返回值并清理设备临时文件。
+- 283 项 JVM 检查通过。在 Watch X3 验证同卡转向更新，测试卡可见图标、文字和进度条，结束后健康已销毁卡片。
+
+## 2.100.0（154，MIUMS 接入高德消息）
+
+- 原生 Seedling 模式优先读取高德穿戴消息、设备适配器和本地驾车引导，超级岛仅作备用。主模块可独立运行，建议在 LSPosed 关闭独立 message 探针。
+- 虚拟 UMS 维护业务实例、订阅、更新确认、重试、到期和撤销，导航卡支持转向图片和行程进度。打车沿用独立兼容卡。
+- 274 项 JVM 检查通过。实机步行能显示转向和文字，发现手表进度缺失及退出时末帧重复建卡，后续修订见 2.100.1。
+
+## 2.99.10（接收原生模板的预备入口）
+
+- 虚拟 UMS Provider 新增 `miumsSetUpk` / `miumsClearUpk` 控制命令，可在不重编译模块的情况下临时注入或撤销任意标准 UPK，并同时指定 versionCode 触发健康重新解包。
+- UPK 临时文件保存在模块私有 `virtual_ums/536879184_override.upk`，Provider 重启后仍会优先使用；撤销后恢复内置 `536879184_standard_custom.upk` 与 1000004 版本。
+- 新增 `tests/miums/push_upk.py` 用于通过 adb 推送待验证模板，新增 `inspect_native_payload.py` 用于检查对方捕获的 OPPO/高德原生载荷字段结构并生成 Provider 测试状态。
+- 2.99.10 已安装到手机；已用当前自建 UPK 验证 `miumsSetUpk` 指定 1000005 版本后查询到新版本 row，`miumsClearUpk` 后恢复 1000004。等待对方拿到原生模板后直接推包验证。
+
+## 2.99.8（原生 Seedling 手表卡片发送修复）
+
+- 修复 Standard 模式下 `SeedlingCardImpl.parseDataByEngine` 回调不完整导致手表通知侧收不到 `SeedlingUIData` 的问题。`z5.d.D()` 重定向到 Flutter 更新时，同时从导航 `ui_data` 生成标题、副标题和 `EngineTreeNodeData`（B1/C1 文本节点），交回宿主原有 `UIDataInterceptor → NTF_FluidMgr` 发卡流程。
+- 修复数据通道 `observe` 注册晚于首次 callback 的竞态。Hook `pantanal.app.seedling.k.a` 确认卡片真正收到数据，未确认时自动重投，避免 `inject result=0` 但实际被 Channel Server 丢弃。
+- 真机验证 `NotificationAgent cid=214 send success=1`、`NTF_EventManager Health_onSendResult`，首次导航卡和后续距离更新均已发送到已连接的 OPPO Watch X3。
+- 当前发送的是手表通知流体云卡片，文本节点已提供，转向图标图片节点尚未补齐。
+
+## 2.99.4（message 信息捕获专用包）
+
+- 移除虚拟 UMS、相机、手表状态等额外 Provider 和入口 Activity，解决与旧包安装时 `INSTALL_FAILED_CONFLICTING_PROVIDER (-13)` 冲突。
+- 作用域收敛为 `com.autonavi.minimap`，`HookEntry` 只在高德主进程安装捕获 Hook，不再启用健康、手表、音频、相机等其它功能。
+- 高德进程直接安装 `AmapRouteSource`，不依赖配置开关；继续观察 OPPO formatter 是否被调用并记录字段结构。
+
+## 2.99.3（message 分支共存包）
+
+- 包名改为 `dev.ohealth.bridge.message`，应用名改为 `OHealthBridge message`，可与另一会话的模块或应用并行安装。
+- 同步隔离模块自有的 `XposedService`、相机设置、手表状态 Provider 及状态/广播 action，避免与原包同时启用时互相串用。
+- 原生 Seedling 所需的高德 OPPO formatter 观察探针进入本轮验证：只在日志记录字段名和类型，不输出道路名、坐标或目的地，也不改变高德返回值。
+
+## 2.99.2（标准导航更新链路修复）
+
+- 保留自建标准导航页面 UPK，补齐 Standard Flutter 资源层所需的 `phone`、`xxhdpi` 及暗色资源别名，加载日志不再出现 `assets/res/*.json` 缺失。
+- 修复标准视图业务更新链路。健康数据通道仍进入 `x5.b0`，在 `EngineViewProxy.D()` 发现没有 Lite 视图时会报 `parseData error, lite is null`。现在检测到标准 `t6.g` 视图时改走 `EngineViewProxy.X()`，最终调用 `t6.g.k0()`。真机日志确认出现 `updateData after` 与 `ULEView panta-sugg-ULE:updateData ... jsonData length: 840`。
+- 健康 transport 进程增加本地导航快照镜像。即使模块 Provider 被系统停止，后续更新仍可用本地快照注入同一回调；实测 Provider 不可用时日志显示 `provider unavailable, using local snapshot`，注入 `result=0` 且标准更新成功。
+- 复测 `todaystep.upk` 的 A/B 结果与自建导航页一致。两者在手机端都会出现 `render_node.cpp UpdateAll` 和 `SetRootRect view scale is zero`，因为手表视图在当前 ColorOS 兼容环境中为 `0,0-0,0` 且未挂载表面；这些日志不能单独判定模板失败。
+- 已知边界：手机端仍无法直接观察手表卡视觉；标准版决策和 UPK 仍依赖虚拟 Provider 可被健康解析，Provider 冷启动受限时业务更新可由本地快照继续，但首次建卡仍需 Provider 可用。
+
+## 2.99.1（标准模板 A/B 诊断）
+
+- 临时把 Provider 指回 `todaystep.upk`，标准 17.22.8 引擎同样报 `render_node component is null`、`card_transition` 与零缩放日志，证明这些是未挂载手表视图的通用现象，不是自建导航页独有错误。
+- 确认标准页缺少资源别名时会请求 `assets/res/phone.json`、`xxhdpi.json` 以及暗色组合文件。
+- 该包仅用于诊断，不代表最终功能配置；2.99.2 已恢复高德导航 Provider。
+
+## 2.99.0（自建标准导航页面原型）
+
+- 新增 `tests/miums/build_standard_nav_upk.py`，以旧导航 UPK 的元数据和图标为素材，按健康内置 UPK 的 `classList`/`styles` 标准页面语法重写 `pages/index.json`，生成 `assets/miums/upk/536879184_standard_custom.upk`。
+- 页面包含导航转向图标、主指令、副指令、剩余距离和进度环，并绑定 `navigation_icon`、`primaryInfo`、`secondaryInfo`、`rightInfo`、`percent`。
+- 真机标准引擎日志到达 `LoadPage: pages/index.json`、`Page build success`、`onReadyToDrawFirstFrame`、`report startSeedling result:success`，并实际解析 `assets/images/fnt_action2.png`。
+- 首版已能加载页面，但更新仍进入 Lite 回调并报错；该问题在 2.99.2 修复。
+
+## 2.98.12（标准模板可用性验证）
+
+- 使用项目 `analysis/mod/assets/todaystep.upk` 临时替换 Provider 模板做标准引擎验证。
+- 标准 Flutter ULE 成功解析 `pages/index.json`，触发 `onReadyToDrawFirstFrame` 并报告 `report startSeedling result:success`，证明项目内置 UPK 格式可被标准渲染器接受。
+- 测试后 Provider 恢复高德 serviceId/版本/UPK 配置，测试包留在设备，Provider 状态为 inactive。
+- 项目 `FluidTemplateSpec/FluidTemplateRouter` 生成的是 HyperOS `fluid_texts/fluid_images` Bundle，不能直接输入标准 Seedling。
+
+## 2.98.10（标准引擎实验）
+
+- 原生实验模式改为选择标准 Seedling：隐藏健康的手表入口 Lite 配置，并把插件内 SeedlingManager 的卡片引擎缓存切换为标准分支。
+- 真机成功加载 `libuleflutter.so`、启动 Flutter ULE 标准 shell、创建 `t6.g` 标准视图并得到 `Health_onSuccess`。
+- 为首次页面加载补充 `CardViewInfo.cardUiData`、`systemInitData` 和 `pageId=pages/index`，标准 Flutter 已实际执行 `LoadPage: pages/index.json`。
+- 当前交接包中的高德 UPK 被标准 17.22.8 解析器拒绝为 `ERR_PAGE_INVALID (-201)`。该包由 Lite 可正常渲染，标准立体云需要匹配的新版本高德 UPK。
+
+## 2.97.6（P2 真机实验通过）
+
+- 虚拟 UMS 状态持久化到模块私有存储，Provider 进程被回收或重启后保持活跃服务和 UIData generation。
+- 原生模式继续监听真实高德通知，使用现有通知解析结果生成原生 UIData，不再发送旧模板卡。
+- 捕获健康真实的数据通道回调，通过 seedling_client_health 投递 UIDataProto，后续更新复用同一 callbackId。
+- 相同快照去重，真实高德更新不再每秒重复注入。导航结束发送“导航结束 / 已到达终点”，延迟后清空虚拟状态并交给健康原生撤卡。
+- 样本快照验证首次上卡、82 米级指令更新、结束态和撤卡。真实高德验证“18米后右转 / 进入鹏程路”首卡、退出导航结束态及撤卡。
+
+## 2.97.1（本地实验，未发布）
+
+- 虚拟 UMS 增加独立 Provider，向健康提供 44 列高德导航决策、统计信息和原生 UPK 文件读取。
+- 模块内置从交接包原始目录重新封装的导航 UPK，健康成功复制、校验、解压并建立 Lite 引擎视图。
+- 真机日志到达 `onReadyToDrawFirstFrame` 和 `report startSeedling result:success`。业务 UIData 尚未接入，因此只验证模板与原生建卡，不验证导航文案和更新。
+- 最终默认关闭包已通过首页开关完成动态启用、健康复验、动态禁用和 Provider 不可解析验证。
+- 已知限制：合成决策没有业务 UIData，健康会周期性重试并创建新的 Lite 视图，仅用于 P1 实验验证。
+
+## 2.97.0（本地实验，未发布）
+
+- 新增首页独立开关“原生 Seedling 引擎（实验）”，默认关闭。关闭时保持现有流体云路径。
+- 模块内置原始 Seedling 插件资产，在未安装真实 UMS 时由虚拟资源上下文提供给健康原始插件更新器。
+- 补充 ColorOS 平台兼容类与插件类加载回落，健康实际选择 Lite 引擎并完成预加载和初始化。
+- P0 仅验证原生插件环境与初始化。虚拟决策、UPK 下发和业务 UIData 尚未接入，因此不会创建或更新卡片。
+
+验证范围：小米 2509FPN0BC、Android 17、OS 4.0、健康 6.11.10_611314d_261125。2.97.0/versionCode 123 诊断包与设备原模块使用同一证书身份。测后设备恢复 2.96.2。

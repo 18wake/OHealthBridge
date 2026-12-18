@@ -21,24 +21,22 @@ public final class AmapRouteSource {
     private static final String FOCUS_PARAM = "miui.focus.param";
     private static final String DEVICE_BASE = "com.amap.bundle.wearable.connect.third.xiaomi.";
     private static final ThreadLocal<Progress> PENDING = new ThreadLocal<>();
-    private static final AtomicBoolean NATIVE_DRIVE_SEEN = new AtomicBoolean();
-    private static final AtomicBoolean NATIVE_FOOT_RIDE_SEEN = new AtomicBoolean();
+    private static final AtomicBoolean INSTALLED = new AtomicBoolean();
     private static int lastSourceStatus = -1;
 
     private AmapRouteSource() {
     }
 
-    public static void install(XposedInterface framework) {
-        AmapSceneSource.install();
-        observeNativeFormats();
+    public static void install(XposedInterface framework, boolean nativeMode) {
+        if (!INSTALLED.compareAndSet(false, true)) return;
+        AmapSceneSource.install(nativeMode);
         boolean simpleNotify = hookNotification(1, int.class, Notification.class);
         boolean taggedNotify = hookNotification(2, String.class, int.class, Notification.class);
         if (!simpleNotify && !taggedNotify) {
             Xp.log(TAG, "route_notification_hook_failed");
-            return;
         }
-        boolean footRide = hookSender(framework, "XIAOMIFootRideConnectDevice");
-        boolean general = hookSender(framework, "XIAOMIConnectDevice");
+        boolean footRide = hookSender(framework, "XIAOMIFootRideConnectDevice", nativeMode);
+        boolean general = hookSender(framework, "XIAOMIConnectDevice", false);
         Xp.log(TAG, "route_source_hooks foot_ride=" + footRide + " general=" + general);
     }
 
@@ -61,57 +59,7 @@ public final class AmapRouteSource {
         });
     }
 
-    private static void observeNativeFormats() {
-        boolean driving = false;
-        boolean footRide = false;
-        try {
-            Class<?> formatter = Xp.findClass(
-                    "com.amap.bundle.wearable.connect.config.drive.DriveLiveViewMsgFormatterForOppo");
-            driving = Xp.hookMethod(formatter, "a", new Class<?>[]{JSONObject.class},
-                    new Xp.MethodHook() {
-                        @Override
-                        protected Object after(XposedInterface.Chain chain, Object result) {
-                            JSONObject data = (JSONObject) chain.getArg(0);
-                            if (!NATIVE_DRIVE_SEEN.get() && data != null && data.has("intentEntity")
-                                    && NATIVE_DRIVE_SEEN.compareAndSet(false, true)) {
-                                Xp.log(TAG, "native_drive_payload_seen");
-                            }
-                            return result;
-                        }
-                    });
-        } catch (ClassNotFoundException ignored) {
-            // APK 变更时继续使用小米导航通知。
-        }
-        try {
-            Class<?> formatter = Xp.findClass(
-                    "com.amap.bundle.wearable.connect.third.oppostorage.OPPOFootRideSharedStorageDevice");
-            footRide = Xp.hookMethod(formatter, "a", new Class<?>[]{String.class}, new Xp.MethodHook() {
-                @Override
-                protected Object after(XposedInterface.Chain chain, Object result) {
-                    if (!NATIVE_FOOT_RIDE_SEEN.get() && result instanceof String) {
-                        String payload = (String) result;
-                        if (payload.length() <= 65536) {
-                            try {
-                                JSONObject data = new JSONObject(payload);
-                                if (data.optJSONObject("eventBody") != null
-                                        && NATIVE_FOOT_RIDE_SEEN.compareAndSet(false, true)) {
-                                    Xp.log(TAG, "native_foot_ride_payload_seen");
-                                }
-                            } catch (JSONException ignored) {
-                                // 无结构化数据时只保留原返回值。
-                            }
-                        }
-                    }
-                    return result;
-                }
-            });
-        } catch (ClassNotFoundException ignored) {
-            // APK 变更时继续使用小米导航通知。
-        }
-        Xp.log(TAG, "native_format_observers drive=" + driving + " foot_ride=" + footRide);
-    }
-
-    private static boolean hookSender(XposedInterface framework, String className) {
+    private static boolean hookSender(XposedInterface framework, String className, boolean nativeFootRide) {
         try {
             Class<?> sender = Xp.findClass(DEVICE_BASE + className);
             Class<?> callback = Xp.findClass(
@@ -121,7 +69,11 @@ public final class AmapRouteSource {
                         @Override
                         public Object intercept(XposedInterface.Chain chain) throws Throwable {
                             Progress previous = PENDING.get();
-                            Progress progress = parse((String) chain.getArg(0));
+                            String raw = (String) chain.getArg(0);
+                            if (nativeFootRide && android.os.Build.VERSION.SDK_INT >= 34) {
+                                AmapMessageSource.dispatch(0, raw, null);
+                            }
+                            Progress progress = parse(raw);
                             int state = progress == null ? 0 : 1;
                             if (state != lastSourceStatus) {
                                 lastSourceStatus = state;

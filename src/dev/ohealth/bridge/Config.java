@@ -30,6 +30,8 @@ public class Config {
     public static final String AMAP_FLUID_KEY = "amap_compat_card_sync";
     public static final String FOCUS_FLUID_KEY = "focus_fluid_sync";
     public static final String FLUID_SYNC_KEY = "fluid_sync";
+    /** 实验：由 OHealthBridge 在健康进程内模拟 UMS 环境，运行原生 Seedling 引擎。 */
+    public static final String NATIVE_SEEDLING_KEY = "native_seedling";
     public static final String CAMERA_KEY = "camera_sync";
     public static final String BATTERY_KEY = "battery_reminder";
     public static final String MUSIC_KEY = "music_control";
@@ -43,6 +45,7 @@ public class Config {
     public final boolean dndSync;
     public final boolean alarmSync;
     public final boolean fluidSync;
+    public final boolean nativeSeedling;
     public final boolean cameraSync;
     public final boolean batteryReminder;
     public final String batteryGeneration;
@@ -71,7 +74,7 @@ public class Config {
 
     private Config(boolean enabled, boolean dnd, boolean alarm, boolean anyPkg, boolean root,
                    boolean strict, boolean dndAllProc, String mode, java.util.List<String> pkgs,
-                   boolean fluidSync, boolean cameraSync,
+                   boolean fluidSync, boolean nativeSeedling, boolean cameraSync,
                    boolean batteryReminder, boolean musicControl, String batteryGeneration,
                    boolean audioBridge, boolean audioPreferPhone, boolean watchCard,
                    boolean hourlyCharts, boolean autoSnoreOnSleep) {
@@ -79,6 +82,7 @@ public class Config {
         this.dndSync = dnd;
         this.alarmSync = alarm;
         this.fluidSync = fluidSync;
+        this.nativeSeedling = nativeSeedling;
         this.cameraSync = cameraSync;
         this.batteryReminder = batteryReminder;
         this.batteryGeneration = batteryGeneration;
@@ -168,6 +172,7 @@ public class Config {
         boolean enabled = true, dnd = true, alarm = true, anyPkg = true, root = true,
                 strict = true, dndAllProc = false;
         boolean fluidSync = defaultAmapFluidSync();
+        boolean nativeSeedling = false;
         boolean cameraSync = true, batteryReminder = true, musicControl = true,
                 audioBridge = true, audioPreferPhone = true, watchCard = true;
         boolean hourlyCharts = false;
@@ -191,6 +196,7 @@ public class Config {
                 dnd = parseBool(xml, "dnd_sync", dnd);
                 alarm = parseBool(xml, "alarm_sync", alarm);
                 fluidSync = readFluidSync(xml, fluidSync);
+                nativeSeedling = parseBool(xml, NATIVE_SEEDLING_KEY, false);
                 cameraSync = parseBool(xml, CAMERA_KEY, true);
                 batteryReminder = parseBool(xml, BATTERY_KEY, true);
                 batteryGeneration = parseString(xml, "battery_generation", "0");
@@ -211,7 +217,7 @@ public class Config {
         }
 
         return new Config(enabled, dnd, alarm, anyPkg, root, strict, dndAllProc,
-                mode, parsePkgs(pkgs), fluidSync, cameraSync,
+                mode, parsePkgs(pkgs), fluidSync, nativeSeedling, cameraSync,
                 batteryReminder, musicControl, batteryGeneration, audioBridge, audioPreferPhone, watchCard,
                 hourlyCharts, autoSnoreOnSleep);
     }

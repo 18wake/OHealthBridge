@@ -194,6 +194,8 @@ public class ConfigActivity extends Activity {
         final boolean[] vFocus = {draftValues.getBoolean(Config.FLUID_SYNC_KEY, uiPrefs.getBoolean(Config.FLUID_SYNC_KEY,
                 uiPrefs.getBoolean(Config.AMAP_FLUID_KEY, Config.defaultAmapFluidSync())
                         || uiPrefs.getBoolean(Config.FOCUS_FLUID_KEY, false)))};
+        final boolean[] vNativeSeedling = {draftValues.getBoolean(Config.NATIVE_SEEDLING_KEY,
+                uiPrefs.getBoolean(Config.NATIVE_SEEDLING_KEY, false))};
         final boolean[] vCamera = {draftValues.getBoolean(Config.CAMERA_KEY, uiPrefs.getBoolean(Config.CAMERA_KEY, true))};
         final boolean[] vBattery = {draftValues.getBoolean(Config.BATTERY_KEY, uiPrefs.getBoolean(Config.BATTERY_KEY, true))};
         final boolean[] vMusic = {draftValues.getBoolean(Config.MUSIC_KEY, uiPrefs.getBoolean(Config.MUSIC_KEY, true))};
@@ -209,6 +211,15 @@ public class ConfigActivity extends Activity {
                     public void onChanged(boolean checked) {
                         vFocus[0] = checked;
                         draftValues.putBoolean(Config.FLUID_SYNC_KEY, checked);
+                    }
+                }));
+        Miuix.addDivider(this, cardFn);
+        cardFn.addView(homeSwitchRow("◇", "原生 Seedling 引擎（实验）",
+                "优先读取高德行程消息，缺少导航数据时使用超级岛。保存后重启 OPPO 健康",
+                vNativeSeedling[0], new Miuix.SwitchRowListener() {
+                    public void onChanged(boolean checked) {
+                        vNativeSeedling[0] = checked;
+                        draftValues.putBoolean(Config.NATIVE_SEEDLING_KEY, checked);
                     }
                 }));
         Miuix.addDivider(this, cardFn);
@@ -474,13 +485,13 @@ public class ConfigActivity extends Activity {
             @Override
             public void onClick(View v) {
                 runAsync("echo '== db 注册状态(出现次数) =='; "
-                        + "grep -ahoE '(dev.ohealth.bridge|com.heytap.health)' /data/adb/lspd/config/modules_config.db /data/adb/lspd/config/modules_config.db-wal 2>/dev/null | sort | uniq -c; "
+                        + "grep -ahoE '(" + Config.MODULE_PKG + "|com.heytap.health)' /data/adb/lspd/config/modules_config.db /data/adb/lspd/config/modules_config.db-wal 2>/dev/null | sort | uniq -c; "
                         + "echo '== modules.log 中模块记录 =='; "
                         + "grep -ai ohealth /data/adb/lspd/log/modules_*.log 2>/dev/null | tail -20; "
                         + "echo '== verbose.log 中模块记录 =='; "
                         + "grep -ai ohealth /data/adb/lspd/log/verbose_*.log 2>/dev/null | tail -20; "
                         + "true",
-                        "出现 dev.ohealth.bridge 即已注册，日志含加载结果");
+                        "出现 " + Config.MODULE_PKG + " 即已注册，日志含加载结果");
             }
         });
 
@@ -504,7 +515,7 @@ public class ConfigActivity extends Activity {
             public void onClick(View v) {
                 saveConfigToHealth(vEnabled[0], vDnd[0], alarmSwitch.isChecked(),
                         vAny[0], vRoot[0], editPkgs.getText().toString().trim(), vFocus[0],
-                        vCamera[0], vBattery[0], vMusic[0], vAudioBridge[0], vAudioPreferPhone[0],
+                        vNativeSeedling[0], vCamera[0], vBattery[0], vMusic[0], vAudioBridge[0], vAudioPreferPhone[0],
                         vWatchCard[0], vHourlyCharts[0], vAutoSnore[0]);
             }
         });
@@ -610,7 +621,7 @@ public class ConfigActivity extends Activity {
 
     private void saveConfigToHealth(boolean enabled, boolean dnd, boolean alarm,
                                     boolean anyPkg, boolean root, String pkgs, boolean fluidSync,
-                                    boolean camera, boolean battery, boolean music,
+                                    boolean nativeSeedling, boolean camera, boolean battery, boolean music,
                                     boolean audioBridge, boolean audioPreferPhone,
                                     boolean watchCard, boolean hourlyCharts, boolean autoSnore) {
         boolean updateAlarm = alarmEdited;
@@ -622,6 +633,7 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"dnd_sync\" value=\"").append(dnd).append("\" />\n");
         x.append("    <boolean name=\"alarm_sync\" value=\"").append(alarm).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.FLUID_SYNC_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.NATIVE_SEEDLING_KEY).append("\" value=\"").append(nativeSeedling).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.AMAP_FLUID_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.FOCUS_FLUID_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.CAMERA_KEY).append("\" value=\"").append(camera).append("\" />\n");
@@ -725,6 +737,8 @@ public class ConfigActivity extends Activity {
                 boolean watchCardEnabled = enabled && watchCard;
                 boolean cameraChanged = cameraPrefs.getBoolean("enabled", true) != cameraEnabled;
                 boolean fluidChanged = cameraPrefs.getBoolean("fluid_enabled", true) != fluidEnabled;
+                boolean nativeChanged = cameraPrefs.getBoolean("native_seedling_enabled", false)
+                        != (enabled && nativeSeedling);
                 boolean audioChanged = !cameraPrefs.contains("audio_prefer_phone_enabled")
                         || cameraPrefs.getBoolean("audio_bridge_enabled", true) != audioBridgeEnabled
                         || cameraPrefs.getBoolean("audio_prefer_phone_enabled", true) != effectiveAudioPreferPhone;
@@ -734,12 +748,13 @@ public class ConfigActivity extends Activity {
                 // 也避开了自定义 authority 在目标进程解析不到（Unknown authority）的问题。
                 boolean remoteWritten = RemoteSettings.writeFlags(
                         cameraEnabled, fluidEnabled, audioBridgeEnabled, effectiveAudioPreferPhone,
-                        watchCardEnabled);
+                        watchCardEnabled, enabled && nativeSeedling);
 
                 boolean cameraStopped = !cameraChanged
                         || SuShell.exec("am force-stop com.android.camera", 20L).success;
-                boolean mapsStopped = !fluidChanged || SuShell.exec(
-                        "am force-stop com.autonavi.minimap && am force-stop com.baidu.BaiduMap", 20L).success;
+                boolean mapsStopped = (!fluidChanged && !nativeChanged) || SuShell.exec(
+                        "am force-stop com.autonavi.minimap"
+                                + (fluidChanged ? " && am force-stop com.baidu.BaiduMap" : ""), 20L).success;
                 boolean audioStopped = !audioChanged || SuShell.exec(
                         "am force-stop com.android.incallui && (pkill -x com.android.incallui 2>/dev/null || true)",
                         20L).success;
@@ -756,6 +771,7 @@ public class ConfigActivity extends Activity {
                 }
                 if (mapsStopped) {
                     camEditor.putBoolean("fluid_enabled", fluidEnabled);
+                    camEditor.putBoolean("native_seedling_enabled", enabled && nativeSeedling);
                 }
                 if (audioStopped) {
                     camEditor.putBoolean("audio_bridge_enabled", audioBridgeEnabled);
@@ -768,6 +784,7 @@ public class ConfigActivity extends Activity {
 
                 uiPrefs.edit().putBoolean("enabled", enabled).putBoolean("dnd_sync", dnd)
                         .putBoolean(Config.FLUID_SYNC_KEY, fluidSync)
+                        .putBoolean(Config.NATIVE_SEEDLING_KEY, nativeSeedling)
                         .putBoolean(Config.AMAP_FLUID_KEY, fluidSync)
                         .putBoolean(Config.FOCUS_FLUID_KEY, fluidSync)
                         .putBoolean(Config.CAMERA_KEY, camera)
@@ -780,7 +797,9 @@ public class ConfigActivity extends Activity {
                         .putBoolean(Config.HOURLY_CHARTS_KEY, hourlyCharts)
                         .putBoolean(Config.AUTO_SNORE_KEY, autoSnore)
                         .putBoolean("any_package", anyPkg).putBoolean("root_fallback", root)
-                        .putString("clock_pkgs", pkgs).apply();
+                        .putString("clock_pkgs", pkgs).commit();
+                dev.ohealth.bridge.miums.VirtualUmsProvider.setEnabled(
+                        getApplicationContext(), enabled && nativeSeedling);
                 clearModuleCache();
                 String msg = (!cameraStopped || !mapsStopped || !audioStopped || !milinkStopped)
                         ? "配置已保存并清除缓存，请到系统设置中重启相关应用及 OPPO 健康后生效"
@@ -876,7 +895,8 @@ public class ConfigActivity extends Activity {
                 SuShell.exec("rm -f " + dst + " " + dst + "-wal " + dst + "-shm"
                         + " && cp /data/adb/lspd/config/modules_config.db " + dst
                         + " && cp /data/adb/lspd/config/modules_config.db-wal " + dst + "-wal 2>/dev/null"
-                        + " ; chown $(stat -c %u /data/data/dev.ohealth.bridge):$(stat -c %g /data/data/dev.ohealth.bridge) "
+                        + " ; chown $(stat -c %u /data/data/" + Config.MODULE_PKG
+                        + "):$(stat -c %g /data/data/" + Config.MODULE_PKG + ") "
                         + dst + " " + dst + "-wal 2>/dev/null ; chmod 600 " + dst + " ; true");
                 runOnUiThread(new Runnable() {
                     @Override

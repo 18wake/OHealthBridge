@@ -16,8 +16,11 @@ final class AmapSceneSource {
     static final String ACTION = "dev.ohealth.bridge.action.AMAP_TRIP";
     static final String TAG = "OHealthBridge.AmapScene";
     static final int MAX_PAYLOAD = 65536;
+    static final int WALK = 101;
+    static final int RIDE = 102;
     static final int TRANSIT = 103;
     static final int DRIVE = 111;
+    static final int TRAFFIC = 112;
     static final int DRIVE_GLASS = 113;
     static final int TAXI = 201;
     static final int TAXI_V2 = 202;
@@ -25,16 +28,19 @@ final class AmapSceneSource {
     private static WeakReference<Object> transitNavigationPage = new WeakReference<>(null);
     private static boolean transitNavigationEnded;
     private static boolean transitActive;
+    private static boolean nativeMode;
 
     private AmapSceneSource() {
     }
 
-    static void install() {
+    static void install(boolean nativeEnabled) {
         if (Build.VERSION.SDK_INT < 34) {
             return;
         }
+        nativeMode = nativeEnabled;
         AmapLocalGuidance.install();
         boolean transitEnd = hookTransitPageDestroy();
+        if (nativeMode) AmapMessageSource.install();
         try {
             Class<?> wearable = Xp.findClass("com.amap.bundle.wearable.ajx.NativesModuleWearable");
             Class<?> callback = Xp.findClass("com.autonavi.minimap.ajx3.core.JsFunctionCallback");
@@ -70,24 +76,23 @@ final class AmapSceneSource {
             @Override
             protected Object before(XposedInterface.Chain chain) {
                 int type = (Integer) chain.getArg(0);
-                if (!AmapSceneData.supports(type)) {
+                if (!handles(type)) {
                     return PROCEED;
                 }
                 try {
                     AmapSceneData trip;
                     switch (method) {
                         case "bizEnd":
-                            trip = AmapSceneData.end(type);
+                            trip = type == TRAFFIC ? null : AmapSceneData.end(type);
                             break;
                         case "sendNotify":
-                            trip = AmapSceneData.fromText(type, (String) chain.getArg(1),
-                                    (String) chain.getArg(2));
+                            trip = notification(type, (String) chain.getArg(1), (String) chain.getArg(2));
                             break;
                         case "sendLockScreenMessage":
-                            trip = AmapSceneData.fromPayload(type, (String) chain.getArg(2));
+                            trip = parse(type, (String) chain.getArg(2));
                             break;
                         default:
-                            trip = AmapSceneData.fromPayload(type, (String) chain.getArg(1));
+                            trip = parse(type, (String) chain.getArg(1));
                             break;
                     }
                     if (trip != null && type == TRANSIT) {
@@ -101,6 +106,22 @@ final class AmapSceneSource {
                 return PROCEED;
             }
         });
+    }
+
+    private static boolean handles(int type) {
+        if (type == WALK || type == RIDE || type == TRAFFIC) return nativeMode;
+        return AmapSceneData.supports(type);
+    }
+
+    static AmapSceneData parse(int type, String raw) {
+        return nativeMode ? AmapMessageParser.parse(type, raw, null) : AmapSceneData.fromPayload(type, raw);
+    }
+
+    static AmapSceneData notification(int type, String title, String text) {
+        if (!nativeMode) return AmapSceneData.fromText(type, title, text);
+        if (text != null && text.trim().startsWith("{")) return parse(type, text);
+        if (type == TRAFFIC || (title != null && title.trim().startsWith("{"))) return null;
+        return AmapSceneData.fromText(type, title, text);
     }
 
     static synchronized void markTransitActive() {
@@ -175,18 +196,21 @@ final class AmapSceneSource {
     }
 
     static void send(AmapSceneData trip) throws ReflectiveOperationException {
+        if (trip == null) return;
         Class<?> thread = Class.forName("android.app.ActivityThread");
         Context context = (Context) thread.getMethod("currentApplication").invoke(null);
         if (context == null) {
             return;
         }
         Intent event = new Intent(ACTION).setPackage(Config.TARGET_PKG)
+                .putExtra("sent_at", android.os.SystemClock.elapsedRealtime())
                 .putExtra("type", trip.type).putExtra("end", trip.end)
                 .putExtra("title", trip.title).putExtra("body", trip.body)
                 .putExtra("meters", trip.meters).putExtra("seconds", trip.seconds)
                 .putExtra("percent", trip.percent)
                 .putExtra("transit_nodes", trip.transitNodes)
                 .putExtra("transit_index", trip.transitIndex);
+        if (trip.details != null) event.putExtra("details", trip.details.toString());
         if (trip.arrow != null) {
             event.putExtra("arrow", trip.arrow);
         }
