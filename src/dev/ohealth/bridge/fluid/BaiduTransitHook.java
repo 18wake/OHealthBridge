@@ -16,7 +16,6 @@ import android.util.Log;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -378,13 +377,20 @@ public final class BaiduTransitHook {
                         if (info != null) {
                             final Object tObj = finalGetType != null ? finalGetType.invoke(info) : null;
                             final int type = (tObj instanceof Integer) ? (Integer) tObj : -1;
+                            if (type != 8 && type != 11 && type != 12) {
+                                sLastBusGuideMs = System.currentTimeMillis();
+                            }
                             if (type == 1) {
                                 sBusNavActive = true;
                                 sPendingInitialRealtime = true;
+                                sSavedBusLeg = null;
+                                sSavedBusStepIndex = 0;
                                 sLastOemRealtimeJson = "";
+                                sLastBusGuideMs = System.currentTimeMillis();
                                 scheduleRtBusKeepalive(xp);
                             } else if (type == 3) {
                                 sBusNavActive = true;
+                                sLastBusGuideMs = System.currentTimeMillis();
                                 scheduleRtBusKeepalive(xp);
                                 if (sPendingInitialRealtime) {
                                     sPendingInitialRealtime = false;
@@ -392,6 +398,7 @@ public final class BaiduTransitHook {
                                 }
                             } else if (type == 9) {
                                 sBusNavActive = true;
+                                sLastBusGuideMs = System.currentTimeMillis();
                                 scheduleRtBusKeepalive(xp);
                             } else if (type == 8 || type == 11 || type == 12) {
                                 sBusNavActive = false;
@@ -421,6 +428,9 @@ public final class BaiduTransitHook {
     private static volatile long sLastOemRealtimeMs = 0L;
     private static volatile String sLastOemRealtimeJson = "";
     private static volatile boolean sBusNavActive = false;
+    private static volatile long sLastBusGuideMs = 0L;
+    private static volatile Class<?> sBusOemGuideCls;
+    private static volatile Field sBusOemGuideInstField;
     private static volatile boolean sPendingInitialRealtime = false;
     private static volatile Object sBusOemGuideInstance;
     private static volatile Method sBusOemOnRealtimeMethod;
@@ -475,6 +485,7 @@ public final class BaiduTransitHook {
                             }
                             final Object arg0 = chain.getArg(0);
                             if (arg0 instanceof List) {
+                                sLastBusGuideMs = System.currentTimeMillis();
                                 final String json = serializeOemRealtimeList((List<?>) arg0);
                                 if (json != null && !json.isEmpty()) {
                                     final long now = System.currentTimeMillis();
@@ -483,6 +494,7 @@ public final class BaiduTransitHook {
                                         sLastOemRealtimeJson = json;
                                         sLastOemRealtimeMs = now;
                                         sendToOHealth(SCENE_BUS, 4, json, proc, xp);
+                                        sLastBusGuideMs = System.currentTimeMillis();
                                     }
                                 }
                             }
@@ -506,6 +518,8 @@ public final class BaiduTransitHook {
             final Class<?> cls = Class.forName(CLS_BUS_OEM_GUIDE_MANAGER, false, cl);
             final Field instField = cls.getDeclaredField("INSTANCE");
             instField.setAccessible(true);
+            sBusOemGuideCls = cls;
+            sBusOemGuideInstField = instField;
             sBusOemGuideInstance = instField.get(null);
 
             final Method onRt = cls.getDeclaredMethod("onRealtimeInfo");
@@ -528,9 +542,7 @@ public final class BaiduTransitHook {
                             @Override
                             public Object intercept(XposedInterface.Chain chain) throws Throwable {
                                 final Object v = chain.getArg(0);
-                                if (v != null) {
-                                    sSavedBusLeg = v;
-                                }
+                                sSavedBusLeg = v;
                                 return chain.proceed();
                             }
                         });
@@ -541,8 +553,9 @@ public final class BaiduTransitHook {
                             @Override
                             public Object intercept(XposedInterface.Chain chain) throws Throwable {
                                 final Object v = chain.getArg(0);
-                                if (v instanceof Integer && (Integer) v >= 0) {
-                                    sSavedBusStepIndex = (Integer) v;
+                                if (v instanceof Integer) {
+                                    final int idx = (Integer) v;
+                                    sSavedBusStepIndex = idx >= 0 ? idx : 0;
                                 }
                                 return chain.proceed();
                             }
@@ -597,18 +610,22 @@ public final class BaiduTransitHook {
                     if (fallbackLeg == null) {
                         fallbackLeg = resolveLegFromWidget();
                     }
-                    if (fallbackLeg != null && sBusOemGuideInstance != null
+                    final Object guideInst = resolveBusOemGuideInstance();
+                    if (fallbackLeg != null && guideInst != null
                             && sFindBusStepsMethod != null && sProcessPushRtMethod != null) {
+                        sInBusOnRealtime.set(Boolean.TRUE);
                         try {
                             final Object steps = sFindBusStepsMethod.invoke(
-                                    sBusOemGuideInstance, fallbackLeg, fallbackStep);
+                                    guideInst, fallbackLeg, fallbackStep);
                             if (steps != null) {
-                                sProcessPushRtMethod.invoke(sBusOemGuideInstance, steps);
+                                sProcessPushRtMethod.invoke(guideInst, steps);
+                                return null;
                             }
-                            return null;
                         } catch (Throwable t) {
                             xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc
                                     + "] onRealtimeInfo fallback failed: " + t);
+                        } finally {
+                            sInBusOnRealtime.remove();
                         }
                     }
                     sInBusOnRealtime.set(Boolean.TRUE);
@@ -718,7 +735,10 @@ public final class BaiduTransitHook {
                 xp.hook(onDestroyExit).intercept(new XposedInterface.Hooker() {
                     @Override
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                        sLastBsdWidget = null;
+                        final WeakReference<Object> ref = sLastBsdWidget;
+                        if (ref != null && ref.get() == chain.getThisObject()) {
+                            sLastBsdWidget = null;
+                        }
                         return chain.proceed();
                     }
                 });
@@ -794,7 +814,7 @@ public final class BaiduTransitHook {
                             if (sec <= 0) {
                                 return sBusNavActive ? MAX_RT_BUS_INTERVAL_SEC : ret;
                             }
-                            if (sec > MAX_RT_BUS_INTERVAL_SEC) {
+                            if (sec > MAX_RT_BUS_INTERVAL_SEC && sBusNavActive) {
                                 return MAX_RT_BUS_INTERVAL_SEC;
                             }
                         }
@@ -848,6 +868,22 @@ public final class BaiduTransitHook {
                     return;
                 }
                 final long now = System.currentTimeMillis();
+                if ((now - sLastBusGuideMs) > (15L * 60L * 1000L)) {
+                    synchronized (BaiduTransitHook.class) {
+                        if (sRtBusKeepaliveTask != this
+                                || (System.currentTimeMillis() - sLastBusGuideMs)
+                                <= (15L * 60L * 1000L)) {
+                            if (sBusNavActive && sRtBusKeepaliveTask == this) {
+                                MAIN_HANDLER.postDelayed(this, RT_BUS_KEEPALIVE_MS);
+                            }
+                            return;
+                        }
+                        sBusNavActive = false;
+                        sPendingInitialRealtime = false;
+                    }
+                    stopRtBusKeepalive();
+                    return;
+                }
                 if ((now - sLastRtBusTickMs) >= RT_BUS_STALE_MS) {
                     final WeakReference<Object> ref = sLastBsdWidget;
                     final Object widget = ref != null ? ref.get() : null;
@@ -933,16 +969,38 @@ public final class BaiduTransitHook {
         }
     }
 
+    private static Object resolveBusOemGuideInstance() {
+        Object inst = sBusOemGuideInstance;
+        if (inst != null) {
+            return inst;
+        }
+        final Field f = sBusOemGuideInstField;
+        if (f == null || sBusOemGuideCls == null) {
+            return null;
+        }
+        try {
+            inst = f.get(null);
+            if (inst != null) {
+                sBusOemGuideInstance = inst;
+            }
+        } catch (Throwable ignored) {
+        }
+        return inst;
+    }
+
     private static void triggerBusRealtimeRefresh(long delayMs, final XposedInterface xp) {
-        final Object inst = sBusOemGuideInstance;
         final Method onRt = sBusOemOnRealtimeMethod;
-        if (inst == null || onRt == null) {
+        if (onRt == null) {
             return;
         }
         MAIN_HANDLER.postDelayed(new Runnable() {
             @Override
             public void run() {
                 if (!sBusNavActive) {
+                    return;
+                }
+                final Object inst = resolveBusOemGuideInstance();
+                if (inst == null) {
                     return;
                 }
                 try {
@@ -982,7 +1040,7 @@ public final class BaiduTransitHook {
                 obj.put("remain_station_num",
                         remStopsObj instanceof Number ? ((Number) remStopsObj).intValue() : -1);
 
-                obj.put("remain_time", firstStr(callZeroArg(item, "o"), readFieldObj(item, "o")));
+                obj.put("remain_time", firstStrOrPositiveNum(callZeroArg(item, "o"), readFieldObj(item, "o")));
                 obj.put("arrive_time", firstStr(callZeroArg(item, "c"), readFieldObj(item, "y")));
                 obj.put("arrive_schedule", firstStr(callZeroArg(item, "b"), readFieldObj(item, "x")));
 
@@ -997,13 +1055,19 @@ public final class BaiduTransitHook {
                 obj.put("etw_time",
                         etwTimeObj instanceof Number ? ((Number) etwTimeObj).intValue() : -1);
 
-                obj.put("headway", firstStr(callZeroArg(item, "h"), readFieldObj(item, "g")));
+                obj.put("headway", firstStrOrPositiveNum(callZeroArg(item, "h"), readFieldObj(item, "g")));
                 Object stepIdxObj = readFieldObj(item, "A");
                 obj.put("step_index",
                         stepIdxObj instanceof Number ? ((Number) stepIdxObj).intValue() : -1);
 
                 Object hasVehObj = callZeroArg(item, "g");
-                obj.put("has_vehicle", Boolean.TRUE.equals(hasVehObj));
+                boolean hasVehicle = false;
+                if (hasVehObj instanceof Boolean) {
+                    hasVehicle = (Boolean) hasVehObj;
+                } else if (hasVehObj instanceof Number) {
+                    hasVehicle = ((Number) hasVehObj).doubleValue() != 0d;
+                }
+                obj.put("has_vehicle", hasVehicle);
                 arr.put(obj);
             } catch (Throwable ignored) {
             }
@@ -1056,6 +1120,21 @@ public final class BaiduTransitHook {
                 if (!t.isEmpty() && !"null".equalsIgnoreCase(t)) {
                     return t;
                 }
+            }
+        }
+        return "";
+    }
+
+    private static String firstStrOrPositiveNum(Object... values) {
+        for (int i = 0; i < values.length; i++) {
+            if (values[i] instanceof String) {
+                final String t = ((String) values[i]).trim();
+                if (!t.isEmpty() && !"null".equalsIgnoreCase(t)) {
+                    return t;
+                }
+            } else if (values[i] instanceof Number
+                    && ((Number) values[i]).doubleValue() > 0d) {
+                return String.valueOf(values[i]);
             }
         }
         return "";

@@ -2167,6 +2167,9 @@ final class FluidTemplateRouter {
     }
 
     static byte[] drawNavModeIconPng(String mode, int size) {
+        if (size <= 0) {
+            size = 48;
+        }
         try {
             final Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             final Canvas canvas = new Canvas(bmp);
@@ -2225,7 +2228,7 @@ final class FluidTemplateRouter {
             }
             return toPng(bmp);
         } catch (Throwable t) {
-            return drawBadgePng("导", 0xFF009DFF, 48);
+            return drawBadgePng("导", 0xFF009DFF, size);
         }
     }
 
