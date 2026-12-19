@@ -1,8 +1,10 @@
 # OHealthBridge · MiUMS
 
-**让非 ColorOS 手机上的 OPPO / 一加手表，也能使用原生流体云导航与手机联动功能。**
+**MiUMS —— 为跨厂商设备互联量身定制的 UMS 实现。**
 
-`miums` 是 OHealthBridge 的原生 Seedling 实验分支。在保留勿扰、闹钟及其他手机互联功能的基础上，通过模块内的虚拟 UMS、业务实例管理和订阅机制，让 OPPO 健康复用自身的 Seedling SDK 与手表通信链路，无需另外安装真实的 OPPO 智慧建议服务（UMS）。
+MiUMS 是 OHealthBridge 自研的跨厂商 UMS 实现，面向非 ColorOS 手机与 OPPO / 一加手表之间的互联场景。它不是对完整 OPPO 智慧建议服务的移植，也不是单纯的通知转换工具，而是针对跨厂商环境重新设计的业务决策、实例管理、模板供给和数据订阅体系。
+
+MiUMS 内置于 OHealthBridge，负责承担原生流体云所需的 UMS 业务职责，并复用 OPPO 健康现有的 Seedling SDK 和手表通信链路，无需额外安装 OPPO 智慧建议服务。`miums` 分支同时保留 OHealthBridge 原有的手机联动功能。
 
 > 当前分支：`2.100.26`（versionCode 180）。原生 Seedling 尚处实验阶段，最新集成版已完成构建、正式签名校验及 456 项 JVM 检查（见 [CHANGELOG](CHANGELOG.md)），尚未完成该版本的实机回归。
 
@@ -16,9 +18,9 @@ OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 Hy
 | 原生 Seedling 实验环境 | 小米 HyperOS、OPPO 健康 6.11.10；高德直连消息要求 Android 14+ |
 | 下载 | [GitHub Releases](https://github.com/18wake/OHealthBridge/releases)（请确认是否为 MiUMS 测试版本，普通 Release 不代表包含本分支功能） |
 
-## MiUMS：原生流体云
+## MiUMS：跨厂商 UMS 与原生流体云
 
-与旧版将实时通知转换为兼容卡片的方式相比，MiUMS 为高德导航建立持续的业务实例，由 OPPO 健康现有的 Seedling 引擎解析模板、更新卡片并发送至手表。当前原生路径专注于高德地图，其他应用尚未接入通用原生业务。
+MiUMS 自主管理业务与数据生命周期，将适配后的业务数据交给 OPPO 健康的 Seedling 引擎。与旧版直接生成兼容卡片的方式不同，MiUMS 为每次高德导航建立持续的业务实例，并通过订阅机制完成模板供给、同卡更新与撤销。高德导航是 MiUMS 当前接入的首个原生业务，不代表其架构仅限于导航。
 
 | 场景 | 实现方式 | 展示内容 |
 | --- | --- | --- |
@@ -54,7 +56,9 @@ OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 Hy
                     │
          导航数据解析 + 会话管理
                     │
-      MiUMS 业务决策与订阅账本
+      MiUMS（跨厂商 UMS）
+   业务决策 · 实例管理 · 模板供给
+       订阅账本 · 投递状态
                     │
      OPPO 健康 Seedling SDK
     (Standard / Lite + UPK)
@@ -64,7 +68,7 @@ OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 Hy
               OPPO / 一加手表
 ```
 
-MiUMS 由模块内的虚拟 UMS Provider 管理业务决策、模板与订阅状态；健康进程负责原生通道执行、数据确认和实际手表投递。当前订阅账本具备通用结构，但已注册的原生业务仅高德导航。
+MiUMS 是业务及订阅状态的管理方，通过模块内的 Provider 向 OPPO 健康提供业务决策、实例快照和模板资源；健康进程则负责原生通道执行、数据确认和实际手表投递。订阅账本采用通用结构，为后续扩展其他业务预留基础，目前仅高德导航已注册为原生业务。
 
 ### 兼容性与验证状态
 
@@ -182,7 +186,7 @@ bash build.sh
 ## 开发文档
 
 - [CHANGELOG.md](CHANGELOG.md)：版本变更、验证记录及当前集成状态。
-- [虚拟 UMS 与原生 Seedling](tests/miums/VIRTUAL_UMS.md)：架构、数据源、引擎选择及验证边界。
+- [MiUMS 与原生 Seedling 实现](tests/miums/VIRTUAL_UMS.md)：架构、数据源、引擎选择及验证边界。
 - [UMS 订阅协议](tests/miums/UMS_SUBSCRIPTIONS.md)：实例订阅、代次、确认、重试与恢复。
 - [历史实验记录](tests/miums/README.md)：原生引擎从初始化到手表投递的分轮实验。
 - [AGENTS.md](AGENTS.md)：贡献、版本迭代、构建和签名规范。
