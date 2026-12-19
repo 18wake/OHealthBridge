@@ -1,17 +1,78 @@
-# OHealthBridge
+# OHealthBridge · MiUMS
 
-**让 OPPO / 一加 手表在非 OPPO 手机上，也能与手机同步勿扰状态和闹钟。**
+**让非 ColorOS 手机上的 OPPO / 一加手表，也能使用原生流体云导航与手机联动功能。**
 
-OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 HyperOS、荣耀 MagicOS、三星 One UI 或原生 Android 后（目前仅在小米手机上，搭配 OPPO Watch X3实测通过），手表收不到手机的勿扰变化，手机闹钟也不会在手表上响。本模块通过 LSPosed 在运行时补齐这些能力——不修改 OPPO 健康。
+`miums` 是 OHealthBridge 的原生 Seedling 实验分支。在保留勿扰、闹钟及其他手机互联功能的基础上，通过模块内的虚拟 UMS、业务实例管理和订阅机制，让 OPPO 健康复用自身的 Seedling SDK 与手表通信链路，无需另外安装真实的 OPPO 智慧建议服务（UMS）。
+
+> 当前分支：`2.100.26`（versionCode 180）。原生 Seedling 尚处实验阶段，最新集成版已完成构建、正式签名校验及 456 项 JVM 检查（见 [CHANGELOG](CHANGELOG.md)），尚未完成该版本的实机回归。
+
+OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 HyperOS、荣耀 MagicOS、三星 One UI 或原生 Android 后（目前仅在小米手机上，搭配 OPPO Watch X3 实测通过），手表收不到手机的勿扰变化，手机闹钟也不会在手表上响。本模块通过 LSPosed 在运行时补齐这些能力——不修改 OPPO 健康。
 
 | | |
 |---|---|
-| 运行方式 | [LSPosed](https://github.com/LSPosed/LSPosed) 或兼容的现代 libxposed 框架，作用域已内置 |
+| 运行方式 | [LSPosed](https://github.com/LSPosed/LSPosed) 或兼容的现代 libxposed 框架，按功能勾选所需作用域 |
 | 目标应用 | OPPO 健康 `com.heytap.health` 6.7.x – 6.9.x、6.10.15、6.11.10 |
 | 系统要求 | Android 8.0+，已 Root |
-| 下载 | [最新版本](https://github.com/18wake/OHealthBridge/releases/latest) |
+| 原生 Seedling 实验环境 | 小米 HyperOS、OPPO 健康 6.11.10；高德直连消息要求 Android 14+ |
+| 下载 | [GitHub Releases](https://github.com/18wake/OHealthBridge/releases)（请确认是否为 MiUMS 测试版本，普通 Release 不代表包含本分支功能） |
 
-## 功能
+## MiUMS：原生流体云
+
+与旧版将实时通知转换为兼容卡片的方式相比，MiUMS 为高德导航建立持续的业务实例，由 OPPO 健康现有的 Seedling 引擎解析模板、更新卡片并发送至手表。当前原生路径专注于高德地图，其他应用尚未接入通用原生业务。
+
+| 场景 | 实现方式 | 展示内容 |
+| --- | --- | --- |
+| 高德驾车 | Standard | 转向提示、距离、导航进度与汽车图标 |
+| 高德步行 / 骑行 | Standard | 转向提示、距离、进度与对应出行图标 |
+| 高德公交 / 地铁 | Lite 原生公共交通组件 | 线路、站点、当前站及步行换乘阶段 |
+| 高德打车 | 兼容卡 | 沿用已有打车行程路径 |
+
+原生引擎使用模块自建的 Standard 导航页面及适配的 Lite 公共交通模板，不保证与 ColorOS 原版页面的视觉完全一致。具体内容取决于高德提供的数据和手表固件。
+
+### 核心特性
+
+- **原生引擎**：高德步行、骑行和驾车使用 Standard，公交与地铁使用 Lite，并复用健康现有的渲染与发送能力。
+- **业务实例订阅**：同一导航会话持续更新同一卡片；订阅账本管理投递、确认、重试、租约及重连。
+- **实时消息优先**：优先使用高德行程消息及本地驾车引导，缺少有效导航信息时使用超级岛候选。
+- **静默更新**：新行程首帧请求提醒，后续普通更新原地刷新，避免频繁震动；结束或切换场景时撤销旧卡。
+- **异常恢复**：模块进程暂时不可达时，健康进程保留本地快照，对已登记通道进行有限降级投递；恢复后重新同步订阅状态。公共交通无有效更新 90 秒后自动撤卡。
+- **旧卡清理**：抑制已由原生路径接管的重复通知，并在手表通信链路就绪后清理历史残留卡片。
+
+### 开启原生模式
+
+1. 安装本分支构建的 OHealthBridge APK，确保使用兼容的 Root / LSPosed 环境，并已配对 OPPO / 一加手表。
+2. 在 LSPosed 中启用 OHealthBridge，作用域勾选「OPPO 健康」和「高德地图」。若安装过早期独立 message 测试探针，请先停用。
+3. 打开 OHealthBridge，开启模块总开关和「原生 Seedling 引擎（实验）」，保存设置。
+4. 重新启动 OPPO 健康与高德地图，发起一次导航，观察手表卡片是否正常出现、更新和退出。
+
+原生模式默认关闭，与「多应用流体云」开关相互独立。开启原生模式时优先走 MiUMS；若需要恢复原有多应用兼容卡路径，可关闭原生模式、开启多应用流体云，保存后重启两个应用。不要将原生模式理解为全部应用均已接入原生引擎。
+
+### 架构概览
+
+```text
+高德行程消息 / 本地引导 / 超级岛备用数据
+                    │
+         导航数据解析 + 会话管理
+                    │
+      MiUMS 业务决策与订阅账本
+                    │
+     OPPO 健康 Seedling SDK
+    (Standard / Lite + UPK)
+                    │
+       健康原有手表通信链路
+                    │
+              OPPO / 一加手表
+```
+
+MiUMS 由模块内的虚拟 UMS Provider 管理业务决策、模板与订阅状态；健康进程负责原生通道执行、数据确认和实际手表投递。当前订阅账本具备通用结构，但已注册的原生业务仅高德导航。
+
+### 兼容性与验证状态
+
+早期 2.100.x 在小米 17 Pro Max、HyperOS、Android 17、OPPO 健康 6.11.10、高德地图 17.03.0.2008 与 OPPO Watch X3 环境中进行了分阶段验证。历史测试确认高德导航同卡更新，公交 Lite 首帧和更新、原生交通卡发送、Standard/Lite 切换及历史卡清理链路；部分结果来自合成场景或发送日志，并不等同于真实路线下所有手表界面均已验证。
+
+最新集成版 2.100.26 的实机回归、真实公交地铁路线的完整视觉与持续更新、长时间稳定性、独立红绿灯及车道图形显示、其他健康版本和其他 ROM / 手表组合均待进一步确认。实际效果以设备测试为准。
+
+## 基础功能
 
 - **勿扰同步（双向）**
   - 手机开启勿扰 → 手表数秒内跟随
@@ -50,6 +111,7 @@ OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 Hy
 
 ## 测试
 
+- **MiUMS 导航**：分别启动驾车、步行、骑行和公交地铁导航，检查首卡、同卡更新、退出撤卡；再检查断连重连及切换出行方式后的旧卡清理。实际视觉以手表屏幕为准。
 - **勿扰**：手机下拉开勿扰 → 看手表是否跟随；手表上开勿扰 → 看手机是否跟随
 - **闹钟**：手机定一个 1 分钟后的闹钟 → 响铃时看手表是否同步；在手表上点关闭或贪睡验证回控
 
@@ -72,20 +134,18 @@ adb logcat -s OHealthBridge
 免 Gradle，Windows + JDK 17 + Android SDK（platform-34 / build-tools 36.0.0，请设置 `ANDROID_HOME`）：
 
 ```bash
-cd OHealthBridge && bash build.sh
+git clone -b miums https://github.com/18wake/OHealthBridge.git
+cd OHealthBridge
+bash build.sh
 ```
 
 构建必须使用与正式 Release APK 一致的现有签名证书。脚本会从官方 Release 获取公开证书指纹并查找本地签名文件；也可通过 `OHEALTH_RELEASE_APK` 或维护者确认的 `OHEALTH_RELEASE_CERT_SHA256` 指定可信基准。若自动查找失败，通过本地环境配置 `OHEALTH_KEYSTORE`、`OHEALTH_KEY_ALIAS`、`OHEALTH_KS_PASS` 和（如需要）`OHEALTH_KEY_PASS`。缺少匹配密钥或签名验证失败时停止构建，不会自动创建新证书。签名文件与密码不得提交或上传到仓库。
 
+## 多应用流体云（兼容模式）
 
-
-## 多应用流体云（试验）
-
-在 OPPO 健康 6.11.10 上，进入 OHealthBridge 打开「多应用流体云（试验）」并保存，再重新打开 OPPO 健康。可将受支持应用的实时通知转为手表流体云卡片，覆盖高德地图、百度地图、公交地铁、打车、外卖快递、取餐取件及铁路航班行程。卡片内容取决于手机通知提供的信息，显示样式取决于手表固件。公交地铁与打车卡片在导航结束或页面销毁时会自动从手表撤下。
+关闭「原生 Seedling 引擎（实验）」后，在 OPPO 健康 6.11.10 上，进入 OHealthBridge 打开「多应用流体云」并保存，再重新打开 OPPO 健康及相关应用。可将受支持应用的实时通知转为手表流体云卡片，覆盖高德地图、百度地图、公交地铁、打车、外卖快递、取餐取件及铁路航班行程。卡片内容取决于手机通知提供的信息，显示样式取决于手表固件。公交地铁与打车卡片在导航结束或页面销毁时会自动从手表撤下。
 
 多应用流体云的焦点通知解析和卡片模板集成自 **酷安@无尽世界的尽头** 的 [OHealth Fluid Unlock](https://github.com/edgeofendlessworld/ohealth-fluid-unlock/tree/f6381b5b3de891f909288c31cefa3282e9b9a9d5)，原项目的 [MIT 许可证](META-INF/OHealthFluidUnlock-LICENSE.txt) 随源码和 APK 保留。
-
-
 
 ## 手表相机（远程取景与控制）
 
@@ -119,6 +179,14 @@ cd OHealthBridge && bash build.sh
 
 音乐控制兼容功能参考 [OppoHealthNoMusicBlacklist](https://github.com/edgeofendlessworld/OppoHealthNoMusicBlacklist)，解除音乐应用黑名单，并为缺少标题的媒体补充应用名称。模块使用 [DexKit 2.0.2](https://github.com/LuckyPray/DexKit) 动态定位 OPPO 健康中的处理方法，在目标 APK 更新后重新扫描。DexKit 采用 [LGPL-3.0](META-INF/DexKit-LICENSE.txt)，其依赖 FlatBuffers 采用 [Apache-2.0](META-INF/FlatBuffers-LICENSE.txt)。
 
+## 开发文档
+
+- [CHANGELOG.md](CHANGELOG.md)：版本变更、验证记录及当前集成状态。
+- [虚拟 UMS 与原生 Seedling](tests/miums/VIRTUAL_UMS.md)：架构、数据源、引擎选择及验证边界。
+- [UMS 订阅协议](tests/miums/UMS_SUBSCRIPTIONS.md)：实例订阅、代次、确认、重试与恢复。
+- [历史实验记录](tests/miums/README.md)：原生引擎从初始化到手表投递的分轮实验。
+- [AGENTS.md](AGENTS.md)：贡献、版本迭代、构建和签名规范。
+
 ## 已知限制
 
 - “手表 → 手机”方向的勿扰写入依赖勿扰访问授权（Root 授予）或 Root 兜底；“手机 → 手表”方向无需任何权限
@@ -131,5 +199,5 @@ cd OHealthBridge && bash build.sh
 
 ## 许可
 
-[MIT](LICENSE)
+本项目自有代码采用 [MIT](LICENSE) 许可。第三方代码、Seedling SDK 插件与 UPK 资源的权利归各自权利人所有，不应将本项目的 MIT 许可视为对第三方资产的额外授权。
 
