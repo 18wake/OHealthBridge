@@ -7,7 +7,7 @@ if (-not $SDK) { $SDK = Join-Path (Split-Path $ROOT) 'analysis\tools\android-sdk
 $BT = Join-Path $SDK 'build-tools\36.0.0'
 $AJ = Join-Path $SDK 'platforms\android-34\android.jar'
 $BUILD = Join-Path $ROOT 'build'
-$OUT = Join-Path $ROOT 'OHealthBridge-v2.100.41.apk'
+$OUT = Join-Path $ROOT 'OHealthBridge-v2.100.44.apk'
 $KotlinLib = $env:KOTLIN_LIB
 if (-not $KotlinLib) {
     $compiler = Get-ChildItem "$env:USERPROFILE\.gradle\wrapper\dists" -Filter 'kotlin-compiler-embeddable-1.9.23.jar' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1

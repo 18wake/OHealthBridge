@@ -74,7 +74,9 @@ final class BaiduSeedlingAdapter {
                 && spec.transitProcess.nodeNames.length > 0;
         boolean isOnBus = hasTransit && spec.keyTypes != null
                 && spec.keyTypes.contains("center:public-transit1");
-        String pageId = isOnBus ? BaiduSeedlingData.PAGE_ON_BUS : BaiduSeedlingData.PAGE_WALK_AND_BIKE;
+        boolean isTaxi = "taxi-2step".equals(spec.sceneName);
+        String pageId = isOnBus ? BaiduSeedlingData.PAGE_ON_BUS
+                : (isTaxi ? BaiduSeedlingData.PAGE_TAXI_PROGRESS : BaiduSeedlingData.PAGE_WALK_AND_BIKE);
 
         String combinedText = b1 + " " + secondary + " " + (spec.sceneName == null ? "" : spec.sceneName);
         boolean isSubway = combinedText.contains("地铁")
@@ -92,8 +94,13 @@ final class BaiduSeedlingAdapter {
         }
 
         boolean hasProcess = spec.process != null;
+        int currentStep = hasProcess ? spec.process.currentStep : 1;
         int percent = hasProcess ? spec.process.percent : 0;
         String[] d13Nodes = hasProcess ? spec.process.d13Nodes : null;
+
+        byte[] d12Bytes = (isTaxi && hasProcess && spec.process.customD12
+                && spec.process.d12Bytes != null && spec.process.d12Bytes.length > 0)
+                ? spec.process.d12Bytes : null;
 
         BaiduSeedlingData.IndicatorOverride override = new BaiduSeedlingData.IndicatorOverride(
                 pageId,
@@ -110,11 +117,13 @@ final class BaiduSeedlingAdapter {
                 spec.bgColor,
                 spec.bgColorStart,
                 spec.bgColorEnd,
-                d1Bytes,
+                isTaxi ? null : d1Bytes,
                 d1Square,
                 hasProcess,
+                currentStep,
                 percent,
-                hasProcess ? spec.process.foreColorInt : 0
+                isTaxi ? 0 : (hasProcess ? spec.process.foreColorInt : 0),
+                d12Bytes
         );
 
         return BaiduSeedlingData.build(
@@ -134,6 +143,7 @@ final class BaiduSeedlingAdapter {
                 hasTransit && spec.transitProcess.isCurrent,
                 hasTransit && spec.transitProcess.isTransferLine,
                 hasProcess,
+                currentStep,
                 percent,
                 d13Nodes,
                 override,

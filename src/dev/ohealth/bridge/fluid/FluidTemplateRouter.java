@@ -101,6 +101,9 @@ final class FluidTemplateRouter {
     private static final Pattern DISTANCE_PATTERN = Pattern.compile(
             "([0-9]+(?:\\.[0-9]+)?)\\s*(公里|千米|米|km|KM|m)");
 
+    private static final Pattern CAR_COLOR_PATTERN = Pattern.compile(
+            "(?:^|[\\s,，(（·])([黑白红蓝绿黄橙银灰棕金紫咖褐])(?:色)?(?=·|色|[\\s,，）)]|$)");
+
     private FluidTemplateRouter() {
     }
 
@@ -1345,9 +1348,23 @@ final class FluidTemplateRouter {
 
         final int effColor = (focus != null && focus.progressColor != 0)
                 ? focus.progressColor : accentColor;
-        final byte[] d12 = (focus != null && focus.progressIconPng != null)
+        boolean hasCustomD12 = focus != null && focus.progressIconPng != null
+                && focus.progressIconPng.length > 0;
+        byte[] d12 = hasCustomD12
                 ? focus.progressIconPng
                 : drawProgressDotPng(effColor, isBike ? "车" : "驾");
+        if (!hasCustomD12 && isBaidu && !isBike) {
+            final int carColor = extractTaxiCarColor(focus != null ? focus.subTitle : "");
+            final int resolvedCarColor = carColor != 0
+                    ? carColor : extractTaxiCarColor(mainText + " " + subText);
+            if (resolvedCarColor != 0) {
+                final byte[] coloredCar = drawColoredCarPng(resolvedCarColor);
+                if (coloredCar != null && coloredCar.length > 0) {
+                    d12 = coloredCar;
+                    hasCustomD12 = true;
+                }
+            }
+        }
 
         final boolean skipCallingProgress = "calling".equals(rawStage)
                 && (focus == null || !focus.hasProgress());
@@ -1392,6 +1409,7 @@ final class FluidTemplateRouter {
             spec.process = new FluidTemplateSpec.ProcessSpec(
                     2, effStep, effPercent, trackBgColor, effColor, d12,
                     isBike ? null : new String[]{"接单", "上车点", "目的地"});
+            spec.process.customD12 = hasCustomD12;
         }
 
         final String leftInd;
@@ -2378,6 +2396,88 @@ final class FluidTemplateRouter {
                 final float ty = r - (fm.ascent + fm.descent) / 2f;
                 canvas.drawText(glyph, r, ty, tp);
             }
+            return toPng(bmp);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static int extractTaxiCarColor(String text) {
+        if (text == null || text.isEmpty()) {
+            return 0;
+        }
+        final Matcher m = CAR_COLOR_PATTERN.matcher(text);
+        if (!m.find()) {
+            return 0;
+        }
+        final String ch = m.group(1);
+        if ("白".equals(ch)) return 0; // 白色回退官方 car_progress_white.png
+        if ("黑".equals(ch)) return 0xFF424752;
+        if ("红".equals(ch)) return 0xFFE53935;
+        if ("蓝".equals(ch)) return 0xFF2979FF;
+        if ("绿".equals(ch) || "青".equals(ch)) return 0xFF26A65B;
+        if ("黄".equals(ch)) return 0xFFFFC107;
+        if ("橙".equals(ch)) return 0xFFFF7043;
+        if ("银".equals(ch)) return 0xFFC0C7D0;
+        if ("灰".equals(ch)) return 0xFF8C94A0;
+        if ("棕".equals(ch) || "咖".equals(ch) || "褐".equals(ch)) return 0xFF8D6E63;
+        if ("金".equals(ch)) return 0xFFD4AF37;
+        if ("紫".equals(ch)) return 0xFF8E24AA;
+        return 0;
+    }
+
+    /** 绘制 48x48 侧面彩色小车进度条滑块图标（带浅色描边以保证深色车在暗背景清晰可见）。 */
+    private static byte[] drawColoredCarPng(int bodyColor) {
+        try {
+            final Bitmap bmp = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888);
+            final Canvas canvas = new Canvas(bmp);
+
+            final Path body = new Path();
+            body.moveTo(6f, 30f);
+            body.lineTo(8f, 22f);
+            body.lineTo(14f, 13f);
+            body.lineTo(31f, 13f);
+            body.lineTo(37f, 22f);
+            body.lineTo(42f, 24f);
+            body.lineTo(42f, 32f);
+            body.lineTo(6f, 32f);
+            body.close();
+
+            final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(bodyColor);
+            canvas.drawPath(body, fill);
+
+            final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
+            outline.setStyle(Paint.Style.STROKE);
+            outline.setStrokeWidth(1.8f);
+            outline.setStrokeJoin(Paint.Join.ROUND);
+            outline.setColor(0xAAFFFFFF);
+            canvas.drawPath(body, outline);
+
+            final Path window = new Path();
+            window.moveTo(12.5f, 21f);
+            window.lineTo(16f, 15.5f);
+            window.lineTo(29.5f, 15.5f);
+            window.lineTo(33.5f, 21f);
+            window.close();
+            final Paint winPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            winPaint.setStyle(Paint.Style.FILL);
+            winPaint.setColor(0xFF1A222C);
+            canvas.drawPath(window, winPaint);
+
+            final Paint tire = new Paint(Paint.ANTI_ALIAS_FLAG);
+            tire.setStyle(Paint.Style.FILL);
+            tire.setColor(0xFF14181F);
+            canvas.drawCircle(14.5f, 33f, 5.2f, tire);
+            canvas.drawCircle(34f, 33f, 5.2f, tire);
+
+            final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
+            rim.setStyle(Paint.Style.FILL);
+            rim.setColor(0xFFDDE3EC);
+            canvas.drawCircle(14.5f, 33f, 2.3f, rim);
+            canvas.drawCircle(34f, 33f, 2.3f, rim);
+
             return toPng(bmp);
         } catch (Throwable t) {
             return null;

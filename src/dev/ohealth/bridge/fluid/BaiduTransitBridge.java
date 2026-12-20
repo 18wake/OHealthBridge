@@ -971,7 +971,8 @@ final class BaiduTransitBridge {
                 spec.indicatorRightColor = 0xFF7FD4FF;
             }
         }
-        if (spec.indicatorRightText == null || spec.indicatorRightText.isEmpty()) {
+        if (!isNavArrivalText(line1)
+                && (spec.indicatorRightText == null || spec.indicatorRightText.isEmpty())) {
             final String remainTime = extractNavRemainTime(timeInfo);
             if (!remainTime.isEmpty() && !remainTime.equals(spec.indicatorText)) {
                 spec.addText("B0", remainTime, 0xFF34C759, 0);
@@ -1105,7 +1106,8 @@ final class BaiduTransitBridge {
                 0xFF2B8CFF,
                 redSec
         );
-        if (spec.indicatorRightText == null || spec.indicatorRightText.isEmpty()) {
+        if (!isNavArrivalText(line1)
+                && (spec.indicatorRightText == null || spec.indicatorRightText.isEmpty())) {
             final String remainTime = extractNavRemainTime(arriveTime);
             if (!remainTime.isEmpty() && !remainTime.equals(spec.indicatorText)) {
                 spec.addText("B0", remainTime, 0xFF34C759, 0);
@@ -1190,8 +1192,12 @@ final class BaiduTransitBridge {
         }
 
         final String turnLabel = FluidTemplateRouter.turnLabel(turnSearchText);
-        spec.indicatorText = !distText.isEmpty() ? shortStr(distText, 8)
-                : (!turnLabel.isEmpty() ? turnLabel : shortStr(line1, 6));
+        if (isNavArrivalText(line1) || isNavArrivalText(turnSearchText)) {
+            spec.indicatorText = "已到达目的地";
+        } else {
+            spec.indicatorText = !distText.isEmpty() ? shortStr(distText, 8)
+                    : (!turnLabel.isEmpty() ? turnLabel : shortStr(line1, 6));
+        }
         if (!spec.indicatorText.isEmpty()) {
             spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
         }
@@ -2855,9 +2861,16 @@ final class BaiduTransitBridge {
             }
             return new String[]{l1, l2};
         }
+        // 到达终点/目的地时整句保留在主标题，禁止被“到”切成“您已”+“到达终点”
+        if (isNavArrivalText(g)) {
+            return new String[]{g, ""};
+        }
         // 2) 按“进入 / 到 / 沿 / 朝 / 往”拆出目标道路作为第二行
         for (String kw : new String[]{"进入", "到", "沿", "朝", "往"}) {
             final int idx = g.indexOf(kw);
+            if ("到".equals(kw) && idx >= 0 && g.startsWith("到达", idx)) {
+                continue;
+            }
             if (idx > 1 && idx < g.length() - 1) {
                 String l1 = g.substring(0, idx).trim();
                 final String l2 = g.substring(idx).trim();
@@ -2897,6 +2910,17 @@ final class BaiduTransitBridge {
             }
         }
         return !FluidTemplateRouter.turnLabel(text).isEmpty();
+    }
+
+    private static boolean isNavArrivalText(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        return text.contains("到达终点")
+                || text.contains("到达目的地")
+                || text.contains("已到达")
+                || text.contains("到达附近")
+                || text.contains("导航结束");
     }
 
     private static String sanitizeGuideSegment(String s) {
