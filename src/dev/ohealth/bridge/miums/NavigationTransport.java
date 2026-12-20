@@ -4,24 +4,36 @@ import android.os.Bundle;
 import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import dev.ohealth.bridge.CoreDexResolver;
 import dev.ohealth.bridge.Targets;
 import dev.ohealth.bridge.Xp;
 import io.github.libxposed.api.XposedInterface;
 
-/** 只在健康正在组装虚拟高德卡时处理缺少 OPPO 系统包引起的进度降级。 */
-final class NavigationTransport {
+/** 只在健康正在组装虚拟卡时处理缺少 OPPO 系统包引起的进度降级，并支持按服务号注册输出修饰器。 */
+public final class NavigationTransport {
     private static final String TAG = "OHealthBridge.MiUms";
     private static final String NOTIFICATION = "com.heytap.health.watch.notification.";
     private static final ThreadLocal<Boolean> NAVIGATION = new ThreadLocal<>();
+    private static final ThreadLocal<String> EXTRA_SERVICE_ID = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> TRANSIT = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> FORCE_NEW_FIELDS = new ThreadLocal<>();
     private static final ThreadLocal<Integer> LEGACY_NOTIFY = new ThreadLocal<>();
     private static final FluidFeedbackPolicy STANDARD_FEEDBACK = new FluidFeedbackPolicy();
+    private static final Map<String, String> EXTRA_PACKAGES = new ConcurrentHashMap<>();
+    private static final Map<String, SeedlingOutputModifier> EXTRA_MODIFIERS = new ConcurrentHashMap<>();
     private static String lastFeedbackLog = "";
 
     private NavigationTransport() {}
+
+    public static void registerModifier(String serviceId, String dataSourcePkg,
+                                        SeedlingOutputModifier modifier) {
+        if (serviceId == null || dataSourcePkg == null) return;
+        EXTRA_PACKAGES.put(serviceId, dataSourcePkg);
+        if (modifier != null) EXTRA_MODIFIERS.put(serviceId, modifier);
+        else EXTRA_MODIFIERS.remove(serviceId);
+    }
 
     static void install(ClassLoader cl, XposedInterface xp) {
         try {
@@ -39,15 +51,33 @@ final class NavigationTransport {
             xp.hook(send).intercept(new XposedInterface.Hooker() {
                 @Override public Object intercept(XposedInterface.Chain c) throws Throwable {
                     Boolean previous = NAVIGATION.get();
+                    String previousExtra = EXTRA_SERVICE_ID.get();
                     Boolean previousTransit = TRANSIT.get();
                     boolean navigation = isNavigation(c.getArg(0), c.getArg(1));
+                    String extraSid = navigation ? null : resolveExtraService(c.getArg(0), c.getArg(1));
+                    boolean matched = navigation || extraSid != null;
+                    boolean transit = matched && isPublicTransitTree(c.getArg(1));
                     NAVIGATION.set(navigation);
-                    TRANSIT.set(navigation && isPublicTransitTree(c.getArg(1)));
+                    EXTRA_SERVICE_ID.set(extraSid);
+                    TRANSIT.set(transit);
+                    if (extraSid != null) {
+                        SeedlingOutputModifier modifier = EXTRA_MODIFIERS.get(extraSid);
+                        if (modifier != null) {
+                            try {
+                                modifier.onSeedlingTree(c.getArg(1), transit);
+                            } catch (Throwable t) {
+                                Xp.log(TAG, "seedling tree modifier error sid=" + extraSid
+                                        + " " + t.getClass().getSimpleName());
+                            }
+                        }
+                    }
                     try {
                         return c.proceed();
                     } finally {
                         if (previous == null) NAVIGATION.remove();
                         else NAVIGATION.set(previous);
+                        if (previousExtra == null) EXTRA_SERVICE_ID.remove();
+                        else EXTRA_SERVICE_ID.set(previousExtra);
                         if (previousTransit == null) TRANSIT.remove();
                         else TRANSIT.set(previousTransit);
                     }
@@ -56,6 +86,7 @@ final class NavigationTransport {
             xp.hook(compat).intercept(new XposedInterface.Hooker() {
                 @Override public Object intercept(XposedInterface.Chain c) throws Throwable {
                     return Boolean.TRUE.equals(NAVIGATION.get())
+                            || EXTRA_SERVICE_ID.get() != null
                             || Boolean.TRUE.equals(FORCE_NEW_FIELDS.get())
                             ? Boolean.FALSE : c.proceed();
                 }
@@ -81,6 +112,20 @@ final class NavigationTransport {
         } catch (Exception ignored) {
             return false;
         }
+    }
+
+    private static String resolveExtraService(Object info, Object ui) {
+        if (info == null || EXTRA_PACKAGES.isEmpty()) return null;
+        try {
+            Object sidObj = info.getClass().getMethod("getServiceId").invoke(info);
+            if (sidObj == null) return null;
+            String sid = String.valueOf(sidObj);
+            if (EXTRA_PACKAGES.containsKey(sid)) {
+                return sid;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     /** Lite 生成的节点树里是否包含原生公共交通尾栏。 */
@@ -114,13 +159,56 @@ final class NavigationTransport {
         return false;
     }
 
+    private static String resolveExtraServiceFromOutput(Object bean, Bundle data) {
+        if (EXTRA_PACKAGES.isEmpty()) return null;
+        String candidate = data == null ? null : data.getString("KEY_DATA_SOURCE_PKG", null);
+        if (candidate == null || candidate.isEmpty()) {
+            if (bean != null) {
+                try {
+                    Object pkgObj = bean.getClass().getMethod("getPackageName").invoke(bean);
+                    if (pkgObj != null) candidate = String.valueOf(pkgObj);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        if (candidate == null || candidate.isEmpty()) return null;
+        for (Map.Entry<String, String> entry : EXTRA_PACKAGES.entrySet()) {
+            if (candidate.equals(entry.getValue())) return entry.getKey();
+        }
+        return null;
+    }
+
     private static void hookOutput(ClassLoader cl, XposedInterface xp) {
         try {
             Method output = Class.forName(NOTIFICATION + "d0", false, cl).getDeclaredMethod("f",
                     Class.forName(NOTIFICATION + "HealthNotificationBean", false, cl), Bundle.class);
             xp.hook(output).intercept(new XposedInterface.Hooker() {
                 @Override public Object intercept(XposedInterface.Chain c) throws Throwable {
-                    if (Boolean.TRUE.equals(NAVIGATION.get()) && c.getArg(1) instanceof Bundle) {
+                    String extraSid = EXTRA_SERVICE_ID.get();
+                    if (extraSid == null && !Boolean.TRUE.equals(NAVIGATION.get())
+                            && LEGACY_NOTIFY.get() == null && c.getArg(1) instanceof Bundle) {
+                        extraSid = resolveExtraServiceFromOutput(c.getArg(0), (Bundle) c.getArg(1));
+                    }
+                    if (extraSid != null && c.getArg(1) instanceof Bundle) {
+                        try {
+                            Bundle data = (Bundle) c.getArg(1);
+                            data.putBoolean("KEY_NOTIFY_FORCE_SHOW", true);
+                            SeedlingOutputModifier modifier = EXTRA_MODIFIERS.get(extraSid);
+                            if (modifier != null) {
+                                modifier.onWatchOutput(data, Boolean.TRUE.equals(TRANSIT.get()));
+                            }
+                            List<?> images = data.getParcelableArrayList("KEY_IMAGES");
+                            String types = data.getString("KEY_TYPES", "");
+                            String[] transitNodes = data.getStringArray(
+                                    "key_process_transit_node_names");
+                            Xp.log(TAG, "extra output sid=" + extraSid
+                                    + " types=" + types
+                                    + " images=" + (images == null ? 0 : images.size())
+                                    + " progress=" + data.containsKey("PERCENT")
+                                    + " transitNodes=" + (transitNodes == null ? 0 : transitNodes.length)
+                                    + " notify=" + data.getInt("KEY_NOTIFY_LEVEL", 0));
+                        } catch (RuntimeException ignored) {}
+                    } else if (Boolean.TRUE.equals(NAVIGATION.get()) && c.getArg(1) instanceof Bundle) {
                         try {
                             Bundle data = (Bundle) c.getArg(1);
                             int original = data.getInt("KEY_NOTIFY_LEVEL", 0);
@@ -171,10 +259,18 @@ final class NavigationTransport {
             if (classify.getReturnType() != boolean.class) return;
             xp.hook(classify).intercept(new XposedInterface.Hooker() {
                 @Override public Object intercept(XposedInterface.Chain c) throws Throwable {
-                    if (Boolean.TRUE.equals(TRANSIT.get())
-                            && "com.autonavi.minimap".equals(c.getArg(0))
-                            && "536879184".equals(c.getArg(1))) {
-                        return Boolean.TRUE;
+                    if (Boolean.TRUE.equals(TRANSIT.get())) {
+                        Object pkg = c.getArg(0);
+                        Object sid = c.getArg(1);
+                        if ("com.autonavi.minimap".equals(pkg) && "536879184".equals(sid)) {
+                            return Boolean.TRUE;
+                        }
+                        if (sid != null && pkg != null) {
+                            String expected = EXTRA_PACKAGES.get(String.valueOf(sid));
+                            if (expected != null && expected.equals(String.valueOf(pkg))) {
+                                return Boolean.TRUE;
+                            }
+                        }
                     }
                     return c.proceed();
                 }
@@ -210,8 +306,11 @@ final class NavigationTransport {
                         String pkg = String.valueOf(info.getClass().getMethod("getPackageName")
                                 .invoke(info));
                         String types = data == null ? "" : data.getString("KEY_TYPES", "");
-                        boolean transit = "com.autonavi.minimap".equals(pkg)
-                                && types.startsWith("center:public-transit");
+                        boolean transit = ("com.autonavi.minimap".equals(pkg)
+                                && types.startsWith("center:public-transit"))
+                                || (EXTRA_PACKAGES.containsValue(pkg)
+                                && (types.startsWith("center:public-transit")
+                                || types.startsWith("center:realtime_vehicle_arrival")));
                         if (transit) {
                             FORCE_NEW_FIELDS.set(Boolean.TRUE);
                             changed = true;

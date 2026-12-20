@@ -5,18 +5,21 @@
 package dev.ohealth.bridge.fluid;
 
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -2064,10 +2067,115 @@ final class FluidTemplateRouter {
     }
 
     // ------------------------------------------------------------------
-    // 图标绘制（导航箭头 / 进度条节点小图 / 场景徽章）
+    // 图标绘制（优先加载内置官方 UPK 图标，失败回退自绘矢量图标）
     // ------------------------------------------------------------------
 
+    private static final Map<String, byte[]> ASSET_ICON_CACHE = new ConcurrentHashMap<>();
+    private static final byte[] ASSET_ICON_MISSING = new byte[0];
+
+    private static byte[] loadModuleAssetPng(String fileName, int targetSize) {
+        if (fileName == null || fileName.isEmpty()) {
+            return null;
+        }
+        final String cacheKey = fileName + "@" + targetSize;
+        final byte[] cached = ASSET_ICON_CACHE.get(cacheKey);
+        if (cached != null) {
+            return cached == ASSET_ICON_MISSING ? null : cached;
+        }
+        InputStream in = null;
+        try {
+            final ClassLoader loader = FluidTemplateRouter.class.getClassLoader();
+            in = loader != null ? loader.getResourceAsStream("assets/nav_icons/" + fileName) : null;
+            if (in == null) {
+                ASSET_ICON_CACHE.put(cacheKey, ASSET_ICON_MISSING);
+                return null;
+            }
+            final ByteArrayOutputStream rawOut = new ByteArrayOutputStream();
+            final byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    rawOut.write(buf, 0, n);
+                }
+            }
+            final byte[] raw = rawOut.toByteArray();
+            if (raw.length == 0) {
+                ASSET_ICON_CACHE.put(cacheKey, ASSET_ICON_MISSING);
+                return null;
+            }
+            byte[] result = raw;
+            if (targetSize > 0) {
+                final Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                if (bmp != null) {
+                    if (bmp.getWidth() != targetSize || bmp.getHeight() != targetSize) {
+                        final Bitmap scaled = Bitmap.createScaledBitmap(bmp, targetSize, targetSize, true);
+                        result = toPng(scaled);
+                        if (scaled != bmp) {
+                            scaled.recycle();
+                        }
+                    }
+                    bmp.recycle();
+                }
+            }
+            ASSET_ICON_CACHE.put(cacheKey, result);
+            return result;
+        } catch (Throwable ignored) {
+            ASSET_ICON_CACHE.put(cacheKey, ASSET_ICON_MISSING);
+            return null;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     static byte[] turnArrowPng(String text) {
+        final String rawText = text == null ? "" : text;
+        final String assetName;
+        if (rawText.contains("到达") || rawText.contains("终点")) {
+            assetName = "default_ride_action_end.png";
+        } else if (rawText.contains("人行横道") || rawText.contains("斑马线")) {
+            assetName = "fnt_crosswalk.png";
+        } else if (rawText.contains("天桥")) {
+            assetName = "fnt_flyover.png";
+        } else if (rawText.contains("地下通道")) {
+            assetName = "fnt_underpass.png";
+        } else if (rawText.contains("扶梯")) {
+            assetName = "fnt_escalator.png";
+        } else if (rawText.contains("直梯") || rawText.contains("电梯")) {
+            assetName = "fnt_lift.png";
+        } else if (rawText.contains("楼梯") || rawText.contains("台阶")) {
+            assetName = "fnt_stair.png";
+        } else if (rawText.contains("地铁口") || rawText.contains("进站") || rawText.contains("出站") || rawText.contains("站口")) {
+            assetName = "subway_exit_light.png";
+        } else if ((rawText.contains("过马路") || rawText.contains("过街")) && rawText.contains("左")) {
+            assetName = "maneuver_icon_turn_left_across.png";
+        } else if ((rawText.contains("过马路") || rawText.contains("过街")) && rawText.contains("右")) {
+            assetName = "maneuver_icon_turn_right_across.png";
+        } else if (rawText.contains("掉头") || rawText.contains("调头")) {
+            assetName = "default_ride_action_7.png";
+        } else if (rawText.contains("左前")) {
+            assetName = "fnt_action3.png";
+        } else if (rawText.contains("右前")) {
+            assetName = "fnt_action4.png";
+        } else if (rawText.contains("左后")) {
+            assetName = "fnt_action5.png";
+        } else if (rawText.contains("右后")) {
+            assetName = "fnt_action6.png";
+        } else if (rawText.contains("左")) {
+            assetName = "fnt_action1.png";
+        } else if (rawText.contains("右")) {
+            assetName = "fnt_action2.png";
+        } else {
+            assetName = "fnt_action0.png";
+        }
+        final byte[] assetPng = loadModuleAssetPng(assetName, 120);
+        if (assetPng != null) {
+            return assetPng;
+        }
         try {
             final int size = 120;
             final Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
@@ -2167,6 +2275,21 @@ final class FluidTemplateRouter {
     }
 
     static byte[] drawNavModeIconPng(String mode, int size) {
+        if ("walk".equals(mode)) {
+            byte[] assetPng = loadModuleAssetPng(
+                    size <= 64 ? "progress_walk.png" : "default_foot_icon.png", size);
+            if (assetPng == null && size <= 64) {
+                assetPng = loadModuleAssetPng("default_foot_icon.png", size);
+            }
+            if (assetPng != null) {
+                return assetPng;
+            }
+        } else if ("bike".equals(mode)) {
+            final byte[] assetPng = loadModuleAssetPng("default_ride_icon.png", size);
+            if (assetPng != null) {
+                return assetPng;
+            }
+        }
         try {
             final Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             final Canvas canvas = new Canvas(bmp);

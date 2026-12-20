@@ -984,13 +984,13 @@ public final class VirtualUmsProvider extends ContentProvider {
                 while ((n = zip.read(buf)) > 0) {
                     if ((total += n) > 8388608) throw new IllegalArgumentException("UPK too large");
                 }
-                if ("pages/index.json".equals(entry.getName())) {
+                if (name.startsWith("pages/") && name.endsWith(".json")) {
                     hasPage = !entry.isDirectory() && entry.getSize() > 0;
                 }
             }
         }
         if (!hasPage) {
-            throw new IllegalArgumentException("upk has no pages/index.json");
+            throw new IllegalArgumentException("upk has no pages/*.json");
         }
     }
 

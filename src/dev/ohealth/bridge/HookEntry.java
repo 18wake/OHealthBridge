@@ -42,7 +42,7 @@ import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.100.26";
+    public static final String MODULE_VERSION = "2.100.41";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -231,7 +231,7 @@ public class HookEntry extends XposedModule {
             if (nativeSeedling) {
                 dev.ohealth.bridge.miums.VirtualUmsBootstrap.install(cl, this);
             }
-            if (Config.get().fluidSync && !nativeSeedling) {
+            if (Config.get().fluidSync || nativeSeedling) {
                 FluidGates.install(cl, this, isMainProcess());
             }
             if ((TARGET_PKG + ":transport").equals(sProcessName)) {
@@ -240,6 +240,7 @@ public class HookEntry extends XposedModule {
                 if (nativeSeedling) {
                     dev.ohealth.bridge.miums.NativeSeedlingClient.install(cl, this);
                     dev.ohealth.bridge.miums.NavigationDelegate.install(cl, this);
+                    dev.ohealth.bridge.fluid.BaiduSeedlingChannel.install(cl, this);
                     AmapFluidBridge.installNative(cl, this);
                 } else {
                     AmapFluidBridge.install(cl, this, Config.get().fluidSync);

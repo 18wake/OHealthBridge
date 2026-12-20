@@ -91,8 +91,21 @@ public final class NativeSeedlingClient {
         this.slot = slot;
     }
 
-    static NativeSeedlingClient forSlot(String serviceId, int index) {
+    public static NativeSeedlingClient forSlot(String serviceId, int index) {
         return CLIENTS.get(SeedlingBusinesses.slot(serviceId, index));
+    }
+
+    public static boolean isReady() {
+        return channelHook;
+    }
+
+    public boolean hasActiveEndpoint() {
+        for (Endpoint endpoint : endpoints()) {
+            synchronized (endpoint) {
+                if (!endpoint.closed) return true;
+            }
+        }
+        return false;
     }
 
     private static final class Callback {
@@ -217,6 +230,7 @@ public final class NativeSeedlingClient {
                     @Override
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
                         String innerUiData = null;
+                        String pageId = "pages/index";
                         try {
                             Object cardInfo = cardViewInfoField.get(chain.getThisObject());
                             Callback callback = callback(cardInfo);
@@ -227,13 +241,19 @@ public final class NativeSeedlingClient {
                                 String uiData = state == null ? null : state.uiData;
                                 if (uiData != null && !uiData.isEmpty()) {
                                     JSONObject root = new JSONObject(uiData);
+                                    JSONObject options = root.optJSONObject("options");
+                                    if (options != null) {
+                                        String configured = options.optString("pageId", "");
+                                        if (!configured.isEmpty()) pageId = configured;
+                                    }
                                     JSONObject inner = root.optJSONObject("ui_data");
                                     if (inner != null) {
                                         innerUiData = inner.toString();
                                         setUiData.invoke(cardInfo, innerUiData);
                                     }
-                                    log("initial data attached generation="
-                                            + state.generation
+                                    log("initial data attached sid=" + callback.serviceId
+                                            + " page=" + pageId
+                                            + " generation=" + state.generation
                                             + " source=" + state.source
                                             + " bytes=" + (innerUiData == null ? 0 : innerUiData.length()));
                                 }
@@ -249,7 +269,7 @@ public final class NativeSeedlingClient {
                                 if (extra instanceof Map<?, ?>) {
                                     @SuppressWarnings("unchecked")
                                     Map<Object, Object> map = (Map<Object, Object>) extra;
-                                    map.put("pageId", "pages/index");
+                                    map.put("pageId", pageId);
                                     map.put("systemInitData", "{\"initData\":" + innerUiData + "}");
                                 }
                             } catch (Throwable t) {
@@ -526,7 +546,7 @@ public final class NativeSeedlingClient {
     }
 
     /** 每个卡位独立去重和续期，不共享本地镜像、延迟清空或重绑标记。 */
-    synchronized boolean publish(String uiData, String frameFingerprint, String description) {
+    public synchronized boolean publish(String uiData, String frameFingerprint, String description) {
         if (!channelHook || uiData == null || uiData.isEmpty() || frameFingerprint == null) return false;
         try {
             long now = System.currentTimeMillis();
@@ -565,7 +585,7 @@ public final class NativeSeedlingClient {
         }
     }
 
-    synchronized void clear() {
+    public synchronized void clear() {
         pendingWrite = false;
         fingerprint = null;
         remember(null);
