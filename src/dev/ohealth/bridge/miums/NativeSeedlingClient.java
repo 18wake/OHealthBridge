@@ -17,11 +17,10 @@ import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicLong;
 
 import dev.ohealth.bridge.Xp;
-import dev.ohealth.bridge.fluid.AmapFluidBridge;
 import dev.ohealth.bridge.util.Diag;
 import io.github.libxposed.api.XposedInterface;
 
@@ -40,15 +39,16 @@ public final class NativeSeedlingClient {
     private static final Uri HEALTH_CHANNEL =
             Uri.parse("content://com.oplus.card.server.health.provider");
     private static final String CLIENT_NAME = "seedling_client_health";
-    private static final String LOCAL_PREFS = "miums_local_snapshot";
     private static final String CLEANUP_PREFS = "miums_card_cleanup";
-    private static final String SERVICE_ID = "536879184";
     private static final String SUBSCRIBER = "com.heytap.health";
     private static final String SERVER = "provider";
     private static final String LOCAL = "local";
 
-    /** 实时通道只在本进程有效；owner 不跨进程，也绝不写入持久化。 */
-    private static final Map<String, Endpoint> LIVE = new LinkedHashMap<>();
+    // 一个卡位一个执行端，静态登记完成后只读。工作线程、宿主会话及令牌回报队列共用。
+    private static final Map<ServiceSlot, NativeSeedlingClient> CLIENTS = new LinkedHashMap<>();
+    static {
+        for (ServiceSlot slot : SeedlingBusinesses.slots()) CLIENTS.put(slot, new NativeSeedlingClient(slot));
+    }
     /** 销毁时若 Provider 不可达，保留令牌等待恢复后补报撤销。 */
     private static final List<String> PENDING_UNSUBSCRIBE = new ArrayList<>();
     /** 接收确认可能在健康原生回调线程触发，只入队，由工作线程向 UMS 回报。 */
@@ -65,26 +65,51 @@ public final class NativeSeedlingClient {
                     return t;
                 }
             });
-    private static final AtomicBoolean QUEUED = new AtomicBoolean();
+    private static final Object SCHEDULE_LOCK = new Object();
+    private static ScheduledFuture<?> queued;
+    private static long queuedAt;
     private static volatile ClassLoader sAppCl;
     private static volatile boolean sInstalled, channelHook, ackHook;
-    private static volatile String fingerprint;
-    private static volatile Snapshot local;
-    private static volatile long lastSave;
-    private static volatile boolean pendingWrite, pendingClear;
     private static volatile long lastProviderFailureLog;
-    private static volatile boolean providerDown;
     private static boolean connected;
-    private static volatile boolean umsReconnectNeeded;
-    /** 已确认清空的旧通道若仍在 LIVE 中，下一次拿到 Provider 状态时改绑到新实例。 */
-    private static volatile boolean rebindEndpointsToActive;
-    private static volatile int pendingStaleCleanupCardId = -1;
-    private static long lastRefresh;
 
-    private NativeSeedlingClient() {
+    private final ServiceSlot slot;
+    /** 实时通道只在本进程有效，owner 不跨进程，也不写入持久化。 */
+    private final Map<String, Endpoint> live = new LinkedHashMap<>();
+    private String fingerprint;
+    private volatile Snapshot local;
+    private long lastSave;
+    private volatile boolean pendingWrite, pendingClear;
+    // 同一 Provider 的某个请求失败，不代表其他卡位也丢失了确认或需要重投。
+    private volatile boolean providerDown;
+    private volatile boolean umsReconnectNeeded;
+    private volatile boolean rebindEndpointsToActive;
+    private int pendingStaleCleanupCardId = -1;
+    private long lastRefresh;
+
+    private NativeSeedlingClient(ServiceSlot slot) {
+        this.slot = slot;
+    }
+
+    static NativeSeedlingClient forSlot(String serviceId, int index) {
+        return CLIENTS.get(SeedlingBusinesses.slot(serviceId, index));
+    }
+
+    private static final class Callback {
+        final String id;
+        final String serviceId;
+
+        final SeedlingCardInfo card;
+
+        Callback(String id, String serviceId, SeedlingCardInfo card) {
+            this.id = id;
+            this.serviceId = serviceId;
+            this.card = card;
+        }
     }
 
     private static final class Endpoint {
+        final String serviceId;
         final String callbackId;
         final Object owner;
         final String nonce;
@@ -100,7 +125,8 @@ public final class NativeSeedlingClient {
         long localNextAttemptElapsed;
         int localAttempts;
 
-        Endpoint(String callbackId, Object owner, String nonce, String targetInstanceId) {
+        Endpoint(String serviceId, String callbackId, Object owner, String nonce, String targetInstanceId) {
+            this.serviceId = serviceId;
             this.callbackId = callbackId;
             this.owner = owner;
             this.nonce = nonce;
@@ -126,7 +152,6 @@ public final class NativeSeedlingClient {
         }
         sInstalled = true;
         sAppCl = appCl;
-        NavigationTransport.install(appCl, xp);
 
         int installed = 0;
         try {
@@ -142,11 +167,11 @@ public final class NativeSeedlingClient {
                         Object result = chain.proceed();
                         try {
                             Object cvi = chain.getArg(1);
-                            String callbackId = callback(cvi);
-                            if (callbackId == null) return result;
-                            Snapshot state = readState(currentApplication());
-                            if (!matches(cvi, state)) return result;
-                            channelReady(callbackId, cvi, state);
+                            Callback callback = callback(cvi);
+                            if (callback == null) return result;
+                            Snapshot state = findSnapshot(callback.serviceId, callback.card);
+                            if (state == null) return result;
+                            CLIENTS.get(state.slot).channelReady(callback.id, cvi, state);
                             Diag.record("native_seedling", "channel_ready");
                         } catch (Throwable t) {
                             log("channel parse failed " + t);
@@ -163,7 +188,7 @@ public final class NativeSeedlingClient {
         log("channel hook=" + channelHook);
         WORKER.scheduleWithFixedDelay(new Runnable() {
             @Override public void run() {
-                if (hasOpenEndpoints() || pendingClear || pendingWrite || local != null) pump();
+                pump();
             }
         }, 2, 2, TimeUnit.SECONDS);
         installed += hookInitialData(appCl, xp);
@@ -194,12 +219,12 @@ public final class NativeSeedlingClient {
                         String innerUiData = null;
                         try {
                             Object cardInfo = cardViewInfoField.get(chain.getThisObject());
-                            if (callback(cardInfo) != null) {
+                            Callback callback = callback(cardInfo);
+                            if (callback != null) {
                                 Method setUiData = cardInfo.getClass()
                                         .getMethod("setCardUiData", String.class);
-                                Context context = currentApplication();
-                                Snapshot state = readState(context);
-                                String uiData = matches(cardInfo, state) ? state.uiData : null;
+                                Snapshot state = findSnapshot(callback.serviceId, callback.card);
+                                String uiData = state == null ? null : state.uiData;
                                 if (uiData != null && !uiData.isEmpty()) {
                                     JSONObject root = new JSONObject(uiData);
                                     JSONObject inner = root.optJSONObject("ui_data");
@@ -252,45 +277,51 @@ public final class NativeSeedlingClient {
         }
     }
 
-    private static String callback(Object info) {
+    private static Callback callback(Object info) {
         if (info == null) return null;
         int type = callInt(info, "getType");
         int card = callInt(info, "getCardId");
         int host = callInt(info, "getHostId");
         if (type <= 0 || card < 0 || host < 0) return null;
-        try {
-            Object sid = info.getClass().getMethod("getServiceId").invoke(info);
-            if (sid != null && !sid.toString().isEmpty()) {
-                if (!SERVICE_ID.equals(sid.toString())) return null;
-            } else if (type != 536879184) return null;
-        } catch (Exception e) {
-            if (type != 536879184) return null;
-        }
-        return "card:" + type + "&" + card + "&" + host;
+        SeedlingCardInfo infoKey = SeedlingCardInfo.read(info);
+        UmsBusiness business = SeedlingBusinesses.forCard(infoKey.serviceId, type);
+        if (business == null) return null;
+        return new Callback("card:" + type + "&" + card + "&" + host, business.serviceId(), infoKey);
     }
 
-    private static boolean matches(Object info, Snapshot state) {
-        if (state == null || !state.active) return false;
-        try {
-            Object id = info.getClass().getMethod("getServiceInstanceId").invoke(info);
-            if (id != null && !id.toString().isEmpty()) return ("nav-" + state.instance).equals(id.toString());
-            Object timestamp = info.getClass().getMethod("getTimestamp").invoke(info);
-            return !(timestamp instanceof Number) || ((Number) timestamp).longValue() <= 0
-                    || ((Number) timestamp).longValue() == state.instance;
-        } catch (Exception ignored) {
-            return false;
+    /** 实例号优先，插件只有时间戳时必须唯一匹配，不在两个业务间猜测。 */
+    private static Snapshot findSnapshot(String serviceId, SeedlingCardInfo card) {
+        if (SeedlingBusinesses.forService(serviceId) == null) return null;
+        Context context = currentApplication();
+        Snapshot found = null;
+        for (NativeSeedlingClient client : CLIENTS.values()) {
+            if (!client.slot.serviceId.equals(serviceId)) continue;
+            Snapshot state = client.readState(context);
+            if (state == null || !state.valid()
+                    || !client.slot.matches(card.instanceId, card.timestamp, state.instance)) continue;
+            if (found != null) return null;
+            found = state;
         }
+        return found;
     }
 
-    private static void channelReady(String callbackId, Object owner, Snapshot state) {
+    static boolean useLite(SeedlingCardInfo card) {
+        Snapshot state = findSnapshot(card.serviceId, card);
+        if (state == null) return false;
+        UmsBusiness business = state.slot.business;
+        return business.upk(business.accept(state.uiData).variant).lite;
+    }
+
+    private void channelReady(String callbackId, Object owner, Snapshot state) {
         Endpoint endpoint;
         String retired = null;
-        String targetInstanceId = "nav-" + state.instance;
-        synchronized (LIVE) {
-            Endpoint previous = LIVE.get(callbackId);
+        String targetInstanceId = state.instanceId();
+        synchronized (live) {
+            Endpoint previous = live.get(callbackId);
             if (previous != null) {
                 synchronized (previous) {
                     boolean reusable = previous.owner == owner && !previous.closed
+                            && state.serviceId.equals(previous.serviceId)
                             && targetInstanceId.equals(previous.targetInstanceId);
                     if (reusable) {
                         schedule(0);
@@ -303,9 +334,9 @@ public final class NativeSeedlingClient {
                     }
                 }
             }
-            endpoint = new Endpoint(callbackId, owner, sessionId() + "-" + NONCE.incrementAndGet(),
-                    targetInstanceId);
-            LIVE.put(callbackId, endpoint);
+            endpoint = new Endpoint(state.serviceId, callbackId, owner,
+                    sessionId() + "-" + NONCE.incrementAndGet(), targetInstanceId);
+            live.put(callbackId, endpoint);
         }
         if (retired != null) {
             discardPendingAck(retired);
@@ -313,8 +344,8 @@ public final class NativeSeedlingClient {
         }
         log("channel ready " + callbackId);
         int cardId = callbackCardId(callbackId);
-        if (cardId >= 0) {
-            synchronized (NativeSeedlingClient.class) {
+        if (slot.business == NavigationBusiness.INSTANCE && cardId >= 0) {
+            synchronized (this) {
                 if (cardId > pendingStaleCleanupCardId) pendingStaleCleanupCardId = cardId;
             }
         }
@@ -397,7 +428,9 @@ public final class NativeSeedlingClient {
                 @Override protected Object before(XposedInterface.Chain c) {
                     try {
                         Object owner = info.get(c.getThisObject());
-                        channelDestroyed(callback(owner), owner);
+                        Callback callback = callback(owner);
+                        NativeSeedlingClient client = ownerClient(callback, owner);
+                        if (client != null) client.channelDestroyed(callback.id, owner);
                     } catch (Exception ignored) {}
                     return PROCEED;
                 }
@@ -409,11 +442,12 @@ public final class NativeSeedlingClient {
                     @Override protected Object after(XposedInterface.Chain chain, Object result) {
                         try {
                             Object owner = info.get(chain.getArg(1));
-                            String id = callback(owner);
+                            Callback callback = callback(owner);
                             Object ui = chain.getArg(0);
-                            if (id != null && ui != null) {
+                            NativeSeedlingClient client = ownerClient(callback, owner);
+                            if (client != null && ui != null) {
                                 byte[] data = (byte[]) ui.getClass().getMethod("getData").invoke(ui);
-                                if (data != null) handleAck(id, owner, data);
+                                if (data != null) client.handleAck(callback.id, owner, data);
                             }
                         } catch (Exception ignored) {}
                         return result;
@@ -427,10 +461,22 @@ public final class NativeSeedlingClient {
         return 0;
     }
 
-    private static void handleAck(String callbackId, Object owner, byte[] payload) {
+    private static NativeSeedlingClient ownerClient(Callback callback, Object owner) {
+        if (callback == null) return null;
+        for (NativeSeedlingClient client : CLIENTS.values()) {
+            if (!client.slot.serviceId.equals(callback.serviceId)) continue;
+            synchronized (client.live) {
+                Endpoint endpoint = client.live.get(callback.id);
+                if (endpoint != null && endpoint.owner == owner) return client;
+            }
+        }
+        return null;
+    }
+
+    private void handleAck(String callbackId, Object owner, byte[] payload) {
         Endpoint endpoint;
-        synchronized (LIVE) {
-            endpoint = LIVE.get(callbackId);
+        synchronized (live) {
+            endpoint = live.get(callbackId);
         }
         if (endpoint == null || endpoint.owner != owner) return;
         String digest = UmsSubscriptionLedger.digest(
@@ -458,13 +504,13 @@ public final class NativeSeedlingClient {
         schedule(0);
     }
 
-    private static void channelDestroyed(String callbackId, Object owner) {
+    private void channelDestroyed(String callbackId, Object owner) {
         if (callbackId == null) return;
         String token = null;
-        synchronized (LIVE) {
-            Endpoint endpoint = LIVE.get(callbackId);
+        synchronized (live) {
+            Endpoint endpoint = live.get(callbackId);
             if (endpoint == null || endpoint.owner != owner) return;
-            LIVE.remove(callbackId);
+            live.remove(callbackId);
             synchronized (endpoint) {
                 endpoint.closed = true;
                 token = endpoint.token;
@@ -479,27 +525,27 @@ public final class NativeSeedlingClient {
         log("channel destroyed " + callbackId);
     }
 
-    public static synchronized boolean publishNavigation(AmapFluidBridge.NavigationText nav,
-            int meters, int seconds, int progress, int mode, boolean ended, JSONObject details,
-            byte[] arrow, String stages, int index, String source) {
-        if (!channelHook || nav == null) return false;
+    /** 每个卡位独立去重和续期，不共享本地镜像、延迟清空或重绑标记。 */
+    synchronized boolean publish(String uiData, String frameFingerprint, String description) {
+        if (!channelHook || uiData == null || uiData.isEmpty() || frameFingerprint == null) return false;
         try {
             long now = System.currentTimeMillis();
-            NavigationData data = new NavigationData(nav.title, nav.detail, meters, seconds,
-                    progress, mode, ended, details, arrow, stages, index, source, now);
-            boolean same = data.fingerprint.equals(fingerprint) && local != null && local.valid();
-            if (same && now - lastSave < 30000 && !pendingWrite) return true;
-            String json = same ? local.uiData : data.json;
-            long deadline = now + (ended ? 3000L : 120000L);
-            boolean recovering = providerDown || pendingWrite;
+            boolean continuing = local != null && local.valid();
+            boolean same = continuing && frameFingerprint.equals(fingerprint);
+            if (same && now - lastSave < 30000L && !pendingWrite) return true;
+            String json = same ? local.uiData : uiData;
+            UmsBusiness.Frame frame = slot.business.accept(json);
+            if (frame.ttlMs <= 0L) return false;
+            long deadline = now + Math.min(frame.ttlMs, slot.business.maxTtlMs());
+            boolean recovering = pendingWrite;
             // 未送达的清空必须先由 pump 完成，不能在 Provider 仍保留旧实例时直接覆盖。
             Snapshot state = pendingClear ? null : writeProvider(json, deadline);
             if (state == null) {
                 // Provider 被冻结时先保存到健康进程本地。已有订阅立即用镜像更新；
                 // 首次建卡仍等待 Provider 解冻后写回并触发决策。
-                boolean continuing = local != null && local.valid();
-                state = new Snapshot(json, continuing ? local.generation + 1 : 1L,
-                        continuing ? local.instance : now, deadline, LOCAL);
+                long instance = continuing ? slot.localInstance(local.instance, local.uiData, frame, now) : now;
+                state = new Snapshot(slot, json, continuing ? local.generation + 1 : 1L,
+                        instance, deadline, LOCAL, null);
                 pendingWrite = true;
                 providerDown = true;
             } else {
@@ -509,9 +555,8 @@ public final class NativeSeedlingClient {
             }
             remember(state);
             lastSave = now;
-            fingerprint = data.fingerprint;
-            if (!same) log("snapshot mode=" + mode + " source=" + source + " end=" + ended
-                    + " generation=" + state.generation + " provider=" + !pendingWrite);
+            fingerprint = frameFingerprint;
+            if (!same) log(description + " generation=" + state.generation + " provider=" + !pendingWrite);
             schedule(0);
             return true;
         } catch (Throwable t) {
@@ -520,36 +565,32 @@ public final class NativeSeedlingClient {
         }
     }
 
-    public static synchronized void clear() {
-        NavigationTransport.resetFeedback();
+    synchronized void clear() {
         pendingWrite = false;
         fingerprint = null;
         remember(null);
-        resetLocalFallback(endpoints());
-        synchronized (PENDING_ACK) {
-            PENDING_ACK.clear();
+        List<Endpoint> current = endpoints();
+        resetLocalFallback(current);
+        for (Endpoint endpoint : current) {
+            synchronized (endpoint) {
+                if (endpoint.token != null) discardPendingAck(endpoint.token);
+            }
         }
-        Bundle result = call("miumsClear", null);
+        Bundle result = stateCall("miumsClear");
         pendingClear = result == null;
         providerDown = pendingClear;
         if (!pendingClear) prepareEndpointsForRebind();
         log("cleared pending=" + pendingClear);
     }
 
-    /** 插件创建卡视图时读取当前实例类型；只有活动公共交通快照选择 Lite。 */
-    public static boolean activeTransitSnapshot() {
-        Bundle state = call("miumsGetState", null);
-        if (state == null || !state.getBoolean("active")) return false;
-        try {
-            String data = state.getString("uiData");
-            return data != null && new JSONObject(data).getJSONObject("ui_data").optInt("mode", 0) == 103;
-        } catch (Exception ignored) {
-            return false;
+    private Bundle stateCall(String method) {
+        Bundle extras = null;
+        if (!slot.isLegacy()) {
+            extras = new Bundle();
+            extras.putString("serviceId", slot.serviceId);
+            extras.putInt("slot", slot.index);
         }
-    }
-
-    private static Bundle call(String method, String arg) {
-        return call(method, arg, null);
+        return call(method, null, extras);
     }
 
     private static Bundle call(String method, String arg, Bundle extras) {
@@ -566,75 +607,84 @@ public final class NativeSeedlingClient {
         return null;
     }
 
-    private static Snapshot writeProvider(String data, long deadline) throws Exception {
-        String arg = new JSONObject().put("active", true).put("deadline", deadline)
-                .put("uiData", data).toString();
-        Bundle b = call("miumsSetState", arg);
-        return b != null && b.getBoolean("result", false) && b.getBoolean("active", false)
-                ? new Snapshot(b) : null;
+    private Snapshot writeProvider(String data, long deadline) throws Exception {
+        JSONObject input = new JSONObject().put("active", true).put("deadline", deadline).put("uiData", data);
+        if (!slot.isLegacy()) input.put("serviceId", slot.serviceId).put("slot", slot.index);
+        Bundle b = call("miumsSetState", input.toString(), null);
+        if (b == null) return null;
+        Snapshot result = providerSnapshot(b);
+        if (result == null) throw new IllegalArgumentException("snapshot rejected");
+        return result;
+    }
+
+    private Snapshot providerSnapshot(Bundle b) {
+        if (!b.getBoolean("result") || !b.getBoolean("active")) return null;
+        String serviceId = SeedlingBusinesses.optionalServiceId(b.get("serviceId"));
+        if (SeedlingBusinesses.slot(serviceId, b.get("slot")) != slot) {
+            log("unknown service " + serviceId);
+            return null;
+        }
+        Snapshot state = new Snapshot(slot, b.getString("uiData"), b.getLong("generation"),
+                b.getLong("decisionTime"), b.getLong("deadline"), SERVER, b.getString("digest", ""));
+        return state.valid() ? state : null;
     }
 
     private static final class Snapshot {
-        final boolean active;
+        final ServiceSlot slot;
+        final String serviceId;
         final String uiData, source, digest;
         final long generation, instance, deadline;
 
-        Snapshot(Bundle b) {
-            this(b.getString("uiData"), b.getLong("generation"), b.getLong("decisionTime"),
-                    b.getLong("deadline"), "provider", b.getString("digest", ""));
-        }
-
-        Snapshot(String data, long generation, long instance, long deadline, String source) {
-            this(data, generation, instance, deadline, source, UmsSubscriptionLedger.digest(data));
-        }
-
-        Snapshot(String data, long generation, long instance, long deadline, String source,
+        Snapshot(ServiceSlot slot, String data, long generation, long instance, long deadline, String source,
                  String digest) {
+            this.slot = slot;
+            this.serviceId = slot.serviceId;
             this.uiData = data;
             this.generation = generation;
             this.instance = instance;
             this.deadline = deadline;
             this.source = source;
-            this.active = valid();
-            this.digest = digest == null || digest.isEmpty()
-                    ? UmsSubscriptionLedger.digest(data) : digest;
+            this.digest = digest == null || digest.isEmpty() ? UmsSubscriptionLedger.digest(data) : digest;
+        }
+
+        String instanceId() {
+            return slot.instanceId(instance);
         }
 
         boolean valid() {
-            long ttl = deadline - System.currentTimeMillis();
-            return ttl > 0 && ttl <= 125000 && instance > 0 && uiData != null && !uiData.isEmpty();
+            return instance > 0 && uiData != null && !uiData.isEmpty()
+                    && slot.validDeadline(deadline, System.currentTimeMillis());
         }
     }
 
-    private static void remember(Snapshot state) {
+    private void remember(Snapshot state) {
         local = state;
         Context context = currentApplication();
         if (context == null) return;
-        SharedPreferences.Editor e = context.getSharedPreferences(LOCAL_PREFS, 0).edit().clear();
+        SharedPreferences.Editor e = context.getSharedPreferences(slot.localPrefs(), 0).edit().clear();
         if (state != null) e.putString("uiData", state.uiData).putLong("generation", state.generation)
                 .putLong("instance", state.instance).putLong("deadline", state.deadline)
                 .putString("digest", state.digest);
         e.apply();
     }
 
-    // 只有 Provider 无法访问时才读本地镜像。明确的 inactive 必须覆盖旧镜像。
-    private static Snapshot readState(Context context) {
+    // 只有 Provider 无法访问时才读本卡位的镜像。明确的 inactive 必须覆盖旧镜像。
+    private Snapshot readState(Context context) {
         Snapshot state = local;
         if (!pendingWrite && !pendingClear) {
-            Bundle b = call("miumsGetState", null);
+            Bundle b = stateCall("miumsGetState");
             if (b != null) {
                 providerDown = false;
-                return new Snapshot(b);
+                return providerSnapshot(b);
             }
             providerDown = true;
         }
         if (state == null && context != null && !pendingClear) {
-            SharedPreferences p = context.getSharedPreferences(LOCAL_PREFS, 0);
-            state = new Snapshot(p.getString("uiData", null), p.getLong("generation", 0),
-                    p.getLong("instance", 0), p.getLong("deadline", 0), LOCAL,
-                    p.getString("digest", ""));
+            SharedPreferences p = context.getSharedPreferences(slot.localPrefs(), 0);
+            state = new Snapshot(slot, p.getString("uiData", null), p.getLong("generation", 0),
+                    p.getLong("instance", 0), p.getLong("deadline", 0), LOCAL, p.getString("digest", ""));
         }
-        return state != null && state.valid() ? state : new Snapshot(null, 0, 0, 0, "none");
+        return state != null && state.valid() ? state : null;
     }
 
     private static String sessionId() {
@@ -660,15 +710,15 @@ public final class NativeSeedlingClient {
         return extras;
     }
 
-    private static List<Endpoint> endpoints() {
-        synchronized (LIVE) {
-            return new ArrayList<>(LIVE.values());
+    private List<Endpoint> endpoints() {
+        synchronized (live) {
+            return new ArrayList<>(live.values());
         }
     }
 
-    private static boolean hasOpenEndpoints() {
-        synchronized (LIVE) {
-            for (Endpoint endpoint : LIVE.values()) {
+    private boolean hasOpenEndpoints() {
+        synchronized (live) {
+            for (Endpoint endpoint : live.values()) {
                 synchronized (endpoint) {
                     if (!endpoint.closed) return true;
                 }
@@ -701,18 +751,15 @@ public final class NativeSeedlingClient {
         }
     }
 
+    // 每轮每个令牌至多尝试一次。某个回报暂时失败时，其他卡位仍能完成确认和撤销。
     private static void flushUnsubscribes() {
-        while (true) {
-            String token;
-            synchronized (PENDING_UNSUBSCRIBE) {
-                token = PENDING_UNSUBSCRIBE.isEmpty() ? null : PENDING_UNSUBSCRIBE.get(0);
-            }
-            if (token == null) return;
-            Bundle response = call("miumsUnsubscribe", null, subscriptionExtras(token));
-            if (response == null) {
-                providerDown = true;
-                return;
-            }
+        List<String> pending;
+        synchronized (PENDING_UNSUBSCRIBE) {
+            if (PENDING_UNSUBSCRIBE.isEmpty()) return;
+            pending = new ArrayList<>(PENDING_UNSUBSCRIBE);
+        }
+        for (String token : pending) {
+            if (call("miumsUnsubscribe", null, subscriptionExtras(token)) == null) continue;
             synchronized (PENDING_UNSUBSCRIBE) {
                 PENDING_UNSUBSCRIBE.remove(token);
             }
@@ -720,27 +767,23 @@ public final class NativeSeedlingClient {
     }
 
     private static void flushAcks() {
-        while (true) {
-            AckReport report;
-            synchronized (PENDING_ACK) {
-                report = PENDING_ACK.isEmpty() ? null : PENDING_ACK.get(0);
-            }
-            if (report == null) return;
+        List<AckReport> pending;
+        synchronized (PENDING_ACK) {
+            if (PENDING_ACK.isEmpty()) return;
+            pending = new ArrayList<>(PENDING_ACK);
+        }
+        for (AckReport report : pending) {
             Bundle extras = subscriptionExtras(report.token);
             extras.putLong("generation", report.generation);
             extras.putString("digest", report.digest);
-            Bundle response = call("miumsAck", null, extras);
-            if (response == null) {
-                providerDown = true;
-                return;
-            }
+            if (call("miumsAck", null, extras) == null) continue;
             synchronized (PENDING_ACK) {
                 PENDING_ACK.remove(report);
             }
         }
     }
 
-    private static void register(Endpoint endpoint) {
+    private void register(Endpoint endpoint) {
         boolean eligible;
         synchronized (endpoint) {
             eligible = !endpoint.closed && endpoint.token == null;
@@ -749,7 +792,7 @@ public final class NativeSeedlingClient {
         Bundle extras = new Bundle();
         extras.putString("session", sessionId());
         extras.putString("subscriber", SUBSCRIBER);
-        extras.putString("serviceId", SERVICE_ID);
+        extras.putString("serviceId", endpoint.serviceId);
         extras.putString("serviceInstanceId", endpoint.targetInstanceId);
         extras.putString("channelId", endpoint.callbackId);
         extras.putString("nonce", endpoint.nonce);
@@ -773,7 +816,10 @@ public final class NativeSeedlingClient {
         String token = response.getString("token");
         if (token == null || token.isEmpty()) return;
         synchronized (endpoint) {
-            if (endpoint.closed) return;
+            if (endpoint.closed) {
+                queueUnsubscribe(token);
+                return;
+            }
             endpoint.token = token;
             endpoint.wasRegistered = true;
         }
@@ -794,9 +840,9 @@ public final class NativeSeedlingClient {
     }
 
     /** Provider 已清空时旧令牌全部失效，但原生通道可能仍活着并复用于下一轮导航。 */
-    private static void prepareEndpointsForRebind() {
-        synchronized (LIVE) {
-            for (Endpoint endpoint : LIVE.values()) {
+    private void prepareEndpointsForRebind() {
+        synchronized (live) {
+            for (Endpoint endpoint : live.values()) {
                 synchronized (endpoint) {
                     if (endpoint.closed) continue;
                     endpoint.token = null;
@@ -809,9 +855,9 @@ public final class NativeSeedlingClient {
         rebindEndpointsToActive = true;
     }
 
-    private static void closeEndpointsForInactiveState() {
-        synchronized (LIVE) {
-            for (Endpoint endpoint : LIVE.values()) {
+    private void closeEndpointsForInactiveState() {
+        synchronized (live) {
+            for (Endpoint endpoint : live.values()) {
                 synchronized (endpoint) {
                     endpoint.closed = true;
                     endpoint.token = null;
@@ -821,23 +867,45 @@ public final class NativeSeedlingClient {
                 }
             }
         }
-        synchronized (PENDING_UNSUBSCRIBE) {
-            PENDING_UNSUBSCRIBE.clear();
-        }
-        synchronized (PENDING_ACK) {
-            PENDING_ACK.clear();
-        }
         rebindEndpointsToActive = false;
     }
 
+    // 后到的首帧或结束帧可以抢先唤醒调度，不必等待其他卡位的退避计时。
     private static void schedule(long delay) {
-        if (!QUEUED.compareAndSet(false, true)) return;
-        WORKER.schedule(new Runnable() {
-            @Override public void run() {
-                QUEUED.set(false);
-                pump();
+        synchronized (SCHEDULE_LOCK) {
+            long due = SystemClock.elapsedRealtime() + Math.max(0L, delay);
+            if (queued != null && !queued.isDone()) {
+                if (queuedAt <= due) return;
+                queued.cancel(false);
             }
-        }, Math.max(0L, delay), TimeUnit.MILLISECONDS);
+            queuedAt = due;
+            queued = WORKER.schedule(new Runnable() {
+                @Override public void run() {
+                    synchronized (SCHEDULE_LOCK) {
+                        if (queuedAt != due) return;
+                        queued = null;
+                    }
+                    pump();
+                }
+            }, Math.max(0L, delay), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static boolean hasWork() {
+        synchronized (PENDING_UNSUBSCRIBE) {
+            if (!PENDING_UNSUBSCRIBE.isEmpty()) return true;
+        }
+        synchronized (PENDING_ACK) {
+            if (!PENDING_ACK.isEmpty()) return true;
+        }
+        for (NativeSeedlingClient client : CLIENTS.values()) {
+            if (client.needsPump()) return true;
+        }
+        return false;
+    }
+
+    private boolean needsPump() {
+        return pendingClear || pendingWrite || local != null || hasOpenEndpoints();
     }
 
     private static int inject(Context context, String callbackId, String json) throws Exception {
@@ -851,251 +919,269 @@ public final class NativeSeedlingClient {
     }
 
     private static void pump() {
-        long scheduleDelay = Long.MAX_VALUE;
         try {
-            Context context = currentApplication();
-            if (context == null) return;
-            Snapshot state;
-            boolean providerWasDown = providerDown || pendingWrite;
-            synchronized (NativeSeedlingClient.class) {
-                if (pendingClear) {
-                    Bundle cleared = call("miumsClear", null);
-                    if (cleared == null) {
-                        providerDown = true;
-                    } else {
-                        pendingClear = false;
-                        providerDown = false;
-                        prepareEndpointsForRebind();
-                        log("deferred clear delivered");
-                    }
+            pumpAll();
+        } catch (Throwable t) {
+            // 不能让宿主的一次异常取消整个定时任务。
+            log("inject skipped " + t.getClass().getSimpleName());
+        }
+    }
+
+    private static void pumpAll() {
+        if (!hasWork()) return;
+        Context context = currentApplication();
+        if (context == null) return;
+        boolean online = dev.ohealth.bridge.Targets.isCurrentConnected();
+        boolean reconnected = online && !connected;
+        connected = online;
+        // 两个队列只持有全局唯一的令牌。最后一张卡撤销之后也要补报，不依赖某个卡位活跃。
+        flushUnsubscribes();
+        flushAcks();
+        for (NativeSeedlingClient client : CLIENTS.values()) {
+            if (!client.needsPump()) continue;
+            try {
+                client.pumpSlot(context, online, reconnected);
+            } catch (Throwable t) {
+                log("inject skipped " + t.getClass().getSimpleName());
+            }
+        }
+    }
+
+    private void pumpSlot(Context context, boolean online, boolean reconnected) throws Exception {
+        long scheduleDelay = Long.MAX_VALUE;
+        Snapshot state;
+        synchronized (this) {
+            if (pendingClear) {
+                Bundle cleared = stateCall("miumsClear");
+                if (cleared == null) {
+                    providerDown = true;
+                } else {
+                    pendingClear = false;
+                    providerDown = false;
+                    prepareEndpointsForRebind();
+                    log("deferred clear delivered");
                 }
-                if (!pendingClear && pendingWrite && local != null && local.valid()) {
-                    Snapshot back = writeProvider(local.uiData, local.deadline);
-                    if (back != null) {
-                        remember(back);
-                        pendingWrite = false;
-                        providerDown = false;
-                        umsReconnectNeeded = true;
-                        log("provider recovered generation=" + back.generation);
-                    } else {
-                        providerDown = true;
-                    }
-                }
-                state = readState(context);
-                if (!state.valid()) {
-                    // 清空尚未送达时保留实时通道，等新导航可继续复用同一原生回调。
-                    if (!pendingClear) {
-                        closeEndpointsForInactiveState();
-                        pendingWrite = false;
-                        if (local != null) remember(null);
-                        fingerprint = null;
-                    }
-                    return;
-                }
-                if (providerWasDown && !providerDown && !pendingWrite) {
+            }
+            if (!pendingClear && pendingWrite && local != null && local.valid()) {
+                Snapshot back = writeProvider(local.uiData, local.deadline);
+                if (back != null) {
+                    remember(back);
+                    pendingWrite = false;
+                    providerDown = false;
                     umsReconnectNeeded = true;
-                }
-                if (SERVER.equals(state.source) && (local == null
-                        || local.generation != state.generation
-                        || !state.digest.equals(local.digest)
-                        || local.deadline != state.deadline)) {
-                    // 健康进程重启后也从 Provider 恢复本地热快照，供暂时失联降级使用。
-                    remember(state);
+                    log("provider recovered generation=" + back.generation);
+                } else {
+                    providerDown = true;
                 }
             }
-
-            List<Endpoint> endpoints = endpoints();
-            if (rebindEndpointsToActive && SERVER.equals(state.source)
-                    && !pendingWrite && !pendingClear && !providerDown) {
-                String targetInstanceId = "nav-" + state.instance;
-                for (Endpoint endpoint : endpoints) {
-                    synchronized (endpoint) {
-                        if (endpoint.closed) continue;
-                        endpoint.targetInstanceId = targetInstanceId;
-                        endpoint.token = null;
-                        endpoint.wasRegistered = false;
-                        endpoint.grantDigest = null;
-                        endpoint.grantSource = null;
-                    }
+            state = readState(context);
+            if (state == null || !state.valid()) {
+                // 清空尚未送达时保留实时通道，等新导航可继续复用同一原生回调。
+                if (!pendingClear) {
+                    closeEndpointsForInactiveState();
+                    pendingWrite = false;
+                    if (local != null) remember(null);
+                    fingerprint = null;
                 }
-                rebindEndpointsToActive = false;
-            }
-            long elapsed = SystemClock.elapsedRealtime();
-            boolean online = dev.ohealth.bridge.Targets.isCurrentConnected();
-            if (online && !connected) {
-                // Provider 失联时也要响应手表重连；先清本地降级确认，当前帧立即补发。
-                resetLocalFallback(endpoints);
-                umsReconnectNeeded = true;
-                log("watch online, local redelivery armed");
-            }
-            connected = online;
-            if (online) {
-                boolean ready = watchNotificationReady(sAppCl);
-                int keepCardId = -1;
-                synchronized (NativeSeedlingClient.class) {
-                    if (pendingStaleCleanupCardId >= 0 && ready) {
-                        keepCardId = pendingStaleCleanupCardId;
-                        pendingStaleCleanupCardId = -1;
-                    } else if (pendingStaleCleanupCardId >= 0) {
-                        keepCardId = 0;
-                    }
-                }
-                if (keepCardId > 0) {
-                    sweepStaleAmapCards(sAppCl, keepCardId);
-                } else if (keepCardId == 0) {
-                    schedule(500L);
-                }
-            }
-            if (pendingWrite || pendingClear || providerDown) {
-                long delay = deliverLocally(context, state, endpoints);
-                if (delay != Long.MAX_VALUE) schedule(delay);
                 return;
             }
-
-            flushUnsubscribes();
-            if (!providerDown) flushAcks();
-            if (providerDown) {
-                long delay = deliverLocally(context, state, endpoints);
-                if (delay != Long.MAX_VALUE) schedule(delay);
-                return;
+            if (SERVER.equals(state.source) && (local == null
+                    || local.instance != state.instance || local.generation != state.generation
+                    || !state.digest.equals(local.digest)
+                    || local.deadline != state.deadline)) {
+                // 健康进程重启后也从 Provider 恢复本地热快照，供暂时失联降级使用。
+                remember(state);
             }
-            boolean reregister = false;
+        }
+
+        List<Endpoint> endpoints = endpoints();
+        if (rebindEndpointsToActive && SERVER.equals(state.source)
+                && !pendingWrite && !pendingClear && !providerDown) {
+            String targetInstanceId = state.instanceId();
             for (Endpoint endpoint : endpoints) {
-                register(endpoint);
-                if (providerDown) break;
+                synchronized (endpoint) {
+                    if (endpoint.closed || !state.serviceId.equals(endpoint.serviceId)) continue;
+                    endpoint.targetInstanceId = targetInstanceId;
+                    endpoint.token = null;
+                    endpoint.wasRegistered = false;
+                    endpoint.grantDigest = null;
+                    endpoint.grantSource = null;
+                }
             }
-            if (providerDown) {
-                long delay = deliverLocally(context, state, endpoints);
-                if (delay != Long.MAX_VALUE) schedule(delay);
-                return;
+            rebindEndpointsToActive = false;
+        }
+        long elapsed = SystemClock.elapsedRealtime();
+        if (reconnected) {
+            // Provider 失联时也要响应手表重连；先清本地降级确认，当前帧立即补发。
+            resetLocalFallback(endpoints);
+            umsReconnectNeeded = true;
+            log("watch online, local redelivery armed");
+        }
+        if (online && slot.business == NavigationBusiness.INSTANCE) {
+            boolean ready = watchNotificationReady(sAppCl);
+            int keepCardId = -1;
+            synchronized (this) {
+                if (pendingStaleCleanupCardId >= 0 && ready) {
+                    keepCardId = pendingStaleCleanupCardId;
+                    pendingStaleCleanupCardId = -1;
+                } else if (pendingStaleCleanupCardId >= 0) {
+                    keepCardId = 0;
+                }
             }
+            if (keepCardId > 0) {
+                sweepStaleAmapCards(sAppCl, keepCardId);
+            } else if (keepCardId == 0) {
+                schedule(500L);
+            }
+        }
+        if (pendingWrite || pendingClear || providerDown) {
+            long delay = deliverLocally(context, state, endpoints);
+            if (delay != Long.MAX_VALUE) schedule(delay);
+            return;
+        }
 
-            if (online && umsReconnectNeeded) {
-                Bundle reconnect = call("miumsReconnect", null, subscriptionExtras(null));
+        boolean reregister = false;
+        for (Endpoint endpoint : endpoints) {
+            register(endpoint);
+            if (providerDown) break;
+        }
+        if (providerDown) {
+            long delay = deliverLocally(context, state, endpoints);
+            if (delay != Long.MAX_VALUE) schedule(delay);
+            return;
+        }
+
+        if (online && umsReconnectNeeded) {
+            int changed = 0;
+            for (Endpoint endpoint : endpoints) {
+                String token;
+                synchronized (endpoint) {
+                    token = endpoint.closed ? null : endpoint.token;
+                }
+                if (token == null) continue;
+                Bundle reconnect = call("miumsReconnect", null, subscriptionExtras(token));
                 if (reconnect == null) {
                     providerDown = true;
                     long delay = deliverLocally(context, state, endpoints);
                     if (delay != Long.MAX_VALUE) schedule(delay);
                     return;
                 }
-                umsReconnectNeeded = false;
-                resetLocalFallback(endpoints);
-                log("watch reconnect redelivery count=" + reconnect.getInt("count", 0));
+                changed += reconnect.getInt("count", 0);
             }
-            if (online && !anyRegisteredEndpoint(endpoints) && elapsed - lastRefresh >= 15000L
-                    && System.currentTimeMillis() - state.instance > 5000L) {
-                lastRefresh = elapsed;
-                Bundle refreshed = call("miumsRefresh", null);
-                if (refreshed == null) {
-                    providerDown = true;
-                    long delay = deliverLocally(context, state, endpoints);
-                    if (delay != Long.MAX_VALUE) schedule(delay);
-                    return;
-                }
-            }
-
-            for (Endpoint endpoint : endpoints) {
-                if (providerDown) break;
-                String token;
-                synchronized (endpoint) {
-                    if (endpoint.closed) continue;
-                    token = endpoint.token;
-                }
-                if (token == null) continue;
-                Bundle response = call("miumsPollDelivery", null, subscriptionExtras(token));
-                if (response == null) {
-                    providerDown = true;
-                    break;
-                }
-                String status = response.getString("status", UmsSubscriptionLedger.UNKNOWN);
-                if (UmsSubscriptionLedger.DELIVERY.equals(status)) {
-                    long generation = response.getLong("generation", Long.MIN_VALUE);
-                    String digest = response.getString("digest", "");
-                    int attempt = response.getInt("attempts", 0);
-                    String uiData = response.getString("uiData");
-                    boolean current;
-                    synchronized (endpoint) {
-                        current = !endpoint.closed && token.equals(endpoint.token)
-                                && uiData != null && !uiData.isEmpty();
-                        if (current) {
-                            endpoint.grantGeneration = generation;
-                            endpoint.grantDigest = digest;
-                            endpoint.grantSource = SERVER;
-                        }
-                    }
-                    if (!current) continue;
-                    int result = -3;
-                    try {
-                        result = inject(context, endpoint.callbackId, uiData);
-                    } catch (Throwable t) {
-                        log("inject failed " + endpoint.callbackId + " error="
-                                + t.getClass().getSimpleName());
-                    }
-                    Bundle outcome = subscriptionExtras(token);
-                    outcome.putLong("generation", generation);
-                    outcome.putString("digest", digest);
-                    outcome.putInt("result", result);
-                    outcome.putBoolean("ackCapable", ackHook);
-                    Bundle reported = call("miumsDeliveryResult", null, outcome);
-                    if (reported == null) providerDown = true;
-                    if (result == 0 && !ackHook && attempt > 1) {
-                        synchronized (endpoint) {
-                            if (digest.equals(endpoint.grantDigest)) {
-                                endpoint.localAckDigest = digest;
-                            }
-                        }
-                    }
-                    long retry = response.getLong("retryAfterMs", 0L);
-                    if (retry > 0L) scheduleDelay = Math.min(scheduleDelay, retry);
-                    log("inject " + endpoint.callbackId + " generation=" + generation
-                            + " attempt=" + attempt + " result=" + result + " governor=ums");
-                } else if (UmsSubscriptionLedger.WAIT.equals(status)) {
-                    long retry = response.getLong("retryAfterMs", 0L);
-                    if (retry > 0L) scheduleDelay = Math.min(scheduleDelay, retry);
-                } else if (UmsSubscriptionLedger.UNKNOWN.equals(status)) {
-                    synchronized (endpoint) {
-                        if (token.equals(endpoint.token)) endpoint.token = null;
-                    }
-                    reregister = true;
-                    log("subscription unknown, reregister " + endpoint.callbackId);
-                } else if (UmsSubscriptionLedger.CLOSED.equals(status)) {
-                    synchronized (endpoint) {
-                        endpoint.closed = true;
-                        endpoint.token = null;
-                    }
-                    log("subscription closed " + endpoint.callbackId);
-                } else if (UmsSubscriptionLedger.EXHAUSTED.equals(status)) {
-                    log("subscription delivery exhausted " + endpoint.callbackId);
-                }
-            }
-
-            if (reregister) scheduleDelay = 0L;
-
-            if (providerDown || pendingWrite) {
-                long delay = deliverLocally(context, state, endpoints);
-                scheduleDelay = Math.min(scheduleDelay, delay);
-            }
-            if (scheduleDelay != Long.MAX_VALUE) schedule(scheduleDelay);
-        } catch (Throwable t) {
-            log("inject skipped " + t.getClass().getSimpleName());
+            umsReconnectNeeded = false;
+            resetLocalFallback(endpoints);
+            log("watch reconnect redelivery count=" + changed);
         }
+        if (online && !anyRegisteredEndpoint(endpoints) && elapsed - lastRefresh >= 15000L
+                && System.currentTimeMillis() - state.instance > 5000L) {
+            lastRefresh = elapsed;
+            Bundle refreshed = stateCall("miumsRefresh");
+            if (refreshed == null) {
+                providerDown = true;
+                long delay = deliverLocally(context, state, endpoints);
+                if (delay != Long.MAX_VALUE) schedule(delay);
+                return;
+            }
+        }
+
+        for (Endpoint endpoint : endpoints) {
+            if (providerDown) break;
+            String token;
+            synchronized (endpoint) {
+                if (endpoint.closed) continue;
+                token = endpoint.token;
+            }
+            if (token == null) continue;
+            Bundle response = call("miumsPollDelivery", null, subscriptionExtras(token));
+            if (response == null) {
+                providerDown = true;
+                break;
+            }
+            String status = response.getString("status", UmsSubscriptionLedger.UNKNOWN);
+            if (UmsSubscriptionLedger.DELIVERY.equals(status)) {
+                long generation = response.getLong("generation", Long.MIN_VALUE);
+                String digest = response.getString("digest", "");
+                int attempt = response.getInt("attempts", 0);
+                String uiData = response.getString("uiData");
+                boolean current;
+                synchronized (endpoint) {
+                    current = !endpoint.closed && token.equals(endpoint.token)
+                            && endpoint.serviceId.equals(response.getString("serviceId"))
+                            && endpoint.targetInstanceId.equals(response.getString("serviceInstanceId"))
+                            && uiData != null && !uiData.isEmpty();
+                    if (current) {
+                        endpoint.grantGeneration = generation;
+                        endpoint.grantDigest = digest;
+                        endpoint.grantSource = SERVER;
+                    }
+                }
+                if (!current) continue;
+                int result = -3;
+                try {
+                    result = inject(context, endpoint.callbackId, uiData);
+                } catch (Throwable t) {
+                    log("inject failed " + endpoint.callbackId + " error="
+                            + t.getClass().getSimpleName());
+                }
+                Bundle outcome = subscriptionExtras(token);
+                outcome.putLong("generation", generation);
+                outcome.putString("digest", digest);
+                outcome.putInt("result", result);
+                outcome.putBoolean("ackCapable", ackHook);
+                Bundle reported = call("miumsDeliveryResult", null, outcome);
+                if (reported == null) providerDown = true;
+                if (result == 0 && !ackHook && attempt > 1) {
+                    synchronized (endpoint) {
+                        if (digest.equals(endpoint.grantDigest)) {
+                            endpoint.localAckDigest = digest;
+                        }
+                    }
+                }
+                long retry = response.getLong("retryAfterMs", 0L);
+                if (retry > 0L) scheduleDelay = Math.min(scheduleDelay, retry);
+                log("inject " + endpoint.callbackId + " generation=" + generation
+                        + " attempt=" + attempt + " result=" + result + " governor=ums");
+            } else if (UmsSubscriptionLedger.WAIT.equals(status)) {
+                long retry = response.getLong("retryAfterMs", 0L);
+                if (retry > 0L) scheduleDelay = Math.min(scheduleDelay, retry);
+            } else if (UmsSubscriptionLedger.UNKNOWN.equals(status)) {
+                synchronized (endpoint) {
+                    if (token.equals(endpoint.token)) endpoint.token = null;
+                }
+                reregister = true;
+                log("subscription unknown, reregister " + endpoint.callbackId);
+            } else if (UmsSubscriptionLedger.CLOSED.equals(status)) {
+                synchronized (endpoint) {
+                    endpoint.closed = true;
+                    endpoint.token = null;
+                }
+                log("subscription closed " + endpoint.callbackId);
+            } else if (UmsSubscriptionLedger.EXHAUSTED.equals(status)) {
+                log("subscription delivery exhausted " + endpoint.callbackId);
+            }
+        }
+
+        if (reregister) scheduleDelay = 0L;
+
+        if (providerDown || pendingWrite) {
+            long delay = deliverLocally(context, state, endpoints);
+            scheduleDelay = Math.min(scheduleDelay, delay);
+        }
+        if (scheduleDelay != Long.MAX_VALUE) schedule(scheduleDelay);
     }
 
     /**
      * Provider 不可达时只服务已经登记过的实时通道，仍执行内容摘要匹配、确认和
      * 同样的退避上限。这里不创建新订阅；恢复后 UMS 账本重新成为唯一依据。
      */
-    private static long deliverLocally(Context context, Snapshot state, List<Endpoint> endpoints) {
+    private long deliverLocally(Context context, Snapshot state, List<Endpoint> endpoints) {
         long now = SystemClock.elapsedRealtime();
         long nearest = Long.MAX_VALUE;
         for (Endpoint endpoint : endpoints) {
-            boolean eligible;
             int attempt;
             synchronized (endpoint) {
-                eligible = endpoint.wasRegistered && !endpoint.closed;
-            }
-            if (!eligible) continue;
-            synchronized (endpoint) {
+                if (pendingClear || !endpoint.wasRegistered || endpoint.closed
+                        || !endpoint.targetInstanceId.equals(state.instanceId())) continue;
                 if (!state.digest.equals(endpoint.localDigest)) {
                     endpoint.localDigest = state.digest;
                     endpoint.localAttempts = 0;
@@ -1114,6 +1200,8 @@ public final class NativeSeedlingClient {
                 endpoint.grantGeneration = state.generation;
                 endpoint.grantDigest = state.digest;
                 endpoint.grantSource = LOCAL;
+                // 只有真的降级投递过才需与账本重同步。读失败本身不重置已确认的卡。
+                umsReconnectNeeded = true;
             }
             int result = -3;
             try {
@@ -1173,7 +1261,7 @@ public final class NativeSeedlingClient {
         }
     }
 
-    private static void log(String message) {
+    static void log(String message) {
         Xp.log(TAG, message);
     }
 }

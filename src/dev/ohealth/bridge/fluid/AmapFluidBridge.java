@@ -1,7 +1,7 @@
 package dev.ohealth.bridge.fluid;
 
 import android.app.Notification;
-import dev.ohealth.bridge.miums.NativeSeedlingClient;
+import dev.ohealth.bridge.miums.NavigationDelegate;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -369,7 +369,7 @@ public final class AmapFluidBridge {
                     mainHandler.removeCallbacks(nativeTimer);
                     nativeSession.reset();
                     nativeRound = 0L;
-                    NativeSeedlingClient.clear();
+                    NavigationDelegate.clear();
                     nativeTransitPrepared = true;
                 }
                 cancelPendingFocus();
@@ -414,7 +414,7 @@ public final class AmapFluidBridge {
                 cancelNativeRetry();
                 if (t != null) nativeTransitPrepared = false;
                 if (compatFallback && activeKey != null) withdrawNavigation(activeKey);
-                if (nativeRound != 0 && !compatFallback) NativeSeedlingClient.clear();
+                if (nativeRound != 0 && !compatFallback) NavigationDelegate.clear();
                 compatFallback = false;
                 nativeRound = t == null ? 0L : change.round;
                 if (t == null) return;
@@ -424,7 +424,7 @@ public final class AmapFluidBridge {
             if (!compatFallback) {
                 String source = change.fallback ? "focus" : t.details == null ? "wearable"
                         : t.details.optString("source", "wearable");
-                if (NativeSeedlingClient.publishNavigation(nav, t.meters, t.seconds, t.percent,
+                if (NavigationDelegate.publish(nav, t.meters, t.seconds, t.percent,
                         t.type, t.end, t.details, t.arrow, t.transitNodes, t.transitIndex, source)) {
                     boolean recovered = nativePending != null;
                     cancelNativeRetry();
@@ -443,7 +443,7 @@ public final class AmapFluidBridge {
                     return;
                 }
                 cancelNativeRetry();
-                NativeSeedlingClient.clear();
+                NavigationDelegate.clear();
                 compatFallback = true;
                 record("native_unavailable_compat after_retry");
                 Xp.log(TAG, "native_unavailable_compat after_retry");

@@ -117,6 +117,18 @@ final class UmsSubscriptionLedger {
         return revision;
     }
 
+    /** 只读查找令牌所属业务。租约检查和续期仍由 poll 负责。 */
+    synchronized String serviceIdOf(String token, String session) {
+        Record record = token == null ? null : records.get(token);
+        return record != null && record.session.equals(session) ? record.serviceId : null;
+    }
+
+    /** 租约、确认、重试仍只由原有状态机推进，路由查询不改变记录。 */
+    synchronized String instanceIdOf(String token, String session) {
+        Record record = token == null ? null : records.get(token);
+        return record != null && record.session.equals(session) ? record.serviceInstanceId : null;
+    }
+
     synchronized Record subscribe(String session, String subscriber, String serviceId,
                                   String serviceInstanceId, String channelId, String nonce,
                                   long now, long leaseMs) {
@@ -128,9 +140,9 @@ final class UmsSubscriptionLedger {
         while (iterator.hasNext()) {
             Record candidate = iterator.next();
             if (!candidate.session.equals(session) || !candidate.serviceId.equals(serviceId)
+                    || !serviceInstanceId.equals(candidate.serviceInstanceId)
                     || !candidate.channelId.equals(channelId)) continue;
-            if (candidate.nonce.equals(nonce)
-                    && candidate.serviceInstanceId.equals(serviceInstanceId)) {
+            if (candidate.nonce.equals(nonce)) {
                 existing = candidate;
                 break;
             }

@@ -239,6 +239,7 @@ public class HookEntry extends XposedModule {
                 Diag.record("native_seedling_enabled", String.valueOf(nativeSeedling));
                 if (nativeSeedling) {
                     dev.ohealth.bridge.miums.NativeSeedlingClient.install(cl, this);
+                    dev.ohealth.bridge.miums.NavigationDelegate.install(cl, this);
                     AmapFluidBridge.installNative(cl, this);
                 } else {
                     AmapFluidBridge.install(cl, this, Config.get().fluidSync);

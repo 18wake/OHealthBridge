@@ -27,6 +27,7 @@ public final class UmsSubscriptionLedgerTest {
     public static void main(String[] args) {
         digestAndBackoff();
         subscriptionIdentity();
+        serviceRouting();
         deliveryAckAndStaleResults();
         backoffAndExhaustion();
         fallbackConfirmation();
@@ -71,6 +72,29 @@ public final class UmsSubscriptionLedgerTest {
         check(ledger.snapshot().size() == 2);
         check(ledger.subscribe("", "health", SID, INST, "bad", "n", 0L, LEASE) == null);
         check(ledger.subscribe(SESSION, "health", SID, INST, "bad", "n", 0L, 0L) == null);
+    }
+
+    private static void serviceRouting() {
+        UmsSubscriptionLedger ledger = new UmsSubscriptionLedger();
+        UmsSubscriptionLedger.Record nav = subscribe(ledger, "card:a", "n1", 0L);
+        UmsSubscriptionLedger.Record other = ledger.subscribe(SESSION, "health", "999",
+                "other-1", "card:a", "n1", 0L, LEASE);
+        long revision = ledger.revision();
+        check(SID.equals(ledger.serviceIdOf(nav.token, SESSION)));
+        check("999".equals(ledger.serviceIdOf(other.token, SESSION)));
+        check(ledger.serviceIdOf(nav.token, "wrong") == null);
+        check(ledger.serviceIdOf(nav.token, null) == null);
+        check(ledger.serviceIdOf(null, SESSION) == null);
+        check(ledger.serviceIdOf("missing", SESSION) == null);
+        check(ledger.revision() == revision);
+        check(UmsSubscriptionLedger.DELIVERY.equals(poll(ledger, nav.token, 1L, "digest-a", 20L).status));
+        UmsSubscriptionLedger.Record untouched = ledger.snapshot().get(1);
+        check(untouched.token.equals(other.token) && untouched.generation == -1L && untouched.attempts == 0);
+        check(untouched.leaseUntil == other.leaseUntil && untouched.lastSeenAt == other.lastSeenAt);
+        check(ledger.unsubscribe(nav.token, SESSION) && ledger.serviceIdOf(nav.token, SESSION) == null);
+        check("999".equals(ledger.serviceIdOf(other.token, SESSION)));
+        check(UmsSubscriptionLedger.DELIVERY.equals(ledger.poll(other.token, SESSION, true,
+                ledger.serviceIdOf(other.token, SESSION), "other-1", 2L, "digest-b", 21L, LEASE).status));
     }
 
     private static void deliveryAckAndStaleResults() {

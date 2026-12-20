@@ -449,21 +449,18 @@ public final class VirtualUmsBootstrap {
             final Object lite = liteField.get(null);
             Method getter = type.getDeclaredMethod("u0");
             getter.setAccessible(true);
+            final Method intentGetter = SeedlingCardInfo.intentGetter(type);
             xp.hook(getter).intercept(new XposedInterface.Hooker() {
                 @Override
                 public Object intercept(XposedInterface.Chain chain) {
-                    boolean transit = NativeSeedlingClient.activeTransitSnapshot();
-                    if (!transit) return standard;
-                    String service = null;
                     try {
-                        Object intent = chain.getThisObject().getClass().getMethod("D0")
-                                .invoke(chain.getThisObject());
-                        service = String.valueOf(intent.getClass().getMethod("getServiceId")
-                                .invoke(intent));
-                    } catch (Throwable ignored) {}
-                    boolean useLite = service == null || "536879184".equals(service);
-                    log("per-card engine " + name + " service=" + service + " lite=" + useLite);
-                    return useLite ? lite : standard;
+                        SeedlingCardInfo card = SeedlingCardInfo.read(intentGetter.invoke(chain.getThisObject()));
+                        boolean useLite = NativeSeedlingClient.useLite(card);
+                        log("per-card engine " + name + " service=" + card.serviceId + " lite=" + useLite);
+                        return useLite ? lite : standard;
+                    } catch (Throwable ignored) {
+                        return standard;
+                    }
                 }
             });
             log("standard card engine hook=" + name);
@@ -581,7 +578,8 @@ public final class VirtualUmsBootstrap {
                 log("standard watch data: primaryInfo empty");
                 return;
             }
-            final String des = secondary.isEmpty() ? "高德导航中" : secondary;
+            boolean navigation = NavigationBusiness.isNavigationSource(root.optJSONObject("options"));
+            final String des = navigation && secondary.isEmpty() ? "高德导航中" : secondary;
             Object pantanal = null;
             for (Field field : targetCallback.getClass().getDeclaredFields()) {
                 if (field.getType().getName().equals("pantanal.app.bean.PantanalUIData")) {
@@ -604,7 +602,7 @@ public final class VirtualUmsBootstrap {
                 log("standard watch data: copy failed");
                 return;
             }
-            attachNavigationTree(updated, title, des, ui);
+            if (navigation) attachNavigationTree(updated, title, des, ui);
             Runnable task = new Runnable() {
                 @Override
                 public void run() {

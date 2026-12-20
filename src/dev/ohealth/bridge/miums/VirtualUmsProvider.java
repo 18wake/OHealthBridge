@@ -23,12 +23,15 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.ByteArrayInputStream;
 import java.security.MessageDigest;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /**
- * 虚拟 UMS Provider：只提供已经验证过的高德导航模板决策和 UPK 文件。
+ * 虚拟 UMS Provider 按登记的服务号管理决策、订阅及模板。
  *
  * <p>Provider 运行在模块自身进程，只有实验开关打开时才启用。健康仍通过标准
  * ContentResolver 查询决策、读取 UPK。Provider 持有业务实例和权威订阅账本；
@@ -46,17 +49,7 @@ public final class VirtualUmsProvider extends ContentProvider {
     private static final String AUTHORITY_SCENE = "com.oplus.pantanal.ums.scenedecision";
     private static final String AUTHORITY_STATS = "com.oplus.pantanal.ums.statictis";
 
-    private static final String NAV_SERVICE_ID = "536879184";
-    private static final long NAV_VERSION = 1000004L;
-    static final long TRANSIT_VERSION = 1000010L;
-    private static final String NAV_ACTION = "pantanal.intent.prompt.NAVIGATION_PROMPT_V6";
-    private static final String NAV_DOMAIN = "navigation";
-    private static final String NAV_UPK_ASSET = "miums/upk/536879184_standard_custom.upk";
-    private static final String NAV_UPK_FILE = "536879184_standard_custom.upk";
-    private static final String TRANSIT_UPK_ASSET = "miums/upk/536879184_transit_lite.upk";
-    private static final String TRANSIT_UPK_FILE = "536879184_transit_lite.upk";
     private static final String UPK_OVERRIDE_PREFS = "virtual_ums_upk_override";
-    private static final String UPK_OVERRIDE_FILE = "536879184_override.upk";
     private static final long SUBSCRIPTION_LEASE_MS = UmsSubscriptionLedger.DEFAULT_LEASE_MS;
 
     /** 来自交接包中真实 UMS 决策 Cursor 的完整列集合。 */
@@ -74,37 +67,60 @@ public final class VirtualUmsProvider extends ContentProvider {
             "isSupportMultiInstance", "platformVersion"
     };
 
-    private static volatile long sUpkVersion = NAV_VERSION;
-    private static volatile boolean sTransitMode;
-    private static final java.util.Map<String, String> UPK_HASHES = new java.util.HashMap<>();
+    private static final Map<String, String> UPK_HASHES = new ConcurrentHashMap<>();
+    // 锁序：STATE_LOCK 在外。持有账本锁或 SUBSCRIPTION_PERSIST_LOCK 时不得反向获取 STATE_LOCK。
     private static final Object STATE_LOCK = new Object();
-    private static boolean sActive;
-    private static String sUiData;
-    private static long sGeneration;
-    private static long sDecisionTime;
-    private static long sDeadline;
-    private static String sDigest;
+    private static final Map<ServiceSlot, ServiceState> STATES = new LinkedHashMap<>();
+    static {
+        for (ServiceSlot slot : SeedlingBusinesses.slots()) {
+            STATES.put(slot, new ServiceState(slot, STATES.get(SeedlingBusinesses.slot(slot.serviceId, 0))));
+        }
+    }
+
     private static final UmsSubscriptionLedger SUBSCRIPTIONS = new UmsSubscriptionLedger();
     private static final Object SUBSCRIPTION_PERSIST_LOCK = new Object();
     private static long sPersistedSubscriptionRevision = -1L;
-    private static final android.os.Handler TIMER = new android.os.Handler(android.os.Looper.getMainLooper());
-    private static final Runnable EXPIRE = new Runnable() {
-        @Override public void run() { expire(); }
+    // 用状态对象作为消息标记，续期和撤销只移除本卡位的计时消息。
+    private static final android.os.Handler TIMER = new android.os.Handler(android.os.Looper.getMainLooper()) {
+        @Override public void handleMessage(android.os.Message message) {
+            expire((ServiceState) message.obj);
+        }
     };
     private static Context sContext;
 
-    private static void expire() {
+    private static boolean expireLocked(ServiceState state, long now) {
+        if (sContext == null || !state.active) return false;
+        long delay = state.deadline - now;
+        TIMER.removeMessages(0, state);
+        if (state.slot.validDeadline(state.deadline, now)) {
+            TIMER.sendMessageDelayed(TIMER.obtainMessage(0, state), delay);
+            return false;
+        }
+        resetState(sContext, state);
+        return true;
+    }
+
+    private static void expire(ServiceState state) {
         synchronized (STATE_LOCK) {
-            if (sContext == null || !sActive) return;
-            long delay = sDeadline - System.currentTimeMillis();
-            TIMER.removeCallbacks(EXPIRE);
-            if (delay > 0 && delay <= 125000L) {
-                TIMER.postDelayed(EXPIRE, delay);
-                return;
-            }
-            resetState(sContext);
+            if (!expireLocked(state, System.currentTimeMillis())) return;
         }
         notifyDecision(sContext);
+    }
+
+    private static void expireAll() {
+        expireAll(false);
+    }
+
+    /** 查询和轮询只清理过期项，避免每张卡每次轮询都重排所有其他卡的定时消息。 */
+    private static void expireAll(boolean restoring) {
+        boolean changed = false;
+        synchronized (STATE_LOCK) {
+            long now = System.currentTimeMillis();
+            for (ServiceState state : STATES.values()) {
+                if (restoring || !state.slot.validDeadline(state.deadline, now)) changed |= expireLocked(state, now);
+            }
+        }
+        if (changed) notifyDecision(sContext);
     }
 
     private static void notifyDecision(Context context) {
@@ -137,7 +153,9 @@ public final class VirtualUmsProvider extends ContentProvider {
             context.getPackageManager().setComponentEnabledSetting(component, state,
                     PackageManager.DONT_KILL_APP);
             if (!enabled) {
-                resetState(context);
+                synchronized (STATE_LOCK) {
+                    for (ServiceState service : STATES.values()) resetState(context, service);
+                }
             }
             Log.i(TAG, "provider enabled=" + enabled);
         } catch (Throwable t) {
@@ -161,32 +179,35 @@ public final class VirtualUmsProvider extends ContentProvider {
 
     @Override
     public boolean onCreate() {
-        sContext = getContext();
-        loadState();
-        loadSubscriptions(sContext);
-        expire();
+        synchronized (STATE_LOCK) {
+            sContext = getContext();
+            loadState(sContext);
+            loadSubscriptions(sContext);
+        }
+        expireAll(true);
         Log.i(TAG, "provider created");
         return true;
     }
 
-    private void loadState() {
-        Context context = getContext();
-        if (context == null) {
-            return;
+    private static void loadState(Context context) {
+        if (context == null) return;
+        Map<String, ?> saved = context.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE).getAll();
+        SharedPreferences versions = context.getSharedPreferences(UPK_OVERRIDE_PREFS, Context.MODE_PRIVATE);
+        Map<String, ?> overrides = versions.getAll();
+        for (ServiceState state : STATES.values()) {
+            if (state.slot.index == 0 && state.restoreOverride(overrides)) {
+                SharedPreferences.Editor edit = versions.edit().remove("version");
+                if (state.overrideVersion != 0L) edit.putLong(state.versionKey, state.overrideVersion);
+                edit.commit();
+            }
+            try {
+                if (state.restore(saved)) persistState(context, state, true);
+            } catch (Exception | StackOverflowError e) {
+                state.reset();
+                Log.w(TAG, "state restore failed sid=" + state.business.serviceId(), e);
+            }
+            Log.i(TAG, "state restored active=" + state.active + " generation=" + state.generation);
         }
-        SharedPreferences prefs = context.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE);
-        sUpkVersion = context.getSharedPreferences(UPK_OVERRIDE_PREFS,
-                Context.MODE_PRIVATE).getLong("version", NAV_VERSION);
-        synchronized (STATE_LOCK) {
-            sActive = prefs.getBoolean("active", false);
-            sUiData = prefs.getString("uiData", null);
-            sTransitMode = isTransitUi(sUiData);
-            sGeneration = prefs.getLong("generation", 0L);
-            sDecisionTime = prefs.getLong("decisionTime", 0L);
-            sDeadline = prefs.getLong("deadline", 0L);
-            sDigest = sUiData == null ? null : UmsSubscriptionLedger.digest(sUiData);
-        }
-        Log.i(TAG, "state restored active=" + sActive + " generation=" + sGeneration);
     }
 
     /** 恢复 UMS 侧订阅账本；租约过期的通道不会再被投递。 */
@@ -228,11 +249,10 @@ public final class VirtualUmsProvider extends ContentProvider {
         sPersistedSubscriptionRevision = SUBSCRIPTIONS.revision();
         long now = System.currentTimeMillis();
         int changed = SUBSCRIPTIONS.pruneExpired(now);
-        boolean inactive;
-        synchronized (STATE_LOCK) {
-            inactive = !sActive;
+        for (UmsSubscriptionLedger.Record record : restored) {
+            if (activeInstance(record.serviceId, record.serviceInstanceId) == null
+                    && SUBSCRIPTIONS.unsubscribe(record.token, record.session)) changed++;
         }
-        if (inactive) changed += SUBSCRIPTIONS.closeService(NAV_SERVICE_ID, null);
         if (changed > 0) persistSubscriptions(context, true);
         Log.i(TAG, "subscriptions restored count=" + SUBSCRIPTIONS.snapshot().size()
                 + " expired=" + changed);
@@ -278,15 +298,19 @@ public final class VirtualUmsProvider extends ContentProvider {
         }
     }
 
-    private static void persistState(Context context, boolean active, String uiData,
-                                     long generation, long decisionTime) {
-        if (context == null) {
-            return;
+    private static void persistState(Context context, ServiceState state, boolean migrate) {
+        if (context == null) return;
+        try {
+            SharedPreferences.Editor edit = context.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+                    .edit().putString(state.stateKey, state.encode());
+            if (migrate) {
+                // 在同一次提交中替换旧布局，保留其他服务的快照。
+                edit.remove("active").remove("uiData").remove("generation").remove("decisionTime").remove("deadline");
+            }
+            if (!edit.commit()) Log.w(TAG, "state persist failed sid=" + state.business.serviceId());
+        } catch (org.json.JSONException e) {
+            Log.w(TAG, "state encode failed sid=" + state.business.serviceId(), e);
         }
-        context.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE).edit()
-                .clear().putBoolean("active", active).putString("uiData", uiData)
-                .putLong("generation", generation).putLong("decisionTime", decisionTime).putLong("deadline", sDeadline)
-                .commit();
     }
 
     @Override
@@ -301,8 +325,8 @@ public final class VirtualUmsProvider extends ContentProvider {
             return null;
         }
         if (isDecisionAuthority(uri)) {
-            expire();
-            return navigationDecision();
+            expireAll();
+            return decisionCursor();
         }
         if (AUTHORITY_STATS.equals(authority)) {
             return statisticsQuery(uri);
@@ -310,129 +334,118 @@ public final class VirtualUmsProvider extends ContentProvider {
         return null;
     }
 
-    private Cursor navigationDecision() {
+    private Cursor decisionCursor() {
         MatrixCursor cursor = new MatrixCursor(DECISION_COLUMNS);
-        final boolean active;
-        final String uiData;
-        final long generation;
-        final long decisionTime;
         synchronized (STATE_LOCK) {
-            active = sActive;
-            uiData = sUiData;
-            generation = sGeneration;
-            decisionTime = sDecisionTime;
+            for (ServiceState state : STATES.values()) {
+                if (!state.active || state.uiData == null || state.uiData.isEmpty()) continue;
+                Object[] row = new Object[DECISION_COLUMNS.length];
+                for (int i = 0; i < DECISION_COLUMNS.length; i++) {
+                    row[i] = decisionValue(DECISION_COLUMNS[i], state);
+                }
+                cursor.addRow(row);
+                Log.i(TAG, "decision sid=" + state.business.serviceId() + " version=" + state.effectiveVersion()
+                        + " cols=" + DECISION_COLUMNS.length + " generation=" + state.generation);
+            }
         }
-        if (!active || uiData == null || uiData.isEmpty()) {
-            Log.i(TAG, "decision empty, no active snapshot");
-            return cursor;
-        }
-        Object[] row = new Object[DECISION_COLUMNS.length];
-        for (int i = 0; i < DECISION_COLUMNS.length; i++) {
-            row[i] = decisionValue(DECISION_COLUMNS[i], decisionTime);
-        }
-        cursor.addRow(row);
-        Log.i(TAG, "decision sid=" + NAV_SERVICE_ID + " version=" + effectiveVersion()
-                + " cols=" + DECISION_COLUMNS.length + " generation=" + generation);
+        if (cursor.getCount() == 0) Log.i(TAG, "decision empty, no active snapshot");
         return cursor;
     }
 
-    private static void resetState(Context context) {
-        SUBSCRIPTIONS.closeService(NAV_SERVICE_ID, null);
-        synchronized (STATE_LOCK) {
-            sActive = false;
-            sUiData = null;
-            sDigest = null;
-            sTransitMode = false;
-            sDecisionTime = sDeadline = 0L;
-            TIMER.removeCallbacks(EXPIRE);
-            sGeneration++;
-            persistState(context, false, null, sGeneration, 0L);
-        }
+    /** 调用方持有 STATE_LOCK，重置不会删除覆盖模板或改变其他服务。 */
+    private static void resetState(Context context, ServiceState state) {
+        if (state.active) SUBSCRIPTIONS.closeService(state.slot.serviceId, state.instanceId());
+        TIMER.removeMessages(0, state);
+        state.reset();
+        persistState(context, state, false);
         persistSubscriptions(context, false);
+    }
+
+    private static ServiceState requestedState(Object serviceId, Object slot) {
+        return STATES.get(SeedlingBusinesses.slot(SeedlingBusinesses.optionalServiceId(serviceId), slot));
+    }
+
+    /** 调用方持有 STATE_LOCK。令牌、订阅和恢复记录都按本轮完整实例号匹配。 */
+    private static ServiceState activeInstance(String serviceId, String instanceId) {
+        if (serviceId == null || instanceId == null) return null;
+        for (ServiceState state : STATES.values()) {
+            if (state.active && state.slot.serviceId.equals(serviceId) && state.instanceId().equals(instanceId)) {
+                return state;
+            }
+        }
+        return null;
+    }
+
+    private static Bundle rejectedState() {
+        Bundle result = new Bundle();
+        result.putBoolean("result", false);
+        return result;
     }
 
     private Bundle applyState(String json) {
         try {
-            if (json == null || json.length() > 160000) throw new IllegalArgumentException();
-            JSONObject state = new JSONObject(json);
-            if (!state.optBoolean("active", true)) return clearState();
-            String uiData = state.getString("uiData");
-            JSONObject root = new JSONObject(uiData);
-            JSONObject ui = root.getJSONObject("ui_data");
-            JSONObject options = root.getJSONObject("options");
-            if (ui.optString("primaryInfo", "").trim().isEmpty()
-                    || !"pages/index".equals(options.optString("pageId"))
-                    || !"com.autonavi.minimap".equals(options.optString("dataSourcePkgName", "com.autonavi.minimap"))) {
-                throw new IllegalArgumentException();
-            }
+            if (json == null || json.length() > 160000) return rejectedState();
+            JSONObject input = new JSONObject(json);
+            ServiceState state = requestedState(input.opt("serviceId"), input.opt("slot"));
+            if (state == null) return rejectedState();
+            if (!input.optBoolean("active", true)) return clearState(state);
+            String uiData = input.getString("uiData");
+            UmsBusiness.Frame frame = state.business.accept(uiData);
             long now = System.currentTimeMillis();
-            boolean transit = ui.optInt("mode", 0) == 103;
-            long ttl = ui.optBoolean("ended") ? 3000L : 120000L;
-            long deadline = Math.min(now + ttl, state.optLong("deadline", now + ttl));
-            if (deadline <= now) throw new IllegalArgumentException();
+            long deadline = input.optLong("deadline", now + frame.ttlMs);
             String digest = UmsSubscriptionLedger.digest(uiData);
-            boolean transition;
-            boolean engineChanged;
             boolean restart;
             synchronized (STATE_LOCK) {
-                transition = !sActive || now >= sDeadline;
-                engineChanged = sTransitMode != transit;
-                restart = transition || engineChanged;
-                if (restart) SUBSCRIPTIONS.closeService(NAV_SERVICE_ID, null);
-                if (restart) sDecisionTime = now;
-                if (restart || !uiData.equals(sUiData)) sGeneration++;
-                sActive = true;
-                sUiData = uiData;
-                sDigest = digest;
-                sTransitMode = transit;
-                sDeadline = deadline;
-                persistState(getContext(), true, sUiData, sGeneration, sDecisionTime);
+                String previous = state.instanceId();
+                restart = state.update(frame, uiData, digest, now, deadline);
+                if (restart && !previous.isEmpty()) SUBSCRIPTIONS.closeService(state.slot.serviceId, previous);
+                persistState(getContext(), state, false);
             }
             persistSubscriptions(getContext(), false);
-            expire();
+            expire(state);
             if (restart) notifyDecision(getContext());
-            return stateBundle();
+            return stateBundle(state);
         } catch (Exception | StackOverflowError ignored) {
-            Bundle rejected = new Bundle();
-            rejected.putBoolean("result", false);
-            return rejected;
+            return rejectedState();
         }
     }
 
-    private Bundle clearState() {
+    private Bundle clearState(ServiceState state) {
         boolean changed;
         synchronized (STATE_LOCK) {
-            changed = sActive;
-            if (changed) resetState(getContext());
+            changed = state.active;
+            if (changed) resetState(getContext(), state);
         }
         if (changed) notifyDecision(getContext());
-        return stateBundle();
+        return stateBundle(state);
     }
 
-    private Bundle stateBundle() {
+    private static Bundle stateBundle(ServiceState state) {
         Bundle out = new Bundle();
         synchronized (STATE_LOCK) {
-            out.putBoolean("active", sActive);
-            out.putString("uiData", sUiData);
-            out.putLong("generation", sGeneration);
-            out.putLong("decisionTime", sDecisionTime);
-            out.putLong("deadline", sDeadline);
-            out.putString("instance", sActive ? "nav-" + sDecisionTime : "");
-            out.putLong("instanceTime", sActive ? sDecisionTime : 0L);
-            out.putString("digest", sDigest == null ? "" : sDigest);
+            out.putString("serviceId", state.slot.serviceId);
+            if (state.business.instanceCount() > 1) out.putInt("slot", state.slot.index);
+            out.putBoolean("active", state.active);
+            out.putString("uiData", state.uiData);
+            out.putLong("generation", state.generation);
+            out.putLong("decisionTime", state.decisionTime);
+            out.putLong("deadline", state.deadline);
+            out.putString("instance", state.instanceId());
+            out.putLong("instanceTime", state.active ? state.decisionTime : 0L);
+            out.putString("digest", state.digest == null ? "" : state.digest);
         }
         out.putBoolean("result", true);
         return out;
     }
 
     /** 字段和值与交接包中已跑通手表导航的 44 列决策一致。 */
-    private static Object decisionValue(String column, long now) {
+    private static Object decisionValue(String column, ServiceState state) {
         switch (column) {
             case "serviceId":
-                return NAV_SERVICE_ID;
+                return state.business.serviceId();
             case "serviceInstanceId":
             case "instanceId":
-                return "nav-" + now;
+                return state.instanceId();
             case "capabilityID":
             case "name":
             case "url":
@@ -457,9 +470,10 @@ public final class VirtualUmsProvider extends ContentProvider {
             case "useTemplate":
             case "sortable":
             case "encrypt_mark":
-            case "isSupportMultiInstance":
             case "isParamsSendToSeedling":
                 return 0;
+            case "isSupportMultiInstance":
+                return state.business.instanceCount() > 1 ? 1 : 0;
             case "size":
                 return 9;
             case "score":
@@ -469,18 +483,18 @@ public final class VirtualUmsProvider extends ContentProvider {
             case "timestamp":
             case "createTime":
             case "storeTime":
-                return now;
+                return state.decisionTime;
             case "expireTime":
                 return 0L;
             case "hostPackage":
                 return HEALTH_PACKAGE;
             case "versionCode":
-                return (int) effectiveVersion();
+                return (int) state.effectiveVersion();
             case "subDomain":
             case "domain":
-                return NAV_DOMAIN;
+                return state.business.domain();
             case "action":
-                return NAV_ACTION;
+                return state.business.action();
             case "available":
             case "serviceCategory":
                 return 1;
@@ -491,6 +505,22 @@ public final class VirtualUmsProvider extends ContentProvider {
             default:
                 return "";
         }
+    }
+
+    /** 多卡服务按健康请求的 version 选包，回传的文件 URI 同时固定卡位和版本。 */
+    private static ServiceState templateState(Uri uri) {
+        List<String> segments = uri.getPathSegments();
+        String serviceId = segments.get(1);
+        String version = uri.getQueryParameter("version");
+        if (segments.size() == 3) {
+            try {
+                ServiceState state = STATES.get(SeedlingBusinesses.slot(serviceId, Integer.valueOf(segments.get(2))));
+                return state != null && state.matchesVersion(version) ? state : null;
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return segments.size() == 2 ? ServiceState.templateFor(STATES.values(), serviceId, version) : null;
     }
 
     private Cursor statisticsQuery(Uri uri) {
@@ -506,15 +536,32 @@ public final class VirtualUmsProvider extends ContentProvider {
             cursor.addRow(new Object[]{1});
             return cursor;
         }
-        if ("upk".equals(first) && segments.size() > 1
-                && NAV_SERVICE_ID.equals(segments.get(1))) {
+        if ("upk".equals(first) && segments.size() > 1) {
+            String serviceId = segments.get(1);
+            ServiceState state;
             try {
-                File upk = ensureNavigationUpk();
-                String hash = hashOf(upk);
-                long version = effectiveVersion();
-                Uri fileUri = new Uri.Builder().scheme("content")
-                        .authority(AUTHORITY_STATS).appendPath("upkfile")
-                        .appendPath(NAV_SERVICE_ID).build();
+                long version;
+                long bytes;
+                String hash;
+                synchronized (this) {
+                    UmsBusiness.Upk template;
+                    synchronized (STATE_LOCK) {
+                        state = templateState(uri);
+                        if (state == null) return null;
+                        template = state.business.upk(state.variant);
+                        version = state.effectiveVersion();
+                    }
+                    File upk = ensureUpk(state, template);
+                    hash = hashOf(upk);
+                    bytes = upk.length();
+                }
+                Uri.Builder uriBuilder = new Uri.Builder().scheme("content")
+                        .authority(AUTHORITY_STATS).appendPath("upkfile").appendPath(serviceId);
+                if (state.business.instanceCount() > 1) {
+                    uriBuilder.appendPath(String.valueOf(state.slot.index))
+                            .appendQueryParameter("version", String.valueOf(version));
+                }
+                Uri fileUri = uriBuilder.build();
                 try {
                     getContext().grantUriPermission(HEALTH_PACKAGE, fileUri,
                             android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -522,8 +569,8 @@ public final class VirtualUmsProvider extends ContentProvider {
                 }
                 MatrixCursor cursor = new MatrixCursor(new String[]{"uri", "version", "hash"});
                 cursor.addRow(new Object[]{fileUri.toString(), version, hash});
-                Log.i(TAG, "upk row sid=" + NAV_SERVICE_ID + " version=" + version
-                        + " bytes=" + upk.length() + " hash=" + hash);
+                Log.i(TAG, "upk row sid=" + serviceId + " version=" + version
+                        + " bytes=" + bytes + " hash=" + hash);
                 return cursor;
             } catch (Throwable t) {
                 Log.w(TAG, "upk query failed", t);
@@ -533,7 +580,8 @@ public final class VirtualUmsProvider extends ContentProvider {
         return null;
     }
 
-    private synchronized File ensureNavigationUpk() throws Exception {
+    /** 调用方持有 Provider 实例锁，与覆盖包的安装和清除互斥。文件读写不占用 STATE_LOCK。 */
+    private File ensureUpk(ServiceState state, UmsBusiness.Upk template) throws Exception {
         Context context = getContext();
         if (context == null) {
             throw new IllegalStateException("no context");
@@ -542,13 +590,12 @@ public final class VirtualUmsProvider extends ContentProvider {
         if (!directory.exists() && !directory.mkdirs()) {
             throw new IllegalStateException("mkdir failed");
         }
-        File override = new File(directory, UPK_OVERRIDE_FILE);
+        File override = new File(directory, state.overrideFile);
         if (override.isFile() && override.length() > 0) {
             return override;
         }
-        boolean transit = sTransitMode;
-        String fileName = transit ? TRANSIT_UPK_FILE : NAV_UPK_FILE;
-        String asset = transit ? TRANSIT_UPK_ASSET : NAV_UPK_ASSET;
+        String fileName = template.file;
+        String asset = template.asset;
         File target = new File(directory, fileName);
         String known = UPK_HASHES.get(fileName);
         if (target.isFile() && target.length() > 0 && known != null
@@ -574,19 +621,6 @@ public final class VirtualUmsProvider extends ContentProvider {
         return target;
     }
 
-    private static long effectiveVersion() {
-        return sUpkVersion != NAV_VERSION ? sUpkVersion
-                : sTransitMode ? TRANSIT_VERSION : NAV_VERSION;
-    }
-
-    private static boolean isTransitUi(String uiData) {
-        try {
-            return new JSONObject(uiData).getJSONObject("ui_data").optInt("mode", 0) == 103;
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
-
     private static String hashOf(File file) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         try (InputStream input = new java.io.FileInputStream(file)) {
@@ -608,19 +642,18 @@ public final class VirtualUmsProvider extends ContentProvider {
         if (!permitted(false) || !nativeEnabled()) {
             return null;
         }
-        if ("miumsGetState".equals(method)) {
-            synchronized (STATE_LOCK) {
-                if (sActive && sDeadline <= System.currentTimeMillis()) expire();
-            }
-            return stateBundle();
+        if ("miumsSetState".equals(method)) return applyState(arg);
+        if ("miumsGetState".equals(method) || "miumsClear".equals(method) || "miumsRefresh".equals(method)) {
+            ServiceState state = requestedState(extras == null ? null : extras.get("serviceId"),
+                    extras == null ? null : extras.get("slot"));
+            if (state == null) return rejectedState();
+            if ("miumsClear".equals(method)) return clearState(state);
+            if ("miumsGetState".equals(method)) expireAll();
+            Bundle snapshot = stateBundle(state);
+            if ("miumsRefresh".equals(method) && snapshot.getBoolean("active")) notifyDecision(getContext());
+            return snapshot;
         }
         Bundle result = new Bundle();
-        if ("miumsSetState".equals(method)) return applyState(arg);
-        if ("miumsClear".equals(method)) return clearState();
-        if ("miumsRefresh".equals(method)) {
-            if (sActive) notifyDecision(getContext());
-            return stateBundle();
-        }
         if ("miumsSubscribe".equals(method)) return subscribeChannel(extras);
         if ("miumsPollDelivery".equals(method)) return pollDelivery(extras);
         if ("miumsDeliveryResult".equals(method)) return deliveryResult(extras);
@@ -633,7 +666,8 @@ public final class VirtualUmsProvider extends ContentProvider {
             return installUpkOverride(arg);
         }
         if ("miumsClearUpk".equals(method)) {
-            return clearUpkOverride();
+            ServiceState state = requestedState(extras == null ? null : extras.get("serviceId"), 0);
+            return state == null ? rejectedState() : clearUpkOverride(state);
         }
         if ("queryFluidCloud".equals(method)) {
             result.putString("fluidCloudResult", fluidSwitchResult(extras));
@@ -654,30 +688,8 @@ public final class VirtualUmsProvider extends ContentProvider {
         return result;
     }
 
-    private static final class NavigationTarget {
-        final boolean active;
-        final String instanceId;
-        final long generation;
-        final String digest;
-        final String uiData;
-
-        NavigationTarget(boolean active, String instanceId, long generation, String digest,
-                         String uiData) {
-            this.active = active;
-            this.instanceId = instanceId;
-            this.generation = generation;
-            this.digest = digest;
-            this.uiData = uiData;
-        }
-    }
-
-    /** 订阅接口只暴露通用参数；目前唯一注册的业务是导航。 */
-    private static NavigationTarget navigationTarget(long now) {
-        synchronized (STATE_LOCK) {
-            boolean active = sActive && sDeadline > now && sDigest != null;
-            return new NavigationTarget(active, active ? "nav-" + sDecisionTime : "",
-                    active ? sGeneration : -1L, active ? sDigest : "", active ? sUiData : null);
-        }
+    private static boolean deliverable(ServiceState state, long now) {
+        return state.active && state.deadline > now && state.digest != null;
     }
 
     private static String text(Bundle extras, String key) {
@@ -702,15 +714,24 @@ public final class VirtualUmsProvider extends ContentProvider {
         String nonce = text(extras, "nonce");
         if (session == null || subscriber == null || serviceId == null || instanceId == null
                 || channelId == null || nonce == null) return rejected("INVALID");
-        if (!NAV_SERVICE_ID.equals(serviceId)) return rejected("UNSUPPORTED_SERVICE");
-        long now = System.currentTimeMillis();
-        expire();
-        NavigationTarget target = navigationTarget(now);
-        if (!target.active || !target.instanceId.equals(instanceId)) {
-            return rejected(target.active ? "STALE_INSTANCE" : "INACTIVE");
+        if (SeedlingBusinesses.forService(serviceId) == null) return rejected("UNSUPPORTED_SERVICE");
+        expireAll();
+        UmsSubscriptionLedger.Record record;
+        synchronized (STATE_LOCK) {
+            long now = System.currentTimeMillis();
+            ServiceState state = activeInstance(serviceId, instanceId);
+            if (state == null) {
+                for (ServiceState candidate : STATES.values()) {
+                    if (candidate.slot.serviceId.equals(serviceId) && deliverable(candidate, now)) {
+                        return rejected("STALE_INSTANCE");
+                    }
+                }
+                return rejected("INACTIVE");
+            }
+            if (!deliverable(state, now)) return rejected("INACTIVE");
+            record = SUBSCRIPTIONS.subscribe(session, subscriber, serviceId, instanceId,
+                    channelId, nonce, now, SUBSCRIPTION_LEASE_MS);
         }
-        UmsSubscriptionLedger.Record record = SUBSCRIPTIONS.subscribe(session, subscriber,
-                serviceId, instanceId, channelId, nonce, now, SUBSCRIPTION_LEASE_MS);
         if (record == null) return rejected("INVALID");
         persistSubscriptions(getContext(), false);
         Bundle result = new Bundle();
@@ -727,12 +748,23 @@ public final class VirtualUmsProvider extends ContentProvider {
         String token = text(extras, "token");
         String session = text(extras, "session");
         if (token == null || session == null) return rejected(UmsSubscriptionLedger.UNKNOWN);
-        long now = System.currentTimeMillis();
-        expire();
-        NavigationTarget target = navigationTarget(now);
-        UmsSubscriptionLedger.Poll poll = SUBSCRIPTIONS.poll(token, session, target.active,
-                NAV_SERVICE_ID, target.instanceId, target.generation, target.digest,
-                now, SUBSCRIPTION_LEASE_MS);
+        expireAll();
+        UmsSubscriptionLedger.Poll poll;
+        String uiData;
+        synchronized (STATE_LOCK) {
+            String serviceId = SUBSCRIPTIONS.serviceIdOf(token, session);
+            ServiceState state = activeInstance(serviceId, SUBSCRIPTIONS.instanceIdOf(token, session));
+            if (state == null) {
+                poll = new UmsSubscriptionLedger.Poll(UmsSubscriptionLedger.UNKNOWN, null, 0L);
+                uiData = null;
+            } else {
+                long now = System.currentTimeMillis();
+                boolean active = deliverable(state, now);
+                poll = SUBSCRIPTIONS.poll(token, session, active, serviceId, state.instanceId(),
+                        state.generation, state.digest, now, SUBSCRIPTION_LEASE_MS);
+                uiData = active ? state.uiData : null;
+            }
+        }
         persistSubscriptions(getContext(), false);
         Bundle result = new Bundle();
         result.putBoolean("result", true);
@@ -748,8 +780,8 @@ public final class VirtualUmsProvider extends ContentProvider {
             result.putInt("attempts", poll.record.attempts);
         }
         if (UmsSubscriptionLedger.DELIVERY.equals(poll.status)) {
-            if (!target.active || target.uiData == null) return rejected("INACTIVE");
-            result.putString("uiData", target.uiData);
+            if (uiData == null) return rejected("INACTIVE");
+            result.putString("uiData", uiData);
         }
         return result;
     }
@@ -765,7 +797,7 @@ public final class VirtualUmsProvider extends ContentProvider {
         int resultCode = extras.getInt("result", -1);
         boolean ackCapable = extras.getBoolean("ackCapable", false);
         long now = System.currentTimeMillis();
-        expire();
+        expireAll();
         String status = SUBSCRIPTIONS.deliveryResult(token, session, generation, digest,
                 resultCode, ackCapable, now, SUBSCRIPTION_LEASE_MS);
         persistSubscriptions(getContext(), false);
@@ -784,7 +816,7 @@ public final class VirtualUmsProvider extends ContentProvider {
         }
         long generation = extras.getLong("generation", Long.MIN_VALUE);
         long now = System.currentTimeMillis();
-        expire();
+        expireAll();
         String status = SUBSCRIPTIONS.acknowledge(token, session, generation, digest,
                 now, SUBSCRIPTION_LEASE_MS);
         persistSubscriptions(getContext(), false);
@@ -799,7 +831,7 @@ public final class VirtualUmsProvider extends ContentProvider {
         if (session == null) return rejected("INVALID");
         String token = extras == null ? null : extras.getString("token");
         long now = System.currentTimeMillis();
-        expire();
+        expireAll();
         int changed = SUBSCRIPTIONS.reconnect(session,
                 token == null || token.trim().isEmpty() ? null : token, now, SUBSCRIPTION_LEASE_MS);
         persistSubscriptions(getContext(), false);
@@ -824,7 +856,7 @@ public final class VirtualUmsProvider extends ContentProvider {
     /** 返回脱敏后的订阅快照，供调试与回归脚本核对 UMS 侧状态。 */
     private Bundle listSubscriptions() {
         long now = System.currentTimeMillis();
-        expire();
+        expireAll();
         int expired = SUBSCRIPTIONS.pruneExpired(now);
         if (expired > 0) persistSubscriptions(getContext(), false);
         JSONArray array = new JSONArray();
@@ -868,7 +900,7 @@ public final class VirtualUmsProvider extends ContentProvider {
                     try {
                         JSONObject item = new JSONObject();
                         item.put("serviceId", String.valueOf(value));
-                        item.put("serviceSwitch", NAV_SERVICE_ID.equals(String.valueOf(value)) ? 1 : 0);
+                        item.put("serviceSwitch", SeedlingBusinesses.forService(String.valueOf(value)) != null ? 1 : 0);
                         array.put(item);
                     } catch (Throwable ignored) {
                     }
@@ -882,12 +914,17 @@ public final class VirtualUmsProvider extends ContentProvider {
         Bundle result = new Bundle();
         try {
             JSONObject input = new JSONObject(arg == null ? "" : arg);
+            ServiceState state = requestedState(input.opt("serviceId"), 0);
+            if (state == null) throw new IllegalArgumentException("unknown service");
             String encoded = input.optString("data", "");
             if (encoded.isEmpty()) {
                 throw new IllegalArgumentException("missing data");
             }
-            long version = input.optLong("version", sUpkVersion + 1L);
-            if (version <= 0 || version > Integer.MAX_VALUE || version == NAV_VERSION
+            long version;
+            synchronized (STATE_LOCK) {
+                version = input.optLong("version", state.nextOverrideVersion());
+            }
+            if (version <= 0 || version > Integer.MAX_VALUE || version == state.defaultVersion()
                     || encoded.length() > 700000) throw new IllegalArgumentException("invalid version or size");
             byte[] bytes = Base64.decode(encoded, Base64.DEFAULT);
             validateUpk(bytes);
@@ -899,8 +936,8 @@ public final class VirtualUmsProvider extends ContentProvider {
             if (!directory.exists() && !directory.mkdirs()) {
                 throw new IllegalStateException("mkdir failed");
             }
-            File target = new File(directory, UPK_OVERRIDE_FILE);
-            File temporary = new File(directory, UPK_OVERRIDE_FILE + ".tmp");
+            File target = new File(directory, state.overrideFile);
+            File temporary = new File(directory, state.overrideFile + ".tmp");
             try (FileOutputStream output = new FileOutputStream(temporary)) {
                 output.write(bytes);
             }
@@ -910,9 +947,11 @@ public final class VirtualUmsProvider extends ContentProvider {
             if (!temporary.renameTo(target)) {
                 throw new IllegalStateException("rename failed");
             }
-            sUpkVersion = version;
+            synchronized (STATE_LOCK) {
+                state.overrideVersion = version;
+            }
             context.getSharedPreferences(UPK_OVERRIDE_PREFS, Context.MODE_PRIVATE)
-                    .edit().putLong("version", version).commit();
+                    .edit().putLong(state.versionKey, version).commit();
             result.putBoolean("result", true);
             result.putLong("version", version);
             result.putInt("bytes", bytes.length);
@@ -955,20 +994,22 @@ public final class VirtualUmsProvider extends ContentProvider {
         }
     }
 
-    private synchronized Bundle clearUpkOverride() {
+    private synchronized Bundle clearUpkOverride(ServiceState state) {
         Bundle result = new Bundle();
         try {
             Context context = getContext();
             if (context != null) {
                 File directory = new File(context.getFilesDir(), "virtual_ums");
-                File target = new File(directory, UPK_OVERRIDE_FILE);
+                File target = new File(directory, state.overrideFile);
                 if (target.exists() && !target.delete()) {
                     throw new IllegalStateException("delete failed");
                 }
                 context.getSharedPreferences(UPK_OVERRIDE_PREFS, Context.MODE_PRIVATE)
-                        .edit().remove("version").commit();
+                        .edit().remove(state.versionKey).commit();
             }
-            sUpkVersion = NAV_VERSION;
+            synchronized (STATE_LOCK) {
+                state.overrideVersion = 0L;
+            }
             notifyDecision(getContext());
             result.putBoolean("result", true);
             Log.i(TAG, "upk override cleared");
@@ -983,14 +1024,21 @@ public final class VirtualUmsProvider extends ContentProvider {
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
         Log.i(TAG, "openFile " + uri + " mode=" + mode);
         if (!permitted(false) || !nativeEnabled() || uri == null || !"r".equals(mode)
-                || !AUTHORITY_STATS.equals(uri.getAuthority()) || uri.getPathSegments().size() != 2
-                || !"upkfile".equals(uri.getPathSegments().get(0))
-                || !NAV_SERVICE_ID.equals(uri.getPathSegments().get(1))) {
+                || !AUTHORITY_STATS.equals(uri.getAuthority()) || uri.getPathSegments().size() < 2
+                || !"upkfile".equals(uri.getPathSegments().get(0))) {
             throw new FileNotFoundException(String.valueOf(uri));
         }
+        ServiceState state;
         try {
-            return ParcelFileDescriptor.open(ensureNavigationUpk(),
-                    ParcelFileDescriptor.MODE_READ_ONLY);
+            synchronized (this) {
+                UmsBusiness.Upk template;
+                synchronized (STATE_LOCK) {
+                    state = templateState(uri);
+                    if (state == null) throw new FileNotFoundException(String.valueOf(uri));
+                    template = state.business.upk(state.variant);
+                }
+                return ParcelFileDescriptor.open(ensureUpk(state, template), ParcelFileDescriptor.MODE_READ_ONLY);
+            }
         } catch (Throwable t) {
             FileNotFoundException failure = new FileNotFoundException(String.valueOf(t));
             failure.initCause(t);
