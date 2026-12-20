@@ -126,7 +126,7 @@ public final class AmapFluidBridge {
         this.transceiver = transceiver;
         this.enabled = enabled;
         this.nativeMode = nativeMode;
-        this.focusCards = new FocusFluidCards(enabled && !nativeMode,
+        this.focusCards = new FocusFluidCards(enabled,
                 postTarget, post, removeTarget, remove);
     }
 
@@ -215,7 +215,7 @@ public final class AmapFluidBridge {
                             if (bridge.enabled) {
                                 bridge.registerTripReceiver(service.getApplicationContext());
                             }
-                            if (bridge.enabled && !bridge.nativeMode) {
+                            if (bridge.enabled) {
                                 BaiduTransitBridge.install(service, bridge);
                             }
                             if (bridge.focusCards.needsReplay(service) || bridge.hasBaiduGuide(service)) {
@@ -696,6 +696,8 @@ public final class AmapFluidBridge {
                             }
                             if (hasBaiduGuide(service) && !BaiduTransitBridge.isActive()) {
                                 removeAllBaiduGuides(service);
+                            } else if (BaiduTransitBridge.isActive()) {
+                                BaiduTransitBridge.replayActiveIfNeeded();
                             }
                             StatusBarNotification[] active = service.getActiveNotifications();
                             if (active != null) {
@@ -739,6 +741,38 @@ public final class AmapFluidBridge {
             Xp.log(TAG, "baidu_guide skipped: watch not ready cardId=" + cardId);
             return false;
         }
+        if (nativeMode && BaiduSeedlingChannel.isReady()) {
+            BaiduSeedlingChannel.PublishResult res =
+                    BaiduSeedlingChannel.tryPublish(title, body, spec, level);
+            if (res == BaiduSeedlingChannel.PublishResult.DELIVERED) {
+                Xp.log(TAG, "baidu_guide seedling posted cardId=" + cardId
+                        + " type=" + spec.keyTypes + " level=" + level);
+                if (remove != null && removeTarget != null) {
+                    int[] staleIds = new int[]{BaiduTransitBridge.BUS_CARD_ID, BaiduTransitBridge.NAV_CARD_ID};
+                    for (int staleId : staleIds) {
+                        try {
+                            Bundle cleanup = new Bundle();
+                            cleanup.putString("sbn_package", BaiduTransitHook.BAIDU_MAP_PKG);
+                            cleanup.putInt("sbn_id", staleId);
+                            remove.invoke(removeTarget, cleanup);
+                        } catch (ReflectiveOperationException ignored) {
+                        }
+                    }
+                }
+                context.getSharedPreferences("ohealth_bridge_baidu", Context.MODE_PRIVATE)
+                        .edit().putBoolean("card_active_" + cardId, true).apply();
+                try {
+                    focusCards.removeBaiduNavigationCards(context);
+                } catch (ReflectiveOperationException e) {
+                    recordFocusFailure(e);
+                }
+                return true;
+            }
+            Xp.log(TAG, "baidu_guide seedling result=" + res + ", falling back to external injector");
+        }
+        if (post == null || postTarget == null) {
+            return false;
+        }
         try {
             post.invoke(postTarget, FluidCardPayload.build(BaiduTransitHook.BAIDU_MAP_PKG, title, body, spec,
                     cardId, level));
@@ -762,24 +796,34 @@ public final class AmapFluidBridge {
                 context.getSharedPreferences("ohealth_bridge_baidu", Context.MODE_PRIVATE);
         String key = "card_active_" + cardId;
         boolean legacyBus = cardId == BaiduTransitBridge.BUS_CARD_ID && prefs.getBoolean("card_active", false);
-        if ((!prefs.getBoolean(key, false) && !legacyBus) || readyConnectId() == null) {
+        boolean active = prefs.getBoolean(key, false) || legacyBus;
+        if (!active && !(nativeMode && BaiduSeedlingChannel.isReady())) {
             return false;
         }
-        try {
-            Bundle payload = new Bundle();
-            payload.putString("sbn_package", BaiduTransitHook.BAIDU_MAP_PKG);
-            payload.putInt("sbn_id", cardId);
-            remove.invoke(removeTarget, payload);
+        boolean handled = false;
+        if (nativeMode && !BaiduTransitBridge.isActive()) {
+            BaiduSeedlingChannel.clear();
+            handled = true;
+        }
+        if (active && readyConnectId() != null && remove != null && removeTarget != null) {
+            try {
+                Bundle payload = new Bundle();
+                payload.putString("sbn_package", BaiduTransitHook.BAIDU_MAP_PKG);
+                payload.putInt("sbn_id", cardId);
+                remove.invoke(removeTarget, payload);
+                handled = true;
+            } catch (ReflectiveOperationException e) {
+                recordFocusFailure(e);
+            }
+        }
+        if (handled || active) {
             android.content.SharedPreferences.Editor ed = prefs.edit().remove(key);
             if (cardId == BaiduTransitBridge.BUS_CARD_ID) {
                 ed.remove("card_active");
             }
             ed.apply();
-            return true;
-        } catch (ReflectiveOperationException e) {
-            recordFocusFailure(e);
-            return false;
         }
+        return handled;
     }
 
     private void removeAllBaiduGuides(Context context) {

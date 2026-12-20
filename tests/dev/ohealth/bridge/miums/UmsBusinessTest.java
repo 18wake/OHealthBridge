@@ -31,8 +31,13 @@ public final class UmsBusinessTest {
         check("nav-".equals(NAV.instancePrefix()));
         check("navigation".equals(NAV.domain()));
         check("pantanal.intent.prompt.NAVIGATION_PROMPT_V6".equals(NAV.action()));
-        check(SeedlingBusinesses.all().size() == 1);
+        check(SeedlingBusinesses.all().size() == 2);
         check(SeedlingBusinesses.forService(SID) == NAV);
+        check(SeedlingBusinesses.forService("536879239") == BaiduBusiness.INSTANCE);
+        check(SeedlingBusinesses.forCard("536879239", 0) == BaiduBusiness.INSTANCE);
+        check(SeedlingBusinesses.forCard("", 536879239) == BaiduBusiness.INSTANCE);
+        check(BaiduBusiness.INSTANCE.upk("pages/walkAndBike").lite);
+        check(BaiduBusiness.INSTANCE.upk("pages/on_bus").lite);
         check(SeedlingBusinesses.forService("other") == null);
         check(SeedlingBusinesses.optionalServiceId(null).equals(SID));
         check(SeedlingBusinesses.optionalServiceId(" \t").equals(SID));
@@ -226,6 +231,20 @@ public final class UmsBusinessTest {
             throw new AssertionError("unknown variant accepted");
         } catch (IllegalArgumentException expected) {
             checks++;
+        }
+        UmsBusiness.Upk baidu = BaiduBusiness.INSTANCE.upk("pages/on_bus");
+        check(baidu.version == 1000063L && baidu.lite);
+        check("536879239_baidu_transit.upk".equals(baidu.file));
+        try {
+            UmsBusiness.Frame bf = BaiduBusiness.INSTANCE.accept(new JSONObject()
+                    .put("ui_data", new JSONObject().put("cardPrimaryInfo", "20米后"))
+                    .put("options", new JSONObject()
+                            .put("pageId", "pages/walkAndBike")
+                            .put("dataSourcePkgName", "com.baidu.BaiduMap"))
+                    .toString());
+            check(bf.ttlMs == 120000L && "pages/walkAndBike".equals(bf.variant));
+        } catch (Exception e) {
+            throw new AssertionError("baidu frame rejected", e);
         }
     }
 }
