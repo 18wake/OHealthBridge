@@ -197,6 +197,7 @@ final class FluidTemplateSpec {
         final int foreColorInt;   // 例如 0xFFFFD100
         final byte[] d12Bytes;    // 进度条小图标（同时写入 fluid_images 的 D12 层）
         final String[] d13Nodes;  // 3 段进度节点文案，如 ["接单", "取货", "送达"]
+        boolean customD12;        // true 表示携带自定义/彩色进度滑块图（如打车彩色小车）
 
         ProcessSpec(int allSteps, int currentStep, int percent,
                     int bgColorInt, int foreColorInt,

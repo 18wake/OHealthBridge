@@ -23,6 +23,7 @@ public final class BaiduSeedlingData {
     public static final String PAGE_ON_BUS = "pages/on_bus";
     public static final String PAGE_WALK_AND_BIKE = "pages/walkAndBike";
     public static final String PAGE_NOT_WALK_AND_BIKE = "pages/notWalkAndBike";
+    public static final String PAGE_TAXI_PROGRESS = "pages/taxi_progress";
 
     public static final String ASSET_BAIDU_ICON = "assets/images/baidu_icon_rect.png";
     public static final String ASSET_BUS_SVG = "assets/images/bus.svg";
@@ -58,8 +59,10 @@ public final class BaiduSeedlingData {
         public final byte[] d1PngBytes;
         public final boolean d1Square;
         public final boolean hasProcess;
+        public final int currentStep;
         public final int progress;
         public final int progressColor;
+        public final byte[] d12PngBytes;
 
         public IndicatorOverride(String pageId, boolean suppressArcIcon,
                                  byte[] arcIconBytes, boolean arcIconSquare,
@@ -68,7 +71,8 @@ public final class BaiduSeedlingData {
                                  String indicatorRightText, int indicatorRightColor,
                                  int notifyLevel, int bgColor, int bgColorStart, int bgColorEnd,
                                  byte[] d1PngBytes, boolean d1Square,
-                                 boolean hasProcess, int progress, int progressColor) {
+                                 boolean hasProcess, int currentStep, int progress, int progressColor,
+                                 byte[] d12PngBytes) {
             this.pageId = pageId == null ? PAGE_WALK_AND_BIKE : pageId;
             this.suppressArcIcon = suppressArcIcon;
             this.arcIconBytes = arcIconBytes;
@@ -86,8 +90,10 @@ public final class BaiduSeedlingData {
             this.d1PngBytes = d1PngBytes;
             this.d1Square = d1Square;
             this.hasProcess = hasProcess;
+            this.currentStep = Math.max(1, currentStep);
             this.progress = Math.max(0, Math.min(100, progress));
             this.progressColor = progressColor;
+            this.d12PngBytes = d12PngBytes;
         }
     }
 
@@ -124,6 +130,7 @@ public final class BaiduSeedlingData {
             boolean isCurrent,
             boolean isTransferLine,
             boolean hasProcess,
+            int currentStep,
             int percent,
             String[] d13Nodes,
             IndicatorOverride override,
@@ -144,6 +151,9 @@ public final class BaiduSeedlingData {
                     nodeNames, nodeColors, nodeTransfers, nodeTypes,
                     curIndex, isCurrent, isTransferLine,
                     indText, indRight, override, isNight);
+        } else if (PAGE_TAXI_PROGRESS.equals(resolvedPage)) {
+            buildTaxiProgressUi(ui, title, detail,
+                    hasProcess, currentStep, percent, d13Nodes, indText, indRight);
         } else if (PAGE_NOT_WALK_AND_BIKE.equals(resolvedPage)) {
             buildNotWalkAndBikeUi(ui, title, detail, indText, indRight);
         } else {
@@ -176,6 +186,9 @@ public final class BaiduSeedlingData {
     private static String resolvePage(String requested, boolean hasTransitProcess) {
         if (PAGE_ON_BUS.equals(requested) && hasTransitProcess) {
             return PAGE_ON_BUS;
+        }
+        if (PAGE_TAXI_PROGRESS.equals(requested)) {
+            return PAGE_TAXI_PROGRESS;
         }
         if (PAGE_NOT_WALK_AND_BIKE.equals(requested)) {
             return PAGE_NOT_WALK_AND_BIKE;
@@ -346,6 +359,44 @@ public final class BaiduSeedlingData {
         ui.put("cardShowStageOverview", true);
         ui.put("titleInLock", title);
         ui.put("subTitleInLock", detail);
+    }
+
+    private static void buildTaxiProgressUi(
+            JSONObject ui, String title, String detail,
+            boolean hasProcess, int currentStep, int percent, String[] d13Nodes,
+            String indText, String indRight) throws Exception {
+        int clampedPct = Math.max(0, Math.min(100, percent));
+        int clampedStep = Math.max(1, Math.min(2, currentStep));
+        ui.put("cardIcon", ASSET_BAIDU_ICON);
+        ui.put("capsuleLeftShowIcon", false);
+        ui.put("capsuleLeftText", indText);
+        ui.put("capsuleRightText", indRight);
+        ui.put("cardPrimaryInfo", title);
+        ui.put("cardSecondaryInfo", detail);
+        ui.put("cardButtonText", "");
+        ui.put("cardShowButton", false);
+        ui.put("cardShowProgress", hasProcess);
+        ui.put("cardShowProgressIcon", true);
+        ui.put("cardProgressPercent", clampedPct);
+        ui.put("cardProgressPercentStep", clampedStep);
+        ui.put("cardShowStageOverview", false);
+        ui.put("cardStageOverview", "");
+        ui.put("voiceLabel", title);
+        ui.put("cardJumpLink", "");
+        JSONArray tabs = new JSONArray();
+        if (d13Nodes != null && d13Nodes.length > 0) {
+            for (String label : d13Nodes) {
+                tabs.put(safe(label));
+            }
+        } else {
+            tabs.put("接单");
+            tabs.put("上车点");
+            tabs.put("目的地");
+        }
+        ui.put("progressTabContent", tabs);
+        if ((clampedStep >= 2 && clampedPct >= 100) || title.contains("行程结束")) {
+            ui.put("ended", true);
+        }
     }
 
     private static boolean isNightHour(long nowMs) {

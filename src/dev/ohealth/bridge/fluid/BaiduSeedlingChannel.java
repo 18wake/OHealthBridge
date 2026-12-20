@@ -194,7 +194,8 @@ public final class BaiduSeedlingChannel {
                     + " page=" + pub
                     + " types=" + data.getString("KEY_TYPES", ""));
         }
-        sanitizeColorString(data, "F_COLOR", 0xFF009DFF);
+        sanitizeColorString(data, "F_COLOR",
+                BaiduSeedlingData.PAGE_TAXI_PROGRESS.equals(pub) ? 0xFF53B8FF : 0xFF009DFF);
         sanitizeColorString(data, "BG_COLOR", 0x33FFFFFF);
         BaiduSeedlingData.IndicatorOverride ov = sOverride;
         int level = sPendingVibrate.getAndSet(false) ? 1 : 0;
@@ -236,6 +237,12 @@ public final class BaiduSeedlingChannel {
         } catch (Throwable t) {
             Xp.log(TAG, "seedling publish fallback " + t.getClass().getSimpleName());
             return PublishResult.UNAVAILABLE;
+        }
+    }
+
+    static void clearIfPage(String pageId) {
+        if (pageId != null && pageId.equals(sPublishedPage)) {
+            clear();
         }
     }
 
@@ -285,6 +292,12 @@ public final class BaiduSeedlingChannel {
                 d1Key = "assets/images/baidu_d1_" + md5Hex(ov.d1PngBytes).substring(0, 8) + ".png";
                 rawMap.put(d1Key, rawCtor.newInstance(d1Key, "image", ov.d1PngBytes));
             }
+            boolean replaceD12 = ov.d12PngBytes != null && ov.d12PngBytes.length > 0;
+            String d12Key = null;
+            if (replaceD12) {
+                d12Key = "assets/images/baidu_d12_" + md5Hex(ov.d12PngBytes).substring(0, 8) + ".png";
+                rawMap.put(d12Key, rawCtor.newInstance(d12Key, "image", ov.d12PngBytes));
+            }
             boolean lockWalkBg = BaiduSeedlingData.PAGE_WALK_AND_BIKE.equals(ov.pageId)
                     && ov.bgColorStart != 0;
             String walkBgHex = lockWalkBg ? toHexArgb(ov.bgColorStart) : null;
@@ -292,7 +305,7 @@ public final class BaiduSeedlingChannel {
                     && ov.hasProcess && ov.progressColor != 0)
                     ? toHexArgb(ov.progressColor) : null;
 
-            Object compactNode = findAndCleanTree(root, d1Key, walkBgHex, progressColorHex, 0);
+            Object compactNode = findAndCleanTree(root, d1Key, d12Key, walkBgHex, progressColorHex, 0);
             Object targetContainer = compactNode != null ? compactNode : root;
             List<Object> containerChildren = getMutableChildren(targetContainer);
             if (containerChildren != null) {
@@ -330,12 +343,14 @@ public final class BaiduSeedlingChannel {
 
             Method setRawDataMap = seedlingUiData.getClass().getMethod("setRawDataMap", Map.class);
             setRawDataMap.invoke(seedlingUiData, rawMap);
-            if (replaceD1) {
-                String logKey = ov.pageId + "|" + d1Key;
+            if (replaceD1 || replaceD12) {
+                String logKey = ov.pageId + "|" + (d1Key == null ? "" : d1Key)
+                        + "|" + (d12Key == null ? "" : d12Key);
                 if (!logKey.equals(sLastTreeLogKey)) {
                     sLastTreeLogKey = logKey;
                     Xp.log(TAG, "seedling tree patched page=" + ov.pageId
-                            + " d1=" + d1Key
+                            + " d1=" + (d1Key == null ? "-" : d1Key)
+                            + " d12=" + (d12Key == null ? "-" : d12Key)
                             + " b=" + ov.indicatorText
                             + " b0=" + ov.indicatorRightText);
                 }
@@ -346,8 +361,8 @@ public final class BaiduSeedlingChannel {
     }
 
     @SuppressWarnings("unchecked")
-    private static Object findAndCleanTree(Object node, String d1Key, String walkBgHex,
-                                           String progressColorHex, int depth) {
+    private static Object findAndCleanTree(Object node, String d1Key, String d12Key,
+                                           String walkBgHex, String progressColorHex, int depth) {
         if (node == null || depth > 24) return null;
         Object foundCompact = null;
         try {
@@ -384,6 +399,11 @@ public final class BaiduSeedlingChannel {
                         if (props instanceof Map<?, ?>) {
                             ((Map<Object, Object>) props).put("src", d1Key);
                         }
+                    } else if (d12Key != null && "D12".equals(level)) {
+                        Object props = child.getClass().getMethod("getProps").invoke(child);
+                        if (props instanceof Map<?, ?>) {
+                            ((Map<Object, Object>) props).put("src", d12Key);
+                        }
                     } else if (progressColorHex != null && "D13".equals(level)) {
                         Object props = child.getClass().getMethod("getProps").invoke(child);
                         if (props instanceof Map<?, ?>) {
@@ -401,7 +421,7 @@ public final class BaiduSeedlingChannel {
                             }
                         }
                     }
-                    Object sub = findAndCleanTree(child, d1Key, walkBgHex, progressColorHex, depth + 1);
+                    Object sub = findAndCleanTree(child, d1Key, d12Key, walkBgHex, progressColorHex, depth + 1);
                     if (foundCompact == null && sub != null) {
                         foundCompact = sub;
                     }
@@ -472,6 +492,10 @@ public final class BaiduSeedlingChannel {
                     data.putString("F_COLOR", String.valueOf(ov.progressColor));
                     data.putString("BG_COLOR", String.valueOf(0x33FFFFFF));
                 }
+            } else if (BaiduSeedlingData.PAGE_TAXI_PROGRESS.equals(ov.pageId) && ov.hasProcess) {
+                data.putString("ALL_STEPS", "2");
+                data.putString("CURRENT_STEP", String.valueOf(Math.max(1, Math.min(2, ov.currentStep))));
+                data.putString("PERCENT", String.valueOf(Math.max(0, Math.min(100, ov.progress))));
             }
         } catch (Throwable t) {
             Xp.log(TAG, "baidu bundle override skipped " + t.getClass().getSimpleName());
