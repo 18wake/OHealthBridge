@@ -6,7 +6,7 @@ MiUMS 是 OHealthBridge 自研的跨厂商 UMS 实现，面向非 ColorOS 手机
 
 MiUMS 内置于 OHealthBridge，负责承担原生流体云所需的 UMS 业务职责，并复用 OPPO 健康现有的 Seedling SDK 和手表通信链路，无需额外安装 OPPO 智慧建议服务。`miums` 分支同时保留 OHealthBridge 原有的手机联动功能。
 
-> 当前分支：`2.100.26`（versionCode 180）。原生 Seedling 尚处实验阶段，最新集成版已完成构建、正式签名校验及 456 项 JVM 检查（见 [CHANGELOG](CHANGELOG.md)），尚未完成该版本的实机回归。
+> 版本以 [AndroidManifest.xml](AndroidManifest.xml) 为准。原生 Seedling 尚处实验阶段。`2.100.26`（versionCode 180）已完成构建、正式签名校验及 456 项 JVM 检查（见 [CHANGELOG](CHANGELOG.md)），尚未完成该版本的实机回归。
 
 OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 HyperOS、荣耀 MagicOS、三星 One UI 或原生 Android 后（目前仅在小米手机上，搭配 OPPO Watch X3 实测通过），手表收不到手机的勿扰变化，手机闹钟也不会在手表上响。本模块通过 LSPosed 在运行时补齐这些能力——不修改 OPPO 健康。
 
@@ -144,6 +144,16 @@ bash build.sh
 ```
 
 构建必须使用与正式 Release APK 一致的现有签名证书。脚本会从官方 Release 获取公开证书指纹并查找本地签名文件；也可通过 `OHEALTH_RELEASE_APK` 或维护者确认的 `OHEALTH_RELEASE_CERT_SHA256` 指定可信基准。若自动查找失败，通过本地环境配置 `OHEALTH_KEYSTORE`、`OHEALTH_KEY_ALIAS`、`OHEALTH_KS_PASS` 和（如需要）`OHEALTH_KEY_PASS`。缺少匹配密钥或签名验证失败时停止构建，不会自动创建新证书。签名文件与密码不得提交或上传到仓库。
+
+### 手动构建 MiUMS 签名包
+
+1. 打开 [Actions → Build signed APK](https://github.com/18wake/OHealthBridge/actions/workflows/signed-apk.yml)，点击 **Run workflow**。
+2. 在 **Use workflow from** 选择 `miums`，再点击绿色 **Run workflow**。选择 `main` 会构建主分支版本。
+3. 构建成功后，在该次运行的 **Artifacts** 下载 `OHealthBridge-miums-…`，解压后即可取得 APK。产物保留 7 天，不自动发布 Release。
+
+两个分支共用仓库的 Actions Secrets。必填项为 `OHEALTH_KEYSTORE_BASE64` 和 `OHEALTH_KS_PASS`。多个私钥条目时指定 `OHEALTH_KEY_ALIAS`，私钥密码不同时再填 `OHEALTH_KEY_PASS`。
+
+工作流先检查 APK 中的 MiUMS 模板和导航图标，再在签名步骤还原临时签名库，核对正式 Release 证书及产物包名和版本。校验失败时停止上传。
 
 ## 多应用流体云（兼容模式）
 
