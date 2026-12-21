@@ -13,6 +13,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
@@ -59,6 +60,8 @@ public final class MilinkWatchCard {
 
     private static final long SYNC_THROTTLE_MS = 2000L;
     private static final long PERIODIC_SYNC_MS = 15000L;
+    private static final long BATTERY_REFRESH_COOLDOWN_MS = 60000L;
+    private static volatile long sLastBatteryRefreshMs = 0L;
     private static volatile boolean sReadingHealth;
     private static final Runnable QUERY_SYNC = new Runnable() {
         @Override
@@ -972,11 +975,105 @@ public final class MilinkWatchCard {
                     return override == null ? chain.proceed() : chain.proceed(override);
                 }
             });
+            Xp.log(TAG, "WatchCard batteryChargeHook mlBattery=" + sTargets.mlBatteryViewClass
+                    + "#" + sTargets.mlSetBatteryMethod + " hooked=" + (sMlSetBattery != null));
+            try {
+                Method onWinVis = findMethodInHierarchy(mlCls, "onWindowVisibilityChanged", int.class);
+                if (onWinVis != null) {
+                    onWinVis.setAccessible(true);
+                    module.hook(onWinVis).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            Object r = chain.proceed();
+                            try {
+                                Object arg0 = chain.getArg(0);
+                                Object self = chain.getThisObject();
+                                if (self instanceof View && arg0 instanceof Integer
+                                        && ((Integer) arg0) == View.VISIBLE) {
+                                    maybeTriggerBatteryRefresh((View) self, infoCls);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                            return r;
+                        }
+                    });
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method onAttach = findMethodInHierarchy(mlCls, "onAttachedToWindow");
+                if (onAttach != null) {
+                    onAttach.setAccessible(true);
+                    module.hook(onAttach).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            Object r = chain.proceed();
+                            try {
+                                Object self = chain.getThisObject();
+                                if (self instanceof View
+                                        && ((View) self).getWindowVisibility() == View.VISIBLE) {
+                                    maybeTriggerBatteryRefresh((View) self, infoCls);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                            return r;
+                        }
+                    });
+                }
+            } catch (Throwable ignored) {
+            }
         } catch (Throwable t) {
             Xp.log(TAG, "WatchCard batteryChargeHook failed: " + t.getMessage());
         }
-        Xp.log(TAG, "WatchCard batteryChargeHook mlBattery=" + sTargets.mlBatteryViewClass
-                + "#" + sTargets.mlSetBatteryMethod + " hooked=" + (sMlSetBattery != null));
+    }
+
+    private static Method findMethodInHierarchy(Class<?> cls, String name, Class<?>... params) {
+        Class<?> c = cls;
+        while (c != null && c != Object.class) {
+            try {
+                return c.getDeclaredMethod(name, params);
+            } catch (NoSuchMethodException ignored) {
+                c = c.getSuperclass();
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isScreenInteractive(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            return pm == null || pm.isInteractive();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static void maybeTriggerBatteryRefresh(View bv, Class<?> infoCls) {
+        if (!sOnline || bv == null || sBg == null) {
+            return;
+        }
+        if (findOurParentCardId(bv, infoCls) == null) {
+            return;
+        }
+        Context ctx = bv.getContext();
+        if (!isScreenInteractive(ctx)) {
+            return;
+        }
+        long nowElapsed = SystemClock.elapsedRealtime();
+        if (sLastBatteryRefreshMs != 0L && nowElapsed - sLastBatteryRefreshMs < BATTERY_REFRESH_COOLDOWN_MS) {
+            return;
+        }
+        sLastBatteryRefreshMs = nowElapsed;
+        final Context refreshCtx = sAppContext != null ? sAppContext : ctx;
+        sBg.post(new Runnable() {
+            @Override
+            public void run() {
+                WatchState.requestBatteryRefresh(refreshCtx);
+            }
+        });
     }
 
     private static String findOurParentCardId(View bv, Class<?> infoCls) {

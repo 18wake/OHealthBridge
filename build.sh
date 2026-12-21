@@ -8,7 +8,7 @@ SDK="$(cygpath -u "${ANDROID_HOME:-$ROOT/../analysis/tools/android-sdk}")"
 BT="$SDK/build-tools/36.0.0"
 AJAR="$SDK/platforms/android-34/android.jar"
 BUILD="$ROOT/build"
-OUT_APK="$ROOT/OHealthBridge-v2.100.53.apk"
+OUT_APK="$ROOT/OHealthBridge-v2.100.63.apk"
 KOTLIN_LIB="${KOTLIN_LIB:-}"
 if [ -z "$KOTLIN_LIB" ]; then
     PROFILE_DIR="$(cygpath -u "$USERPROFILE" 2>/dev/null || echo "$USERPROFILE")"

@@ -191,6 +191,18 @@ public final class FindWatchDispatcher {
         return Targets.primaryMessageApi();
     }
 
+    static boolean sendRawEvent(int svc, int cmd, byte[] payload) {
+        if (svc <= 0 || cmd <= 0 || !Targets.isCurrentConnected()) {
+            return false;
+        }
+        try {
+            return sendEvent(newEvent(svc, cmd, payload != null ? payload : new byte[0]));
+        } catch (Throwable t) {
+            Xp.log(TAG, "WatchCard sendRawEvent failed: " + t.getClass().getSimpleName());
+            return false;
+        }
+    }
+
     private static boolean sendEvent(Object event) {
         if (event == null) {
             return false;
@@ -296,7 +308,7 @@ public final class FindWatchDispatcher {
         return CMD_FIND_DEVICE;
     }
 
-    private static Object newEvent(int svc, int cmd, byte[] payload) throws Exception {
+    static Object newEvent(int svc, int cmd, byte[] payload) throws Exception {
         WatchCardHealthDexResolver.Targets targets = sTargets;
         String clsName = (targets != null && !targets.findMessageEventClass.isEmpty())
                 ? targets.findMessageEventClass

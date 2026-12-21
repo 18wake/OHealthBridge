@@ -32,7 +32,7 @@ import io.github.libxposed.api.XposedModule;
 final class WatchCardHealthDexResolver {
 
     private static final String TAG = "OHealthBridge.WatchCard";
-    private static final String SCHEMA_VERSION = "2";
+    private static final String SCHEMA_VERSION = "8";
     private static final String CACHE_FILE_NAME = "ohealth_bridge_watchcard_health_dexkit.properties";
 
     private static volatile boolean sNativeLoaded;
@@ -44,6 +44,9 @@ final class WatchCardHealthDexResolver {
     static final class Targets {
         String batteryBusinessClass = "";
         String batteryOnMessageMethod = "";
+        String batteryRequestMethod = "";
+        String batteryQueryClass = "";
+        String batteryQueryMethod = "";
 
         String eventExtClass = "";
         String isBatteryMethod = "";
@@ -89,7 +92,8 @@ final class WatchCardHealthDexResolver {
         if (cached != null) {
             Xp.log(TAG, "HealthDexKit: loaded cached targets stamp=" + apkStamp
                     + " findSender=" + cached.findSenderClass + "#" + cached.findSenderMethod
-                    + " findMsg=" + cached.findMessageEventClass);
+                    + " findMsg=" + cached.findMessageEventClass
+                    + " batQuery=" + cached.batteryQueryClass + "#" + cached.batteryQueryMethod);
             sCachedTargets = cached;
             return cached;
         }
@@ -141,7 +145,7 @@ final class WatchCardHealthDexResolver {
                 return targets;
             }
 
-            // 1. DMProto$BatteryInfo (parseFrom(byte[]) + getBatteryPercent():int)
+            // 1. DMProto$BatteryInfo (parseFrom(byte[]) + getBatteryPercent():int，显式排除 $Builder)
             MethodDataList getPctList = bridge.findMethod(FindMethod.create()
                     .matcher(MethodMatcher.create()
                             .name("getBatteryPercent")
@@ -149,61 +153,160 @@ final class WatchCardHealthDexResolver {
                             .returnType(int.class)));
             MethodData batteryGetPct = null;
             if (getPctList != null) {
+                MethodData bestNamedWithCaller = null;
+                MethodData bestNamed = null;
+                MethodData bestWithCaller = null;
+                MethodData firstNonBuilder = null;
                 for (MethodData md : getPctList) {
-                    if (md.getDescriptor() != null && md.getDescriptor().contains("BatteryInfo")) {
-                        batteryGetPct = md;
-                        break;
+                    String cls = md.getClassName();
+                    if (cls != null && cls.endsWith("$Builder")) {
+                        continue;
                     }
+                    if (firstNonBuilder == null) {
+                        firstNonBuilder = md;
+                    }
+                    boolean namedBatteryInfo = cls != null && cls.contains("BatteryInfo");
                     MethodDataList callers = md.getCallers();
-                    if (callers != null && !callers.isEmpty()) {
-                        batteryGetPct = md;
+                    boolean hasCallers = callers != null && !callers.isEmpty();
+                    if (namedBatteryInfo && hasCallers) {
+                        bestNamedWithCaller = md;
                         break;
+                    } else if (namedBatteryInfo && bestNamed == null) {
+                        bestNamed = md;
+                    } else if (hasCallers && bestWithCaller == null) {
+                        bestWithCaller = md;
                     }
                 }
-                if (batteryGetPct == null && !getPctList.isEmpty()) {
+                if (bestNamedWithCaller != null) {
+                    batteryGetPct = bestNamedWithCaller;
+                } else if (bestNamed != null) {
+                    batteryGetPct = bestNamed;
+                } else if (bestWithCaller != null) {
+                    batteryGetPct = bestWithCaller;
+                } else if (firstNonBuilder != null) {
+                    batteryGetPct = firstNonBuilder;
+                } else if (!getPctList.isEmpty()) {
                     batteryGetPct = getPctList.get(0);
                 }
             }
             if (batteryGetPct != null) {
                 targets.batteryInfoClass = batteryGetPct.getClassName();
                 targets.batteryGetPercentMethod = batteryGetPct.getMethodName();
-                MethodData parseFrom = bridge.findMethod(FindMethod.create()
+                MethodDataList parseFromList = bridge.findMethod(FindMethod.create()
                         .matcher(MethodMatcher.create()
                                 .declaredClass(targets.batteryInfoClass)
                                 .name("parseFrom")
-                                .paramTypes(byte[].class))).singleOrNull();
-                if (parseFrom != null) {
-                    targets.batteryParseFromMethod = parseFrom.getMethodName();
+                                .paramTypes(byte[].class)));
+                if (parseFromList != null && !parseFromList.isEmpty()) {
+                    targets.batteryParseFromMethod = parseFromList.get(0).getMethodName();
+                }
+                if (targets.batteryParseFromMethod.isEmpty()) {
+                    MethodDataList altParseList = bridge.findMethod(FindMethod.create()
+                            .matcher(MethodMatcher.create()
+                                    .declaredClass(targets.batteryInfoClass)
+                                    .paramTypes(byte[].class)
+                                    .returnType(targets.batteryInfoClass)));
+                    if (altParseList != null && !altParseList.isEmpty()) {
+                        MethodData chosen = altParseList.get(0);
+                        for (MethodData cand : altParseList) {
+                            if (java.lang.reflect.Modifier.isStatic(cand.getModifiers())) {
+                                chosen = cand;
+                                break;
+                            }
+                        }
+                        targets.batteryParseFromMethod = chosen.getMethodName();
+                    }
                 }
 
-                // 2. 通过 getBatteryPercent 调用方定位 BatteryBusiness.onMessageReceived(String, MessageEvent)
+                // 2. 通过 getBatteryPercent 调用方定位真正的 BatteryBusiness.onMessageReceived(String, MessageEvent)
+                //    排除 R8 合并的 OTATask 等无关回调，优先匹配 devicemanager/batterybusiness 或含 "batteryinfo:" 的类
                 MethodDataList callers = batteryGetPct.getCallers();
                 if (callers != null) {
+                    MethodData preferredCaller = null;
+                    MethodData nonOtaFallback = null;
+                    MethodData anyFallback = null;
                     for (MethodData caller : callers) {
                         List<String> pts = caller.getParamTypeNames();
-                        if (pts.size() == 2 && String.class.getName().equals(pts.get(0))) {
-                            targets.batteryBusinessClass = caller.getClassName();
-                            targets.batteryOnMessageMethod = caller.getMethodName();
-                            targets.messageEventClass = pts.get(1);
+                        if (pts.size() != 2 || !String.class.getName().equals(pts.get(0))) {
+                            continue;
+                        }
+                        if (anyFallback == null) {
+                            anyFallback = caller;
+                        }
+                        String cClsLow = caller.getClassName() != null
+                                ? caller.getClassName().toLowerCase(java.util.Locale.US) : "";
+                        boolean isOta = false;
+                        boolean isBatteryBiz = cClsLow.contains("devicemanager")
+                                || cClsLow.contains("batterybusiness");
+                        List<String> strs = caller.getUsingStrings();
+                        if (strs != null) {
+                            for (String s : strs) {
+                                if (s == null) {
+                                    continue;
+                                }
+                                String sl = s.toLowerCase(java.util.Locale.US);
+                                if (sl.contains("otatask") || sl.contains("ota read batteryinfo")) {
+                                    isOta = true;
+                                }
+                                if (sl.contains("batteryinfo:") || sl.contains("update battery not find")) {
+                                    isBatteryBiz = true;
+                                }
+                            }
+                        }
+                        if (isBatteryBiz && !isOta) {
+                            preferredCaller = caller;
+                            break;
+                        }
+                        if (!isOta && nonOtaFallback == null) {
+                            nonOtaFallback = caller;
+                        }
+                    }
+                    MethodData chosenCaller = preferredCaller != null ? preferredCaller
+                            : (nonOtaFallback != null ? nonOtaFallback : anyFallback);
+                    if (chosenCaller != null) {
+                        List<String> pts = chosenCaller.getParamTypeNames();
+                        targets.batteryBusinessClass = chosenCaller.getClassName();
+                        targets.batteryOnMessageMethod = chosenCaller.getMethodName();
+                        targets.messageEventClass = pts.get(1);
 
-                            // 从 onMessageReceived 的调用链定位 isBattery(MessageEvent)->boolean 与 getData()->byte[]
-                            MethodDataList invokes = caller.getInvokes();
-                            if (invokes != null) {
-                                for (MethodData inv : invokes) {
-                                    List<String> invPts = inv.getParamTypeNames();
-                                    if (invPts.size() == 1
-                                            && targets.messageEventClass.equals(invPts.get(0))
-                                            && "boolean".equals(inv.getReturnTypeName())) {
-                                        targets.eventExtClass = inv.getClassName();
-                                        targets.isBatteryMethod = inv.getMethodName();
-                                    } else if (invPts.isEmpty()
-                                            && targets.messageEventClass.equals(inv.getClassName())
-                                            && "byte[]".equals(inv.getReturnTypeName())) {
-                                        targets.messageEventGetDataMethod = inv.getMethodName();
+                        // 从 onMessageReceived 的调用链定位 isBattery(MessageEvent)->boolean 与 getData()->byte[]
+                        MethodDataList invokes = chosenCaller.getInvokes();
+                        if (invokes != null) {
+                            for (MethodData inv : invokes) {
+                                List<String> invPts = inv.getParamTypeNames();
+                                if (invPts.size() == 1
+                                        && targets.messageEventClass.equals(invPts.get(0))
+                                        && "boolean".equals(inv.getReturnTypeName())) {
+                                    targets.eventExtClass = inv.getClassName();
+                                    targets.isBatteryMethod = inv.getMethodName();
+                                } else if (invPts.isEmpty()
+                                        && targets.messageEventClass.equals(inv.getClassName())
+                                        && "byte[]".equals(inv.getReturnTypeName())) {
+                                    targets.messageEventGetDataMethod = inv.getMethodName();
+                                }
+                            }
+                        }
+                        if (targets.isBatteryMethod.isEmpty()) {
+                            MethodDataList upCallers = chosenCaller.getCallers();
+                            if (upCallers != null) {
+                                outerUp:
+                                for (MethodData up : upCallers) {
+                                    MethodDataList upInvokes = up.getInvokes();
+                                    if (upInvokes == null) {
+                                        continue;
+                                    }
+                                    for (MethodData inv : upInvokes) {
+                                        List<String> invPts = inv.getParamTypeNames();
+                                        if (invPts.size() == 1
+                                                && targets.messageEventClass.equals(invPts.get(0))
+                                                && "boolean".equals(inv.getReturnTypeName())) {
+                                            targets.eventExtClass = inv.getClassName();
+                                            targets.isBatteryMethod = inv.getMethodName();
+                                            break outerUp;
+                                        }
                                     }
                                 }
                             }
-                            break;
                         }
                     }
                 }
@@ -369,11 +472,195 @@ final class WatchCardHealthDexResolver {
                 }
             }
 
+            // 6b. 从 BatteryBusiness 中寻找主动查询电量方法（优先 2 参 (String, callback) 如 g.o(mac, null)，其次 0 参，最后 1 参 (String)）
+            if (!targets.batteryBusinessClass.isEmpty()) {
+                MethodDataList bizMethods = bridge.findMethod(FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                                .declaredClass(targets.batteryBusinessClass)));
+                String bestTwoArg = "";
+                String bestZeroArg = "";
+                String bestStrArg = "";
+                boolean bestZeroSends = false;
+                boolean bestStrSends = false;
+                if (bizMethods != null) {
+                    for (MethodData md : bizMethods) {
+                        String mName = md.getMethodName();
+                        if ("<init>".equals(mName) || "<clinit>".equals(mName)
+                                || mName.equals(targets.batteryOnMessageMethod)) {
+                            continue;
+                        }
+                        if (!"void".equals(md.getReturnTypeName())) {
+                            continue;
+                        }
+                        List<String> pts = md.getParamTypeNames();
+                        boolean isTwoArg = pts.size() == 2
+                                && String.class.getName().equals(pts.get(0))
+                                && !targets.messageEventClass.equals(pts.get(1))
+                                && !targets.findMessageEventClass.equals(pts.get(1))
+                                && isNonPrimitiveTypeName(pts.get(1));
+                        boolean isZero = pts.isEmpty();
+                        boolean isOneStr = pts.size() == 1 && String.class.getName().equals(pts.get(0));
+                        if (!isTwoArg && !isZero && !isOneStr) {
+                            continue;
+                        }
+                        boolean sendsEvent = invokesMessageSend(md, targets);
+                        if (isTwoArg && sendsEvent) {
+                            bestTwoArg = mName;
+                            break;
+                        }
+                        boolean mentionsQueryBat = false;
+                        boolean mentionsBat = false;
+                        if (!sendsEvent) {
+                            List<String> strs = md.getUsingStrings();
+                            if (strs != null) {
+                                for (String s : strs) {
+                                    if (s == null) {
+                                        continue;
+                                    }
+                                    String sl = s.toLowerCase(java.util.Locale.US);
+                                    if (sl.contains("querybattery")) {
+                                        mentionsQueryBat = true;
+                                        mentionsBat = true;
+                                        break;
+                                    }
+                                    if (sl.contains("battery")) {
+                                        mentionsBat = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (isZero && (sendsEvent || mentionsQueryBat)) {
+                            if (bestZeroArg.isEmpty() || (sendsEvent && !bestZeroSends)) {
+                                bestZeroArg = mName;
+                                bestZeroSends = sendsEvent;
+                            }
+                        } else if (isOneStr && (sendsEvent || mentionsBat)) {
+                            if (bestStrArg.isEmpty() || (sendsEvent && !bestStrSends)) {
+                                bestStrArg = mName;
+                                bestStrSends = sendsEvent;
+                            }
+                        }
+                    }
+                }
+                if (!bestTwoArg.isEmpty()) {
+                    targets.batteryRequestMethod = bestTwoArg;
+                } else if (!bestZeroArg.isEmpty()) {
+                    targets.batteryRequestMethod = bestZeroArg;
+                } else {
+                    targets.batteryRequestMethod = bestStrArg;
+                }
+            }
+
+            // 7. 通过 findSender 调用方（以及兜底字符串搜索）定位主动查询手表电量方法
+            if (!targets.findSenderClass.isEmpty() && !targets.findSenderMethod.isEmpty()) {
+                MethodMatcher senderMatcher = MethodMatcher.create()
+                        .declaredClass(targets.findSenderClass)
+                        .name(targets.findSenderMethod)
+                        .paramCount(1);
+                if (!targets.findMessageEventClass.isEmpty()) {
+                    senderMatcher.paramTypes(targets.findMessageEventClass);
+                }
+                MethodDataList senders = bridge.findMethod(FindMethod.create().matcher(senderMatcher));
+                if (senders != null && !senders.isEmpty()) {
+                    String bestZeroCls = "";
+                    String bestZeroM = "";
+                    String bestStrCls = "";
+                    String bestStrM = "";
+                    for (MethodData sm : senders) {
+                        MethodDataList callers = sm.getCallers();
+                        if (callers == null) {
+                            continue;
+                        }
+                        for (MethodData caller : callers) {
+                            String cCls = caller.getClassName();
+                            String cName = caller.getMethodName();
+                            if ("<init>".equals(cName) || "<clinit>".equals(cName)) {
+                                continue;
+                            }
+                            if (isExcludedQueryClass(cCls)) {
+                                continue;
+                            }
+                            List<String> pts = caller.getParamTypeNames();
+                            boolean isZero = pts.isEmpty();
+                            boolean isOneStr = pts.size() == 1 && String.class.getName().equals(pts.get(0));
+                            if (!isZero && !isOneStr) {
+                                continue;
+                            }
+                            String clsLow = cCls.toLowerCase(java.util.Locale.US);
+                            String nameLow = cName.toLowerCase(java.util.Locale.US);
+                            if (nameLow.contains("finddevice") || nameLow.contains("findwatch")) {
+                                continue;
+                            }
+                            boolean hit = clsLow.contains("battery") || nameLow.contains("battery")
+                                    || nameLow.contains("getbattery") || nameLow.contains("requestbattery")
+                                    || nameLow.contains("querybattery");
+                            if (!hit) {
+                                List<String> strs = caller.getUsingStrings();
+                                if (strs != null) {
+                                    for (String s : strs) {
+                                        if (s == null) continue;
+                                        String sl = s.toLowerCase(java.util.Locale.US);
+                                        if (sl.contains("finddevice") || sl.contains("findwatch")) {
+                                            hit = false;
+                                            break;
+                                        }
+                                        if (sl.contains("battery") || sl.contains("getbattery")
+                                                || sl.contains("requestbattery") || sl.contains("querybattery")) {
+                                            hit = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if (hit) {
+                                if (isZero && bestZeroCls.isEmpty()) {
+                                    bestZeroCls = cCls;
+                                    bestZeroM = cName;
+                                } else if (isOneStr && bestStrCls.isEmpty()) {
+                                    bestStrCls = cCls;
+                                    bestStrM = cName;
+                                }
+                            }
+                        }
+                    }
+                    if (!bestZeroCls.isEmpty()) {
+                        targets.batteryQueryClass = bestZeroCls;
+                        targets.batteryQueryMethod = bestZeroM;
+                    } else if (!bestStrCls.isEmpty()) {
+                        targets.batteryQueryClass = bestStrCls;
+                        targets.batteryQueryMethod = bestStrM;
+                    }
+                }
+            }
+            if (targets.batteryQueryClass.isEmpty()) {
+                String[] keys = new String[]{"getBattery", "requestBattery", "queryBattery"};
+                outer:
+                for (String key : keys) {
+                    MethodDataList list = bridge.findMethod(FindMethod.create()
+                            .matcher(MethodMatcher.create().addUsingString(key)));
+                    if (list == null) continue;
+                    for (MethodData md : list) {
+                        String mName = md.getMethodName();
+                        if ("<init>".equals(mName) || "<clinit>".equals(mName)) continue;
+                        if (isExcludedQueryClass(md.getClassName())) continue;
+                        if (!invokesMessageSend(md, targets)) continue;
+                        List<String> pts = md.getParamTypeNames();
+                        if (pts.isEmpty() || (pts.size() == 1 && String.class.getName().equals(pts.get(0)))) {
+                            targets.batteryQueryClass = md.getClassName();
+                            targets.batteryQueryMethod = mName;
+                            break outer;
+                        }
+                    }
+                }
+            }
+
             long cost = System.currentTimeMillis() - startMs;
             Xp.log(TAG, "HealthDexKit resolved in " + cost + "ms:"
                     + " batteryBiz=" + targets.batteryBusinessClass + "#" + targets.batteryOnMessageMethod
+                    + " batReq=" + targets.batteryRequestMethod
+                    + " batQuery=" + targets.batteryQueryClass + "#" + targets.batteryQueryMethod
                     + " ext=" + targets.eventExtClass + "#" + targets.isBatteryMethod
                     + " info=" + targets.batteryInfoClass
+                    + " parseFrom=" + targets.batteryParseFromMethod
                     + " udi=" + targets.userDeviceInfoClass
                     + " dm=" + targets.dmHeytapClass
                     + " msg=" + targets.messageEventClass
@@ -384,6 +671,78 @@ final class WatchCardHealthDexResolver {
             Log.w(TAG, "HealthDexKit scan error: " + t.getMessage(), t);
         }
         return targets;
+    }
+
+    private static boolean isNonPrimitiveTypeName(String typeName) {
+        if (typeName == null || typeName.isEmpty()) {
+            return false;
+        }
+        return !"boolean".equals(typeName)
+                && !"byte".equals(typeName)
+                && !"short".equals(typeName)
+                && !"char".equals(typeName)
+                && !"int".equals(typeName)
+                && !"long".equals(typeName)
+                && !"float".equals(typeName)
+                && !"double".equals(typeName)
+                && !"void".equals(typeName);
+    }
+
+    private static boolean isExcludedQueryClass(String clsName) {
+        if (clsName == null || clsName.isEmpty()) {
+            return true;
+        }
+        String low = clsName.toLowerCase(java.util.Locale.US);
+        return low.contains("schoolmode")
+                || low.contains("finddevice")
+                || low.contains("findwatch")
+                || low.contains("settings.watch.")
+                || low.contains(".ui.")
+                || low.contains("activity")
+                || low.contains("fragment")
+                || low.contains("adapter")
+                || low.contains("dialog")
+                || low.contains("widget");
+    }
+
+    private static boolean invokesMessageSend(MethodData md, Targets targets) {
+        if (md == null) {
+            return false;
+        }
+        MethodDataList inv = md.getInvokes();
+        if (inv == null) {
+            return false;
+        }
+        for (MethodData i : inv) {
+            if (i.getParamCount() == 3) {
+                List<String> ipts = i.getParamTypeNames();
+                if (ipts.size() == 3 && "int".equals(ipts.get(0))
+                        && "int".equals(ipts.get(1)) && "byte[]".equals(ipts.get(2))) {
+                    return true;
+                }
+            }
+            if (!targets.findSenderClass.isEmpty() && !targets.findSenderMethod.isEmpty()
+                    && targets.findSenderClass.equals(i.getClassName())
+                    && targets.findSenderMethod.equals(i.getMethodName())) {
+                return true;
+            }
+            List<String> ipts = i.getParamTypeNames();
+            if (!targets.messageEventClass.isEmpty()) {
+                for (String p : ipts) {
+                    if (targets.messageEventClass.equals(p)) {
+                        return true;
+                    }
+                }
+            }
+            if (!targets.findMessageEventClass.isEmpty()) {
+                for (String p : ipts) {
+                    if (targets.findMessageEventClass.equals(p)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static File getCacheFile(ApplicationInfo appInfo) {
@@ -407,6 +766,9 @@ final class WatchCardHealthDexResolver {
         Targets t = new Targets();
         t.batteryBusinessClass = props.getProperty("batteryBusinessClass", "");
         t.batteryOnMessageMethod = props.getProperty("batteryOnMessageMethod", "");
+        t.batteryRequestMethod = props.getProperty("batteryRequestMethod", "");
+        t.batteryQueryClass = props.getProperty("batteryQueryClass", "");
+        t.batteryQueryMethod = props.getProperty("batteryQueryMethod", "");
         t.eventExtClass = props.getProperty("eventExtClass", "");
         t.isBatteryMethod = props.getProperty("isBatteryMethod", "");
         t.batteryInfoClass = props.getProperty("batteryInfoClass", "");
@@ -437,6 +799,9 @@ final class WatchCardHealthDexResolver {
             props.setProperty("apkStamp", apkStamp);
             props.setProperty("batteryBusinessClass", t.batteryBusinessClass);
             props.setProperty("batteryOnMessageMethod", t.batteryOnMessageMethod);
+            props.setProperty("batteryRequestMethod", t.batteryRequestMethod);
+            props.setProperty("batteryQueryClass", t.batteryQueryClass);
+            props.setProperty("batteryQueryMethod", t.batteryQueryMethod);
             props.setProperty("eventExtClass", t.eventExtClass);
             props.setProperty("isBatteryMethod", t.isBatteryMethod);
             props.setProperty("batteryInfoClass", t.batteryInfoClass);

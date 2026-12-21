@@ -7,7 +7,11 @@ import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.text.Editable;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -202,6 +206,12 @@ public class ConfigActivity extends Activity {
         final boolean[] vAudioBridge = {draftValues.getBoolean(Config.AUDIO_BRIDGE_KEY, uiPrefs.getBoolean(Config.AUDIO_BRIDGE_KEY, true))};
         final boolean[] vAudioPreferPhone = {draftValues.getBoolean(Config.AUDIO_PREFER_PHONE_KEY, uiPrefs.getBoolean(Config.AUDIO_PREFER_PHONE_KEY, true))};
         final boolean[] vWatchCard = {draftValues.getBoolean(Config.WATCH_CARD_KEY, uiPrefs.getBoolean(Config.WATCH_CARD_KEY, true))};
+        final boolean[] vWatchLowBattery = {draftValues.getBoolean(Config.WATCH_LOW_BATTERY_KEY,
+                uiPrefs.getBoolean(Config.WATCH_LOW_BATTERY_KEY, false))};
+        final int[] vWatchLowBatteryThreshold = {Config.clampWatchLowBatteryThreshold(
+                draftValues.getInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY,
+                        uiPrefs.getInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY,
+                                Config.DEFAULT_WATCH_LOW_BATTERY_THRESHOLD)))};
         final boolean[] vHourlyCharts = {draftValues.getBoolean(Config.HOURLY_CHARTS_KEY,
                 uiPrefs.getBoolean(Config.HOURLY_CHARTS_KEY, false))};
         final boolean[] vAutoSnore = {draftValues.getBoolean(Config.AUTO_SNORE_KEY,
@@ -280,6 +290,78 @@ public class ConfigActivity extends Activity {
                         draftValues.putBoolean(Config.WATCH_CARD_KEY, checked);
                     }
                 }));
+        final LinearLayout lowBatSubContainer = new LinearLayout(this);
+        lowBatSubContainer.setOrientation(LinearLayout.VERTICAL);
+        lowBatSubContainer.setVisibility(vWatchLowBattery[0] ? View.VISIBLE : View.GONE);
+        Miuix.addDivider(this, lowBatSubContainer);
+        LinearLayout lowBatPanel = new LinearLayout(this);
+        lowBatPanel.setOrientation(LinearLayout.VERTICAL);
+        lowBatPanel.setPadding(Miuix.dp(this, 68), Miuix.dp(this, 10),
+                Miuix.dp(this, 18), Miuix.dp(this, 12));
+        LinearLayout lowBatHeader = new LinearLayout(this);
+        lowBatHeader.setOrientation(LinearLayout.HORIZONTAL);
+        lowBatHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TextView lowBatLabel = label("提醒阈值", 13, Miuix.textMain(this), false);
+        lowBatHeader.addView(lowBatLabel, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        final EditText lowBatInput = Miuix.edit(this, String.valueOf(vWatchLowBatteryThreshold[0]));
+        lowBatInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        lowBatInput.setGravity(Gravity.CENTER);
+        lowBatInput.setSingleLine(true);
+        lowBatInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3)});
+        LinearLayout.LayoutParams lowBatInputLp = new LinearLayout.LayoutParams(
+                Miuix.dp(this, 72), LinearLayout.LayoutParams.WRAP_CONTENT);
+        lowBatInputLp.rightMargin = Miuix.dp(this, 6);
+        lowBatHeader.addView(lowBatInput, lowBatInputLp);
+        TextView lowBatUnit = label("%", 13, Miuix.textMain(this), true);
+        lowBatHeader.addView(lowBatUnit);
+        lowBatPanel.addView(lowBatHeader);
+        TextView lowBatNote = label(
+                "支持 1%～100% 自定义填写（默认 20%）。开启后会每 12 分钟后台轮询查询手表电量，略微增加手表耗电；关闭后仅下拉设备中心时按需刷新。",
+                11, Miuix.textSub(this), false);
+        LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        noteLp.topMargin = Miuix.dp(this, 6);
+        lowBatPanel.addView(lowBatNote, noteLp);
+        lowBatSubContainer.addView(lowBatPanel);
+
+        Miuix.addDivider(this, cardFn);
+        final View lowBatSwitchRow = homeSwitchRow("⚡", "手表低电量提醒",
+                "电量 ≤ " + vWatchLowBatteryThreshold[0] + "% 时手机通知；每 12 分钟后台查一次电量（略微影响耗电）",
+                vWatchLowBattery[0], new Miuix.SwitchRowListener() {
+                    public void onChanged(boolean checked) {
+                        vWatchLowBattery[0] = checked;
+                        draftValues.putBoolean(Config.WATCH_LOW_BATTERY_KEY, checked);
+                        lowBatSubContainer.setVisibility(checked ? View.VISIBLE : View.GONE);
+                    }
+                });
+        final TextView lowBatSubtitleView = (TextView) ((LinearLayout) ((LinearLayout) lowBatSwitchRow).getChildAt(1)).getChildAt(1);
+        lowBatInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                String raw = s == null ? "" : s.toString().trim();
+                if (raw.isEmpty()) {
+                    return;
+                }
+                try {
+                    int val = Config.clampWatchLowBatteryThreshold(Integer.parseInt(raw));
+                    vWatchLowBatteryThreshold[0] = val;
+                    draftValues.putInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY, val);
+                    lowBatSubtitleView.setText("电量 ≤ " + val + "% 时手机通知；每 12 分钟后台查一次电量（略微影响耗电）");
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        });
+        cardFn.addView(lowBatSwitchRow);
+        cardFn.addView(lowBatSubContainer);
         Miuix.addDivider(this, cardFn);
         cardFn.addView(homeSwitchRow("▥", "24 小时分时图（实验）", "仅作用于图表界面；关闭时保持原样",
                 vHourlyCharts[0], new Miuix.SwitchRowListener() {
@@ -513,10 +595,24 @@ public class ConfigActivity extends Activity {
         save.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                String rawTh = lowBatInput.getText().toString().trim();
+                int thVal = Config.DEFAULT_WATCH_LOW_BATTERY_THRESHOLD;
+                if (!rawTh.isEmpty()) {
+                    try {
+                        thVal = Integer.parseInt(rawTh);
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                thVal = Config.clampWatchLowBatteryThreshold(thVal);
+                vWatchLowBatteryThreshold[0] = thVal;
+                if (!String.valueOf(thVal).equals(rawTh)) {
+                    lowBatInput.setText(String.valueOf(thVal));
+                }
                 saveConfigToHealth(vEnabled[0], vDnd[0], alarmSwitch.isChecked(),
                         vAny[0], vRoot[0], editPkgs.getText().toString().trim(), vFocus[0],
                         vNativeSeedling[0], vCamera[0], vBattery[0], vMusic[0], vAudioBridge[0], vAudioPreferPhone[0],
-                        vWatchCard[0], vHourlyCharts[0], vAutoSnore[0]);
+                        vWatchCard[0], vWatchLowBattery[0], thVal,
+                        vHourlyCharts[0], vAutoSnore[0]);
             }
         });
         if (savedInstanceState != null && savedInstanceState.getBoolean("settingsPage", false)) {
@@ -623,7 +719,8 @@ public class ConfigActivity extends Activity {
                                     boolean anyPkg, boolean root, String pkgs, boolean fluidSync,
                                     boolean nativeSeedling, boolean camera, boolean battery, boolean music,
                                     boolean audioBridge, boolean audioPreferPhone,
-                                    boolean watchCard, boolean hourlyCharts, boolean autoSnore) {
+                                    boolean watchCard, boolean watchLowBattery, int watchLowBatteryThreshold,
+                                    boolean hourlyCharts, boolean autoSnore) {
         boolean updateAlarm = alarmEdited;
         int revision = ++alarmEditRevision;
         // 目标 prefs XML（SharedPreferences 格式）
@@ -643,6 +740,8 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"").append(Config.AUDIO_BRIDGE_KEY).append("\" value=\"").append(audioBridge).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.AUDIO_PREFER_PHONE_KEY).append("\" value=\"").append(audioBridge && audioPreferPhone).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.WATCH_CARD_KEY).append("\" value=\"").append(watchCard).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.WATCH_LOW_BATTERY_KEY).append("\" value=\"").append(watchLowBattery).append("\" />\n");
+        x.append("    <int name=\"").append(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY).append("\" value=\"").append(Config.clampWatchLowBatteryThreshold(watchLowBatteryThreshold)).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.HOURLY_CHARTS_KEY).append("\" value=\"").append(hourlyCharts).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.AUTO_SNORE_KEY).append("\" value=\"").append(autoSnore).append("\" />\n");
         x.append("    <boolean name=\"any_package\" value=\"").append(anyPkg).append("\" />\n");
@@ -794,6 +893,8 @@ public class ConfigActivity extends Activity {
                         .putBoolean(Config.AUDIO_BRIDGE_KEY, audioBridge)
                         .putBoolean(Config.AUDIO_PREFER_PHONE_KEY, audioPreferPhone)
                         .putBoolean(Config.WATCH_CARD_KEY, watchCard)
+                        .putBoolean(Config.WATCH_LOW_BATTERY_KEY, watchLowBattery)
+                        .putInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY, Config.clampWatchLowBatteryThreshold(watchLowBatteryThreshold))
                         .putBoolean(Config.HOURLY_CHARTS_KEY, hourlyCharts)
                         .putBoolean(Config.AUTO_SNORE_KEY, autoSnore)
                         .putBoolean("any_package", anyPkg).putBoolean("root_fallback", root)

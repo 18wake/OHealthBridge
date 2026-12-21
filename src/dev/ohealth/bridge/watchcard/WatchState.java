@@ -20,6 +20,7 @@ public final class WatchState {
     public static final Uri STATE_URI = Uri.parse("content://" + AUTHORITY + "/state");
     public static final String ACTION_FIND = "dev.ohealth.bridge.FIND_WATCH";
     public static final String ACTION_STATE_CHANGED = "dev.ohealth.bridge.WATCH_STATE_CHANGED";
+    public static final String ACTION_REFRESH_BATTERY = "dev.ohealth.bridge.REFRESH_WATCH_BATTERY";
 
     private static final long CACHE_TTL_MS = 2000L;
     private static volatile BatterySnapshot sCached;
@@ -151,6 +152,19 @@ public final class WatchState {
             }
             Intent i = new Intent(ACTION_STATE_CHANGED);
             i.setPackage(WatchPolicy.MILINK);
+            c.sendBroadcast(i);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void requestBatteryRefresh(Context explicitCtx) {
+        try {
+            Context c = explicitCtx != null ? explicitCtx : context();
+            if (c == null) {
+                return;
+            }
+            Intent i = new Intent(ACTION_REFRESH_BATTERY);
+            i.setPackage(Config.TARGET_PKG);
             c.sendBroadcast(i);
         } catch (Throwable ignored) {
         }
