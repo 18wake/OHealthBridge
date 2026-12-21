@@ -1,0 +1,83 @@
+name: Build signed APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    if: github.repository == '18wake/OHealthBridge' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download the official Release APK for certificate verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download --repo 18wake/OHealthBridge --pattern '*.apk' --output "$RUNNER_TEMP/reference.apk"
+
+      - name: Prepare Android SDK and Kotlin 1.9.23
+        run: |
+          set -euo pipefail
+          sdk="$(cygpath -u "$ANDROID_HOME")"
+          if [[ ! -f "$sdk/platforms/android-34/android.jar" || ! -f "$sdk/build-tools/36.0.0/aapt.exe" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager.bat" 'platforms;android-34' 'build-tools;36.0.0'
+          fi
+          cd "$(cygpath -u "$RUNNER_TEMP")"
+          curl -fsSL --retry 3 https://services.gradle.org/distributions/gradle-8.9-bin.zip -o gradle.zip
+          echo 'd725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab  gradle.zip' | sha256sum -c -
+          unzip -q gradle.zip 'gradle-8.9/lib/*'
+          echo "KOTLIN_LIB=$PWD/gradle-8.9/lib" >> "$GITHUB_ENV"
+
+      - name: Compile and align without credentials
+        run: bash build.sh --compile-only
+
+      - name: Sign and verify against the official Release
+        id: sign
+        env:
+          OHEALTH_KEYSTORE_BASE64: ${{ secrets.OHEALTH_KEYSTORE_BASE64 }}
+          OHEALTH_KS_PASS: ${{ secrets.OHEALTH_KS_PASS }}
+          OHEALTH_KEY_ALIAS: ${{ secrets.OHEALTH_KEY_ALIAS }}
+          OHEALTH_KEY_PASS: ${{ secrets.OHEALTH_KEY_PASS }}
+        run: |
+          set +x
+          set -euo pipefail
+          : "${OHEALTH_KEYSTORE_BASE64:?Missing OHEALTH_KEYSTORE_BASE64}"
+          : "${OHEALTH_KS_PASS:?Missing OHEALTH_KS_PASS}"
+          umask 077
+          tmp="$(cygpath -u "$RUNNER_TEMP")"
+          export OHEALTH_RELEASE_APK="$tmp/reference.apk"
+          test -s "$OHEALTH_RELEASE_APK"
+          OHEALTH_KEYSTORE="$(mktemp "$tmp/ohb.XXXXXXXX")"
+          export OHEALTH_KEYSTORE
+          trap 'rm -f -- "$OHEALTH_KEYSTORE"' EXIT
+          printf '%s' "$OHEALTH_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$OHEALTH_KEYSTORE"
+          unset OHEALTH_KEYSTORE_BASE64
+          test -s "$OHEALTH_KEYSTORE"
+          bash build.sh --sign-only
+          apks=(OHealthBridge-v*.apk)
+          [[ ${#apks[@]} == 1 && -s "${apks[0]}" ]]
+          echo "apk=${apks[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: OHealthBridge-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.sign.outputs.apk }}
+          if-no-files-found: error
+          retention-days: 7
