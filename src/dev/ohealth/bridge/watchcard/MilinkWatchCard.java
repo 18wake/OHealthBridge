@@ -17,7 +17,9 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.widget.TextView;
 
 import org.json.JSONObject;
 
@@ -60,7 +62,7 @@ public final class MilinkWatchCard {
 
     private static final long SYNC_THROTTLE_MS = 2000L;
     private static final long PERIODIC_SYNC_MS = 15000L;
-    private static final long BATTERY_REFRESH_COOLDOWN_MS = 60000L;
+    private static final long BATTERY_REFRESH_COOLDOWN_MS = 30000L;
     private static volatile long sLastBatteryRefreshMs = 0L;
     private static volatile boolean sReadingHealth;
     private static final Runnable QUERY_SYNC = new Runnable() {
@@ -272,6 +274,8 @@ public final class MilinkWatchCard {
         int pct = snap.percent;
         String normMac = WatchPolicy.normalize(snap.mac);
 
+        String prevBatteryText = sBatteryText;
+        int prevPct = parsePercent(prevBatteryText);
         String text = pct >= 0 ? String.valueOf(pct) : "0";
         String column = pct >= 0
                 ? "[" + String.format(Locale.US, "%.2f", pct / 100.0) + "]"
@@ -334,8 +338,8 @@ public final class MilinkWatchCard {
         final String cardId = WatchPolicy.CARD_PREFIX + normMac.toLowerCase(Locale.US);
         boolean switched = !cardId.equals(sLastCardId);
         sLastCardId = cardId;
-        if (switched || prevCharging != sBatteryCharging) {
-            refreshWatchViewsCharging(cardId);
+        if (switched || prevCharging != sBatteryCharging || !text.equals(prevBatteryText)) {
+            refreshWatchViewsBattery(cardId, prevPct, pct);
         }
         final String watchTitle = !snap.model.isEmpty() ? snap.model : "OPPO Watch";
         final String formattedMac = WatchState.formatMac(normMac);
@@ -953,21 +957,33 @@ public final class MilinkWatchCard {
                                 if (id == null) sActiveBatteryViews.remove(bv);
                                 else sActiveBatteryViews.put(bv, id);
                             }
+                            Integer pctOverride = null;
                             Boolean charging = null;
                             if (id != null && sLastSyncMs == 0L) {
                                 // UI 首次绑定可能早于 init 同步。仅使用本卡有效快照，不改全局状态。
                                 WatchState.BatterySnapshot snap = WatchState.readBatterySnapshot(bv.getContext());
                                 if (WatchPolicy.matchesOnlineCard(id, snap.mac, snap.percent, snap.ts,
                                         System.currentTimeMillis())) {
-                                    charging = snap.charging;
+                                    pctOverride = Integer.valueOf(snap.percent);
+                                    charging = Boolean.valueOf(snap.charging);
                                 }
                             }
-                            if (sLastSyncMs != 0L) {
-                                charging = sOnline && id != null && id.equals(sLastCardId)
-                                        ? Boolean.valueOf(sBatteryCharging) : null;
+                            if (sLastSyncMs != 0L && sOnline && id != null && id.equals(sLastCardId)) {
+                                int curPct = parsePercent(sBatteryText);
+                                if (curPct >= 0) {
+                                    pctOverride = Integer.valueOf(curPct);
+                                }
+                                charging = Boolean.valueOf(sBatteryCharging);
                             }
-                            if (charging != null && !charging.equals(chain.getArg(1))) {
-                                override = new Object[]{chain.getArg(0), charging};
+                            Object arg0 = chain.getArg(0);
+                            Object arg1 = chain.getArg(1);
+                            boolean pctDiff = pctOverride != null && !pctOverride.equals(arg0);
+                            boolean chgDiff = charging != null && !charging.equals(arg1);
+                            if (pctDiff || chgDiff) {
+                                override = new Object[]{
+                                        pctOverride != null ? pctOverride : arg0,
+                                        charging != null ? charging : arg1
+                                };
                             }
                         }
                     } catch (Throwable ignored) {
@@ -1055,10 +1071,16 @@ public final class MilinkWatchCard {
         if (!sOnline || bv == null || sBg == null) {
             return;
         }
-        if (findOurParentCardId(bv, infoCls) == null) {
+        String cardId = findOurParentCardId(bv, infoCls);
+        if (cardId == null) {
             return;
         }
+        synchronized (sActiveBatteryViews) {
+            sActiveBatteryViews.put(bv, cardId);
+        }
         Context ctx = bv.getContext();
+        final Context refreshCtx = sAppContext != null ? sAppContext : ctx;
+        registerStateReceiver(refreshCtx);
         if (!isScreenInteractive(ctx)) {
             return;
         }
@@ -1067,7 +1089,6 @@ public final class MilinkWatchCard {
             return;
         }
         sLastBatteryRefreshMs = nowElapsed;
-        final Context refreshCtx = sAppContext != null ? sAppContext : ctx;
         sBg.post(new Runnable() {
             @Override
             public void run() {
@@ -1090,15 +1111,23 @@ public final class MilinkWatchCard {
         return null;
     }
 
-    private static void refreshWatchViewsCharging(final String targetId) {
+    private static int parsePercent(String text) {
+        if (text == null || text.isEmpty()) {
+            return -1;
+        }
+        try {
+            int val = Integer.parseInt(text);
+            return (val >= 0 && val <= 100) ? val : -1;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static void refreshWatchViewsBattery(final String targetId, final int prevPct, final int newPct) {
         if (sMlSetBattery == null) {
             return;
         }
-        int pctVal = -1;
-        try {
-            pctVal = Integer.parseInt(sBatteryText);
-        } catch (Throwable ignored) {
-        }
+        int pctVal = newPct >= 0 && newPct <= 100 ? newPct : parsePercent(sBatteryText);
         if (pctVal < 0) {
             return;
         }
@@ -1114,6 +1143,8 @@ public final class MilinkWatchCard {
         }
         final Integer pctArg = Integer.valueOf(pctVal);
         final Boolean chargingArg = Boolean.valueOf(sBatteryCharging);
+        final String oldLabel = prevPct >= 0 ? (prevPct + "%") : null;
+        final String newLabel = pctVal + "%";
         for (final View v : views) {
             v.post(new Runnable() {
                 @Override
@@ -1127,11 +1158,50 @@ public final class MilinkWatchCard {
                                 || chargingArg.booleanValue() != sBatteryCharging
                                 || !pctArg.toString().equals(sBatteryText)) return;
                         sMlSetBattery.invoke(v, pctArg, chargingArg);
+                        v.invalidate();
+                        if (oldLabel != null && !oldLabel.equals(newLabel)) {
+                            updateSiblingBatteryText(v, oldLabel, newLabel);
+                        }
                     } catch (Throwable ignored) {
                     }
                 }
             });
         }
+    }
+
+    private static void updateSiblingBatteryText(View bv, String oldLabel, String newLabel) {
+        ViewParent p = bv.getParent();
+        for (int depth = 0; depth < 2 && p instanceof ViewGroup; depth++) {
+            ViewGroup vg = (ViewGroup) p;
+            if (replaceBatteryTextInGroup(vg, oldLabel, newLabel)) {
+                return;
+            }
+            if (isOurId(readViewDeviceId(vg, sBatteryInfoClass))) {
+                return;
+            }
+            p = vg.getParent();
+        }
+    }
+
+    private static boolean replaceBatteryTextInGroup(ViewGroup vg, String oldLabel, String newLabel) {
+        boolean updated = false;
+        int count = vg.getChildCount();
+        for (int i = 0; i < count; i++) {
+            View child = vg.getChildAt(i);
+            if (child instanceof TextView) {
+                TextView tv = (TextView) child;
+                CharSequence cs = tv.getText();
+                if (cs != null && oldLabel.equals(cs.toString().trim())) {
+                    tv.setText(newLabel);
+                    updated = true;
+                }
+            } else if (child instanceof ViewGroup) {
+                if (replaceBatteryTextInGroup((ViewGroup) child, oldLabel, newLabel)) {
+                    updated = true;
+                }
+            }
+        }
+        return updated;
     }
 
     private static void installWatchIconHook(final XposedModule module) {
