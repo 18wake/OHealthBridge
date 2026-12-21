@@ -145,7 +145,21 @@ bash build.sh
 
 构建必须使用与正式 Release APK 一致的现有签名证书。脚本会从官方 Release 获取公开证书指纹并查找本地签名文件；也可通过 `OHEALTH_RELEASE_APK` 或维护者确认的 `OHEALTH_RELEASE_CERT_SHA256` 指定可信基准。若自动查找失败，通过本地环境配置 `OHEALTH_KEYSTORE`、`OHEALTH_KEY_ALIAS`、`OHEALTH_KS_PASS` 和（如需要）`OHEALTH_KEY_PASS`。缺少匹配密钥或签名验证失败时停止构建，不会自动创建新证书。签名文件与密码不得提交或上传到仓库。
 
-### 手动构建 MiUMS 签名包
+### GitHub Actions 手动签名
+
+在 Settings → Secrets and variables → Actions → Repository secrets 中保存以下配置。
+
+| Secret | 用途 |
+| --- | --- |
+| `OHEALTH_KEYSTORE_BASE64` | 必填，完整签名库文件的 Base64 文本 |
+| `OHEALTH_KS_PASS` | 必填，签名库密码 |
+| `OHEALTH_KEY_ALIAS` | 仅有一个私钥条目时可省略，多个时须指定别名 |
+| `OHEALTH_KEY_PASS` | 私钥密码与签名库密码不同时填写 |
+
+进入 Actions → Build signed APK → Run workflow，选择 `main`。工作流先编译，再在签名步骤还原临时签名库并在退出时清理。它会核对最新正式 Release 的签名证书、产物包名和版本。校验通过后，可从该次运行的 Artifacts 下载 APK，保留 7 天。该流程不会自动发布 Release。
+
+仅在确认源码和工作流可信后运行。不要提交签名库、Base64 文本或密码。
+
 
 1. 打开 [Actions → Build signed APK](https://github.com/18wake/OHealthBridge/actions/workflows/signed-apk.yml)，点击 **Run workflow**。
 2. 在 **Use workflow from** 选择 `miums`，再点击绿色 **Run workflow**。选择 `main` 会构建主分支版本。
