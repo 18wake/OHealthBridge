@@ -219,7 +219,11 @@ final class FocusFluidCards {
         final int cardNumId = Integer.parseInt(id);
         final boolean isBaiduTaxi = BaiduTransitHook.BAIDU_MAP_PKG.equals(target)
                 && "taxi-2step".equals(spec.sceneName);
-        final boolean viaBaiduSeedling;
+        final boolean isTravel = "travel".equals(spec.sceneName);
+        final int travelSlot = (isTravel && spec.travelMeta != null && spec.travelMeta.isFlight) ? 1 : 0;
+        final int seedlingKind;
+        final int seedlingSlot;
+        final String sentTag;
         if (isBaiduTaxi && BaiduSeedlingChannel.isReady()
                 && BaiduSeedlingChannel.tryPublish(title, text, spec, alert)
                 == BaiduSeedlingChannel.PublishResult.DELIVERED) {
@@ -230,17 +234,35 @@ final class FocusFluidCards {
                 remove.invoke(removeTarget, stalePayload);
                 prefs.edit().remove(id).apply();
             }
-            viaBaiduSeedling = true;
+            seedlingKind = 1;
+            seedlingSlot = 0;
+            sentTag = "sent taxi-2step (seedling)";
+        } else if (isTravel && TravelSeedlingChannel.isReady(travelSlot)
+                && TravelSeedlingChannel.tryPublish(travelSlot, target, title, text, spec, alert)
+                == TravelSeedlingChannel.PublishResult.DELIVERED) {
+            if (stored != null && remove != null) {
+                final Bundle stalePayload = new Bundle();
+                stalePayload.putString("sbn_package", stored);
+                stalePayload.putInt("sbn_id", cardNumId);
+                remove.invoke(removeTarget, stalePayload);
+                prefs.edit().remove(id).apply();
+            }
+            seedlingKind = 2;
+            seedlingSlot = travelSlot;
+            sentTag = "sent travel (seedling slot=" + travelSlot + ")";
         } else {
             if (post == null) {
                 return false;
             }
             post.invoke(postTarget, FluidCardPayload.build(target, title, text, spec, cardNumId, alert));
             prefs.edit().putString(id, target).apply();
-            viaBaiduSeedling = false;
+            seedlingKind = 0;
+            seedlingSlot = 0;
+            sentTag = "sent " + spec.sceneName;
         }
         Card sent = new Card(sbn.getKey(), target, connection, fingerprint, spec,
-                nextPickup1MinAlerted, nextArrivedAlerted, nextTrip3MinAlerted, viaBaiduSeedling);
+                nextPickup1MinAlerted, nextArrivedAlerted, nextTrip3MinAlerted,
+                seedlingKind, seedlingSlot);
         cards.put(id, sent);
         if (focus != null && focus.islandTimeoutSec >= 30) {
             Context appCtx = context.getApplicationContext();
@@ -251,7 +273,7 @@ final class FocusFluidCards {
         if (previous == null && "access-code".equals(spec.sceneName)) {
             schedulePickupImageRefresh(target, title, text, icon, picture, focus, id, cardNumId, sent);
         }
-        record(viaBaiduSeedling ? "sent taxi-2step (seedling)" : ("sent " + spec.sceneName));
+        record(sentTag);
         return true;
     }
 
@@ -560,11 +582,14 @@ final class FocusFluidCards {
         cancelExpiry(id);
         String storedPkg = prefs.getString(id, null);
         Card removedCard = cards.remove(id);
-        if (removedCard != null && removedCard.viaBaiduSeedling) {
+        if (removedCard != null && removedCard.seedlingKind == 1) {
             BaiduSeedlingChannel.clearIfPage(BaiduSeedlingData.PAGE_TAXI_PROGRESS);
             record("removed baidu-taxi-seedling id=" + id);
+        } else if (removedCard != null && removedCard.seedlingKind == 2) {
+            TravelSeedlingChannel.clearSlot(removedCard.seedlingSlot);
+            record("removed travel-seedling slot=" + removedCard.seedlingSlot + " id=" + id);
         }
-        if (storedPkg == null && removedCard != null && !removedCard.viaBaiduSeedling) {
+        if (storedPkg == null && removedCard != null && removedCard.seedlingKind == 0) {
             storedPkg = removedCard.pkg;
         }
         if (storedPkg == null || remove == null) {
@@ -658,7 +683,8 @@ final class FocusFluidCards {
         final boolean taxiPickup1MinAlerted;
         final boolean taxiArrivedAlerted;
         final boolean taxiTrip3MinAlerted;
-        final boolean viaBaiduSeedling;
+        final int seedlingKind;
+        final int seedlingSlot;
 
         boolean matches(String target, String currentConnection, int content) {
             return pkg.equals(target) && connection.equals(currentConnection) && fingerprint == content;
@@ -667,12 +693,12 @@ final class FocusFluidCards {
         Card(String key, String pkg, String connection, int fingerprint, FluidTemplateSpec spec,
              boolean taxiPickup1MinAlerted, boolean taxiArrivedAlerted, boolean taxiTrip3MinAlerted) {
             this(key, pkg, connection, fingerprint, spec,
-                    taxiPickup1MinAlerted, taxiArrivedAlerted, taxiTrip3MinAlerted, false);
+                    taxiPickup1MinAlerted, taxiArrivedAlerted, taxiTrip3MinAlerted, 0, 0);
         }
 
         Card(String key, String pkg, String connection, int fingerprint, FluidTemplateSpec spec,
              boolean taxiPickup1MinAlerted, boolean taxiArrivedAlerted, boolean taxiTrip3MinAlerted,
-             boolean viaBaiduSeedling) {
+             int seedlingKind, int seedlingSlot) {
             this.key = key;
             this.pickupAssets = spec.pickupAssets;
             this.pkg = pkg;
@@ -687,7 +713,8 @@ final class FocusFluidCards {
             this.taxiPickup1MinAlerted = taxiPickup1MinAlerted;
             this.taxiArrivedAlerted = taxiArrivedAlerted;
             this.taxiTrip3MinAlerted = taxiTrip3MinAlerted;
-            this.viaBaiduSeedling = viaBaiduSeedling;
+            this.seedlingKind = seedlingKind;
+            this.seedlingSlot = seedlingSlot;
         }
     }
 }

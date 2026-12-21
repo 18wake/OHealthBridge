@@ -627,9 +627,39 @@ final class FluidTemplateRouter {
         spec.legacyC1 = sub1;
         spec.legacyC2 = sub2;
         spec.defaultC = headline;
+        final boolean isFlightTravel = !is12306;
+        final String metaGateVal = stripGatePrefix(gate);
+        final String metaGateLabel = extractGateLabel(gate, isFlightTravel);
+        final String metaSeatVal;
+        final String metaSeatLabel;
+        if (!seat.isEmpty()) {
+            metaSeatVal = seat;
+            metaSeatLabel = "座位";
+        } else if (!rvExtraMetric.isEmpty()) {
+            metaSeatVal = rvExtraMetric;
+            metaSeatLabel = "提示";
+        } else {
+            metaSeatVal = "";
+            metaSeatLabel = "";
+        }
+        spec.travelMeta = new FluidTemplateSpec.TravelMeta(
+                isFlightTravel, bigTitle, titleColor, number, date,
+                depStation, arrStation, depTime, arrTime,
+                metaGateLabel, metaGateVal, metaSeatLabel, metaSeatVal);
         spec.stateFingerprint = ("travel:" + number + "|" + travelStatus + "|" + depStation + "|"
                 + arrStation + "|" + gate + "|" + depTime).hashCode();
         return spec;
+    }
+
+    private static String extractGateLabel(String gate, boolean isFlight) {
+        if (gate != null) {
+            final String s = gate.trim();
+            if (s.startsWith("值机柜台")) return "值机柜台";
+            if (s.startsWith("行李转盘")) return "行李转盘";
+            if (s.startsWith("登机口")) return "登机口";
+            if (s.startsWith("检票口")) return "检票口";
+        }
+        return isFlight ? "登机口" : "检票口";
     }
 
     private static String cleanRv(String raw) {

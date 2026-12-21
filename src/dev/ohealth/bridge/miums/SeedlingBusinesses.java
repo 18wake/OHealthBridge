@@ -17,6 +17,8 @@ final class SeedlingBusinesses {
         Map<String, UmsBusiness> entries = new LinkedHashMap<>();
         entries.put(DEFAULT_SERVICE_ID, NavigationBusiness.INSTANCE);
         entries.put(BaiduBusiness.INSTANCE.serviceId(), BaiduBusiness.INSTANCE);
+        entries.put(TrainBusiness.INSTANCE.serviceId(), TrainBusiness.INSTANCE);
+        entries.put(FlightBusiness.INSTANCE.serviceId(), FlightBusiness.INSTANCE);
         BUSINESSES = Collections.unmodifiableMap(entries);
         List<ServiceSlot> slots = new ArrayList<>();
         for (UmsBusiness business : all()) {

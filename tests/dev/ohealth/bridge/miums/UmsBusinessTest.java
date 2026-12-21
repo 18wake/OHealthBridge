@@ -31,13 +31,17 @@ public final class UmsBusinessTest {
         check("nav-".equals(NAV.instancePrefix()));
         check("navigation".equals(NAV.domain()));
         check("pantanal.intent.prompt.NAVIGATION_PROMPT_V6".equals(NAV.action()));
-        check(SeedlingBusinesses.all().size() == 2);
+        check(SeedlingBusinesses.all().size() == 4);
         check(SeedlingBusinesses.forService(SID) == NAV);
         check(SeedlingBusinesses.forService("536879239") == BaiduBusiness.INSTANCE);
         check(SeedlingBusinesses.forCard("536879239", 0) == BaiduBusiness.INSTANCE);
         check(SeedlingBusinesses.forCard("", 536879239) == BaiduBusiness.INSTANCE);
         check(BaiduBusiness.INSTANCE.upk("pages/walkAndBike").lite);
         check(BaiduBusiness.INSTANCE.upk("pages/on_bus").lite);
+        check(SeedlingBusinesses.forService("536877079") == TrainBusiness.INSTANCE);
+        check(TrainBusiness.INSTANCE.upk("pages/index").lite);
+        check(SeedlingBusinesses.forService("536872751") == FlightBusiness.INSTANCE);
+        check(FlightBusiness.INSTANCE.upk("pages/index").lite);
         check(SeedlingBusinesses.forService("other") == null);
         check(SeedlingBusinesses.optionalServiceId(null).equals(SID));
         check(SeedlingBusinesses.optionalServiceId(" \t").equals(SID));
