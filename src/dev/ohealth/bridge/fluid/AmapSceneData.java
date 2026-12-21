@@ -163,11 +163,12 @@ final class AmapSceneData {
                         }
                     }
                     String directionText = direction.isEmpty() ? "" : "开往" + direction;
-                    String detail = join(directionText, remaining);
                     StringBuilder plan = new StringBuilder();
                     org.json.JSONArray stages = card.optJSONArray("planData");
                     if (stages != null) {
-                        for (int i = 0; i < stages.length() && i < 5; i++) {
+                        for (int i = 0; i < stages.length() && i < 12; i++) {
+                            // 保留空节点占位，保证 plan 下标仍与 location.index 对齐。
+                            if (i > 0) plan.append('|');
                             JSONObject stage = stages.optJSONObject(i);
                             if (stage == null) {
                                 continue;
@@ -179,16 +180,15 @@ final class AmapSceneData {
                             } else if (stageText.isEmpty()) {
                                 stageText = suffix;
                             }
-                            if (!stageText.isEmpty()) {
-                                if (plan.length() > 0) {
-                                    plan.append('|');
-                                }
-                                plan.append(stageText);
-                            }
+                            plan.append(stageText);
                         }
                     }
                     JSONObject location = card.optJSONObject("location");
                     int stageIndex = location == null ? -1 : location.optInt("index", -1);
+                    if (!AmapTransitPhase.isRiding(plan.toString(), stageIndex)) {
+                        remaining = AmapTransitPhase.stripStopCount(remaining);
+                    }
+                    String detail = join(directionText, remaining);
                     int seconds = card.optInt("pathRemainTime", -1);
                     return new AmapSceneData(type, false, join(line, station), detail,
                             -1, seconds, -1, null, plan.toString(), stageIndex);

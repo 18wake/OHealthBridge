@@ -49,6 +49,7 @@ public final class AmapMessageTest {
         check(parse(DRIVE,"{'dataType':4,'data':[{},{}]}").details.optInt("directionCount") == 2);
         check(parse(DRIVE,"{'dataType':5,'data':{'iconType':8}}").details.optInt("iconType") == 8);
         AmapSceneData bus = parse(TRANSIT, "{'cardData':{'title':'下一站','mainText':'线路一','subText':'站点二',"
+                + "'planData':[{'text':'步行'},{'text':'线路一'},{'text':'步行'}],"
                 + "'location':{'index':1,'remainStations':3},'pathRemainTime':360,'scheme':'private'}}");
         check(bus.title.contains("下一站") && bus.body.contains("剩3站") && bus.seconds == 360 && bus.transitIndex == 1);
         check(!bus.details.toString().contains("private"));

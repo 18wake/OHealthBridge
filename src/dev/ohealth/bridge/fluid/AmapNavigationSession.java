@@ -29,6 +29,9 @@ final class AmapNavigationSession {
     private long finishedUntil;
     private long round;
     private boolean fallback;
+    private long transitToken;
+    private long transitClosedToken;
+    private long transitYieldedToken;
 
     static final class Change {
         final AmapSceneData trip;
@@ -65,12 +68,41 @@ final class AmapNavigationSession {
         if (unknown && active != null && active.type == RIDE) {
             next = new AmapSceneData(RIDE, next.end, next.title, next.body, next.meters,
                     next.seconds, next.percent, next.arrow, "", -1, next.details);
+        } else if (unknown && active != null && active.type == TRANSIT) {
+            // 模式未知的步/骑帧不能把已显示的地铁卡当成独立步行接管。
+            return null;
+        }
+        long token = next.details == null ? 0L
+                : next.details.optLong(AmapTransitOwnership.DETAIL_SESSION, 0L);
+        if (next.type == WALK && next.details != null
+                && !unknown && (next.end || !next.title.isEmpty())) {
+            long takeover = next.details.optLong(AmapTransitOwnership.DETAIL_TAKEOVER, 0L);
+            if (takeover >= transitToken && takeover > transitYieldedToken) {
+                transitYieldedToken = takeover;
+            }
+        }
+        if (next.type == TRANSIT) {
+            if (token > 0L) {
+                // 代际只增不减：旧会话的 103/end（包括新地铁启动后迟到的事件）一律丢弃。
+                if (token < transitToken || token <= transitClosedToken
+                        || token <= transitYieldedToken) return null;
+                if (token > transitToken) transitToken = token;
+            } else if (transitYieldedToken > 0L && transitToken <= transitYieldedToken) {
+                // 同一版本会给所有地铁帧带代际；无代际的旧帧不能趁 WALK 结束后抢回。
+                return null;
+            }
         }
         // 实机退出时多个设备通道会先后回放末帧和结束帧，不能再次创建同一业务。
-        if (sent < finishedUntil && (sameNavigation(finishedType, next.type)
+        // 但明确新开的、带更高地铁代际的会话不受上一段结束的回放屏障影响。
+        boolean newerTransit = next.type == TRANSIT && token > 0L && token > transitClosedToken;
+        if (sent < finishedUntil && !newerTransit && (sameNavigation(finishedType, next.type)
                 || (unknown && finishedType == RIDE))) return null;
         boolean same = active != null && sameNavigation(active.type, next.type);
         if (next.end) {
+            if (next.type == TRANSIT && token > 0L) {
+                // 即使当前没有 Transit 卡，也要封住这个代际，避免同代迟到帧重建。
+                if (token > transitClosedToken) transitClosedToken = token;
+            }
             if (!same || active.end) return null;
             // 113 眼镜通道可能先于驾车通道关闭，不得提前结束 111 的导航。
             if (next.type == DRIVE_GLASS && active.type == DRIVE) return null;
@@ -122,6 +154,7 @@ final class AmapNavigationSession {
     /** 切换到其他业务卡时停止本会话的计时与旧帧，避免稍后重新发布导航。 */
     Change reset() {
         dropNotification();
+        if (transitToken > transitClosedToken) transitClosedToken = transitToken;
         active = null;
         pending = null;
         notificationKey = null;
@@ -137,6 +170,10 @@ final class AmapNavigationSession {
 
     Change notification(String key, AmapSceneData next, long now) {
         if (key == null || next == null || now < ignoreFallbackUntil) return null;
+        // 独立 WALK 接管后，旧地铁通知不能通过 fallback 再建一张 Lite。
+        if (next.type == TRANSIT && transitYieldedToken > 0L
+                && (transitToken <= transitYieldedToken
+                || transitClosedToken >= transitToken)) return null;
         if (next.end) {
             if (active == null || active.end || (notificationKey != null && !key.equals(notificationKey))) {
                 if (key.equals(notificationKey)) dropNotification();

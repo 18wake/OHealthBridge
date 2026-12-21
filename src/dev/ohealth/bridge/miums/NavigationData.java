@@ -7,6 +7,7 @@ import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import dev.ohealth.bridge.fluid.AmapFluidBridge;
+import dev.ohealth.bridge.fluid.AmapTransitPhase;
 
 /** 业务显示字段与时钟分开计算，避免时间戳导致重复下发。 */
 final class NavigationData {
@@ -56,8 +57,9 @@ final class NavigationData {
         String remaining = ending ? "" : AmapFluidBridge.formatRemaining(meters, seconds);
         if (remaining.isEmpty() && !ending && seconds > 0) remaining = "剩余" + ((seconds + 59) / 60) + "分钟";
         if (detail.isEmpty()) detail = remaining.isEmpty() ? "高德导航中" : remaining;
-        if (right.isEmpty()) right = mode == 103 && meta.has("remainStations")
-                ? "剩" + meta.optInt("remainStations") + "站" : title;
+        int stops = mode == 103
+                ? AmapTransitPhase.ridingRemainingStations(stages, index, meta.opt("remainStations")) : -1;
+        if (right.isEmpty()) right = stops >= 0 ? "剩" + stops + "站" : title;
         JSONObject ui = new JSONObject();
         ui.put("navigation_icon", "assets/images/" + icon);
         ui.put("expand_navigation_icon", "assets/images/" + icon);
@@ -91,7 +93,12 @@ final class NavigationData {
         if (mode == 103) ui.put("metroValue", transitView(stages, index, title + " " + detail));
         for (String key : new String[]{"trafficLightStatus","trafficLightDirection","trafficLightRemainSeconds",
                 "directionCount","iconType","isLaneInfo","gpsSignalStatus","isOverview","remainStations","stepMeters"}) {
-            if (meta.has(key)) ui.put(key, meta.opt(key));
+            if (!meta.has(key)) continue;
+            if ("remainStations".equals(key)) {
+                if (stops >= 0) ui.put(key, stops);
+            } else {
+                ui.put(key, meta.opt(key));
+            }
         }
         fingerprint = ui.toString();
         ui.put("messageSource", source);
@@ -116,21 +123,28 @@ final class NavigationData {
     /** 公交与地铁共用插件原生 public-transit1 数据。 */
     private static JSONObject transitView(String stages, int index, String label) throws Exception {
         java.util.ArrayList<String> names = new java.util.ArrayList<>();
+        boolean complete = true;
         if (stages != null) {
-            for (String item : stages.split("\\|")) {
+            for (String item : stages.split("\\|", -1)) {
                 String name = item.trim();
-                if (!name.isEmpty()) names.add(name);
-                if (names.size() >= 8) break;
+                if (name.isEmpty()) {
+                    complete = false;
+                } else if (names.size() < 12) {
+                    names.add(name);
+                } else {
+                    complete = false;
+                }
             }
-        }
-        if (names.isEmpty()) {
-            names.add(label.contains("步行") ? "步行" : "乘车");
-            names.add("目的地");
-        } else if (names.size() == 1) {
-            names.add("目的地");
         }
         boolean subway = label.contains("地铁") || label.contains("号线") || label.contains("轻轨")
                 || stages != null && (stages.contains("地铁") || stages.contains("号线") || stages.contains("轻轨"));
+        boolean knownIndex = complete && index >= 0 && index < names.size();
+        if (!knownIndex) {
+            // 没有阶段或当前节点越界时，不补造"目的地"，也不把第一个节点当作当前站。
+            names.clear();
+            names.add(label.contains("步行") ? "步行" : "乘车");
+            index = 0;
+        }
         JSONArray stations = new JSONArray();
         for (int i = 0; i < names.size(); i++) {
             String name = names.get(i);
@@ -142,8 +156,7 @@ final class NavigationData {
             station.put("lines", new JSONArray());
             stations.put(station);
         }
-        int current = Math.max(0, Math.min(index < 0 ? 0 : index, names.size() - 1));
-        return new JSONObject().put("isWarning", 0).put("curIndex", current)
+        return new JSONObject().put("isWarning", 0).put("curIndex", index)
                 .put("stationList", stations).put("branchStationList", new JSONArray());
     }
 }

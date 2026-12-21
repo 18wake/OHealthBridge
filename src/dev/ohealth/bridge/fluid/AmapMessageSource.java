@@ -88,7 +88,6 @@ final class AmapMessageSource {
     private static void emit(AmapSceneData trip) {
         if (trip == null) return;
         try {
-            if (trip.type == TRANSIT && !trip.end) markTransitActive();
             send(trip);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
         }

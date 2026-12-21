@@ -5,8 +5,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 
-import java.lang.ref.WeakReference;
-
 import dev.ohealth.bridge.Config;
 import dev.ohealth.bridge.Xp;
 import io.github.libxposed.api.XposedInterface;
@@ -24,10 +22,7 @@ final class AmapSceneSource {
     static final int DRIVE_GLASS = 113;
     static final int TAXI = 201;
     static final int TAXI_V2 = 202;
-    private static WeakReference<Object> transitPage = new WeakReference<>(null);
-    private static WeakReference<Object> transitNavigationPage = new WeakReference<>(null);
-    private static boolean transitNavigationEnded;
-    private static boolean transitActive;
+    private static final AmapTransitOwnership transit = new AmapTransitOwnership();
     private static boolean nativeMode;
 
     private AmapSceneSource() {
@@ -124,22 +119,16 @@ final class AmapSceneSource {
         return AmapSceneData.fromText(type, title, text);
     }
 
-    static synchronized void markTransitActive() {
-        transitActive = true;
-    }
-
     static synchronized void onTransitNavigationLabel(Object page, Object text) {
         if ("结束导航".equals(text)) {
-            if (page != transitNavigationPage.get() || transitNavigationEnded) {
-                transitNavigationPage = new WeakReference<>(page);
-                transitNavigationEnded = false;
+            if (transit.navigationStarted(page)) {
                 Xp.log(TAG, "transit_navigation_started");
             }
-        } else if ("开始导航".equals(text)
-                && ((page == transitNavigationPage.get() && !transitNavigationEnded) || transitActive)) {
-            transitNavigationEnded = true;
+        } else if ("开始导航".equals(text)) {
+            AmapSceneData end = transit.navigationStopped(page);
+            if (end == null) return;
             Xp.log(TAG, "transit_navigation_stopped");
-            sendTransitEnd("navigation_stopped");
+            emitEnd(end, "navigation_stopped");
         }
     }
 
@@ -147,13 +136,8 @@ final class AmapSceneSource {
         if (page == null) {
             return;
         }
-        boolean matched = page == transitPage.get()
-                || page == transitNavigationPage.get()
-                || (transitActive && isTransitPage(page));
-        if (!matched) {
-            return;
-        }
-        sendTransitEnd(reason);
+        AmapSceneData end = transit.pageDestroyed(page, isTransitPage(page));
+        if (end != null) emitEnd(end, reason);
     }
 
     private static boolean isTransitPage(Object page) {
@@ -161,15 +145,18 @@ final class AmapSceneSource {
         return path instanceof String && ((String) path).startsWith("path://amap_bundle_busnavi/");
     }
 
-    static synchronized void sendTransitEnd(String reason) {
-        if (!transitActive && transitPage.get() == null && transitNavigationPage.get() == null) {
-            return;
-        }
-        transitPage.clear();
-        transitNavigationPage.clear();
-        transitActive = false;
+    static synchronized long transitSession() {
+        return transit.session();
+    }
+
+    static synchronized void sendTransitEndForSession(long expected, String reason) {
+        AmapSceneData end = transit.endForSession(expected);
+        if (end != null) emitEnd(end, reason);
+    }
+
+    private static void emitEnd(AmapSceneData end, String reason) {
         try {
-            send(AmapSceneData.end(TRANSIT));
+            sendRaw(end);
             Xp.log(TAG, "transit_page_end reason=" + reason);
         } catch (ReflectiveOperationException | RuntimeException e) {
             Xp.log(TAG, "transit_page_end_failed " + e.getClass().getSimpleName());
@@ -178,25 +165,29 @@ final class AmapSceneSource {
 
     private static synchronized void sendTransit(AmapSceneData trip, Object page)
             throws ReflectiveOperationException {
-        if (!trip.end && page != null && ((page == transitNavigationPage.get() && transitNavigationEnded)
-                || Boolean.TRUE.equals(Xp.callMethod(page, "hasDestroy")))) {
-            return;
-        }
-        send(trip);
-        if (trip.end) {
-            transitPage.clear();
-            transitActive = false;
-        } else {
-            transitActive = true;
-            if (page != null && page != transitPage.get()) {
-                transitPage = new WeakReference<>(page);
-                Xp.log(TAG, "transit_page_bound");
-            }
-        }
+        boolean destroyed = page != null && Boolean.TRUE.equals(Xp.callMethod(page, "hasDestroy"));
+        send(trip, page, destroyed);
     }
 
-    static void send(AmapSceneData trip) throws ReflectiveOperationException {
+    static synchronized void send(AmapSceneData trip) throws ReflectiveOperationException {
+        send(trip, null, false);
+    }
+
+    private static void send(AmapSceneData trip, Object page, boolean pageDestroyed)
+            throws ReflectiveOperationException {
         if (trip == null) return;
+        AmapSceneData event;
+        if (trip.type == TRANSIT) {
+            event = transit.transit(trip, page, pageDestroyed);
+        } else if (trip.type == WALK) {
+            event = transit.walk(trip);
+        } else {
+            event = trip;
+        }
+        if (event != null) sendRaw(event);
+    }
+
+    private static void sendRaw(AmapSceneData trip) throws ReflectiveOperationException {
         Class<?> thread = Class.forName("android.app.ActivityThread");
         Context context = (Context) thread.getMethod("currentApplication").invoke(null);
         if (context == null) {

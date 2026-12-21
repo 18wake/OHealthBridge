@@ -81,7 +81,7 @@ public final class MiUmsTest {
         NavigationData bus = new NavigationData("公交1路","下一站 测试站",-1,-1,-1,103,false,
                 null,null,"步行",-1,"wearable",1234);
         JSONObject busView = new JSONObject(bus.json).getJSONObject("ui_data").getJSONObject("metroValue");
-        check(busView.getJSONArray("stationList").length() == 2 && busView.getInt("curIndex") == 0);
+        check(busView.getJSONArray("stationList").length() == 1 && busView.getInt("curIndex") == 0);
         check(busView.getJSONArray("stationList").getJSONObject(0).getString("color").equals("#009DFF"));
         NavigationData end = new NavigationData("","",-1,-1,-1,101,true,null,null,"",-1,"wearable",3234);
         check(end.json.contains("已退出导航") && !end.json.contains("已到达终点"));

@@ -76,7 +76,7 @@ final class AmapMessageParser {
                     return AmapSceneData.end(type).withDetails(info.put("arrived", flag(card, "arrived")));
                 }
                 JSONObject location = object(card.opt("location"));
-                int stops = location == null ? -1 : location.optInt("remainStations", -1);
+                Object rawStops = location == null ? null : location.opt("remainStations");
                 String line = text(card, "mainText");
                 String instruction = text(card, "title");
                 String station = text(card, "subText");
@@ -85,7 +85,11 @@ final class AmapMessageParser {
                 AmapSceneData parsed = AmapSceneData.fromPayload(type,
                         new JSONObject().put("cardData", card).toString());
                 if (parsed == null) return null;
-                if (stops >= 0 && stops < 1000) {
+                int stops = AmapTransitPhase.ridingRemainingStations(
+                        parsed.transitNodes, parsed.transitIndex, rawStops);
+                boolean riding = AmapTransitPhase.isRiding(parsed.transitNodes, parsed.transitIndex);
+                if (!riding) detail = AmapTransitPhase.stripStopCount(detail);
+                if (stops >= 0) {
                     info.put("remainStations", stops);
                     if (detail.isEmpty()) detail = "剩" + stops + "站";
                 }
