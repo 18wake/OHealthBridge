@@ -70,13 +70,20 @@ resolve_release_digest() {
 }
 resolve_signing_key() {
     local report digest
-    [ -n "${OHEALTH_KEYSTORE:-}" ] && [ -n "${OHEALTH_KEY_ALIAS:-}" ] \
-        || fail "Set OHEALTH_KEYSTORE and OHEALTH_KEY_ALIAS to an existing authorized key."
+    [ -n "${OHEALTH_KEYSTORE:-}" ] || fail "Set OHEALTH_KEYSTORE to an existing authorized key."
     KS="$(cygpath -u "$OHEALTH_KEYSTORE")"
-    KS_ALIAS="$OHEALTH_KEY_ALIAS"
+    KS_ALIAS="${OHEALTH_KEY_ALIAS:-}"
     [ -f "$KS" ] && [ -n "${OHEALTH_KS_PASS:-}" ] || fail "Signing key or local credentials unavailable."
     export OHB_STORE_PASS="$OHEALTH_KS_PASS" OHB_KEY_PASS="${OHEALTH_KEY_PASS:-$OHEALTH_KS_PASS}"
     unset OHEALTH_KS_PASS OHEALTH_KEY_PASS
+    if [ -z "$KS_ALIAS" ]; then
+        report="$(keytool -J-Duser.language=en -list -v -keystore "$(to_win "$KS")" \
+            -storepass:env OHB_STORE_PASS)" || fail "Cannot open signing key."
+        KS_ALIAS="$(printf '%s\n' "$report" | tr -d '\r' | awk '
+            /^Alias name: / { alias = substr($0, 13) }
+            /^Entry type: PrivateKeyEntry$/ { print alias }')"
+        [ -n "$KS_ALIAS" ] && [[ "$KS_ALIAS" != *$'\n'* ]] || fail "Set OHEALTH_KEY_ALIAS to select one private key."
+    fi
     report="$(keytool -J-Duser.language=en -list -v -keystore "$(to_win "$KS")" \
         -alias "$KS_ALIAS" -storepass:env OHB_STORE_PASS)" || fail "Cannot open signing key."
     [[ "$report" == *"Entry type: PrivateKeyEntry"* ]] || fail "Alias is not a private key."
@@ -89,11 +96,49 @@ resolve_signing_key() {
 [ -f "$AAPT" ]   || { echo "missing aapt: $AAPT"; exit 1; }
 [ -f "$BT/lib/d8.jar" ] || { echo "missing d8.jar"; exit 1; }
 
-# Resolve signing prerequisites before spending time on compilation.
-set +x
-RELEASE_CERT="$(resolve_release_digest)" || exit 1
-resolve_signing_key
-echo "== signing: matching local certificate found (SHA-256: $RELEASE_CERT) =="
+sign_and_verify() {
+    echo "== 8. sign and verify =="
+    SIGNED_APK="$BUILD/unsigned/signed.apk"
+    if ! APKSIGNER sign --ks "$(to_win "$KS")" --ks-pass env:OHB_STORE_PASS --key-pass env:OHB_KEY_PASS --ks-key-alias "$KS_ALIAS" \
+        --out "$(to_win "$SIGNED_APK")" "$(to_win "$BUILD/unsigned/aligned.apk")"; then
+        unset OHB_STORE_PASS OHB_KEY_PASS
+        fail "Signing failed; ask the authorized maintainer to verify local credentials."
+    fi
+    unset OHB_STORE_PASS OHB_KEY_PASS
+    ACTUAL_CERT="$(apk_cert_digest "$SIGNED_APK")" || fail "Final APK signature verification failed."
+    [ "$ACTUAL_CERT" = "$RELEASE_CERT" ] || fail "Final APK certificate differs from official Release."
+    badging="$("$AAPT" dump badging "$SIGNED_APK")" || fail "Cannot read APK metadata."
+    version="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' "$ROOT/AndroidManifest.xml")"
+    code="$(sed -n 's/.*android:versionCode="\([0-9]*\)".*/\1/p' "$ROOT/AndroidManifest.xml")"
+    [ -n "$version" ] && [ -n "$code" ] && [ "$OUT_APK" = "$ROOT/OHealthBridge-v$version.apk" ] \
+        || fail "Missing version or APK filename does not match Manifest."
+    [[ "$badging" == "package: name='dev.ohealth.bridge' versionCode='$code' versionName='$version'"* ]] \
+        || fail "Unexpected APK package or version."
+    echo "Verified dev.ohealth.bridge $version ($code)"
+    mv -f "$SIGNED_APK" "$OUT_APK"
+    echo "== done: $OUT_APK =="
+    echo "Signing certificate SHA-256: $ACTUAL_CERT"
+    sha256sum "$OUT_APK"
+    ls -la "$OUT_APK"
+}
+
+# CI runs compilation without signing credentials. Local builds still do both.
+case "${1:-}" in
+    --compile-only) ;;
+    ""|--sign-only)
+        set +x
+        RELEASE_CERT="$(resolve_release_digest)" || exit 1
+        resolve_signing_key
+        echo "== signing: matching local certificate found (SHA-256: $RELEASE_CERT) =="
+        if [ "${1:-}" = --sign-only ]; then
+            [ -f "$BUILD/unsigned/aligned.apk" ] || fail "Missing aligned APK."
+            sign_and_verify
+            exit 0
+        fi
+        ;;
+    *) fail "Usage: bash build.sh [--compile-only|--sign-only]" ;;
+esac
+
 rm -rf "$BUILD"
 mkdir -p "$BUILD/obj" "$BUILD/apistub" "$BUILD/dex" "$BUILD/unsigned" "$BUILD/meta/META-INF/xposed" "$BUILD/aidl"
 
@@ -175,18 +220,6 @@ done
 echo "== 7. zipalign =="
 "$ZIPALIGN" -f 4 "$BUILD/unsigned/base.apk" "$BUILD/unsigned/aligned.apk"
 
-echo "== 8. sign and verify =="
-SIGNED_APK="$BUILD/unsigned/signed.apk"
-if ! APKSIGNER sign --ks "$(to_win "$KS")" --ks-pass env:OHB_STORE_PASS --key-pass env:OHB_KEY_PASS --ks-key-alias "$KS_ALIAS" \
-    --out "$(to_win "$SIGNED_APK")" "$(to_win "$BUILD/unsigned/aligned.apk")"; then
-    unset OHB_STORE_PASS OHB_KEY_PASS
-    fail "Signing failed; ask the authorized maintainer to verify local credentials."
+if [ "${1:-}" != --compile-only ]; then
+    sign_and_verify
 fi
-unset OHB_STORE_PASS OHB_KEY_PASS
-ACTUAL_CERT="$(apk_cert_digest "$SIGNED_APK")" || fail "Final APK signature verification failed."
-[ "$ACTUAL_CERT" = "$RELEASE_CERT" ] || fail "Final APK certificate differs from official Release."
-mv -f "$SIGNED_APK" "$OUT_APK"
-echo "== done: $OUT_APK =="
-echo "Signing certificate SHA-256: $ACTUAL_CERT"
-sha256sum "$OUT_APK"
-ls -la "$OUT_APK"
