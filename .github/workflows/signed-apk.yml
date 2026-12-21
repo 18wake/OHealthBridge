@@ -41,11 +41,20 @@ jobs:
           cd "$(cygpath -u "$RUNNER_TEMP")"
           curl -fsSL --retry 3 https://services.gradle.org/distributions/gradle-8.9-bin.zip -o gradle.zip
           echo 'd725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab  gradle.zip' | sha256sum -c -
-          unzip -q gradle.zip 'gradle-8.9/lib/*'
+          jar xf gradle.zip gradle-8.9/lib/
+          test -s gradle-8.9/lib/kotlin-compiler-embeddable-1.9.23.jar
+          test -s gradle-8.9/lib/kotlin-stdlib-1.9.23.jar
           echo "KOTLIN_LIB=$PWD/gradle-8.9/lib" >> "$GITHUB_ENV"
 
       - name: Compile and align without credentials
-        run: bash build.sh --compile-only
+        run: |
+          set -euo pipefail
+          bash build.sh --compile-only
+          aapt="$(cygpath -u "$ANDROID_HOME")/build-tools/36.0.0/aapt.exe"
+          "$aapt" list build/unsigned/aligned.apk | tr -d '\r' > build/apk-entries.txt
+          for asset in assets/miums/upk/*.upk assets/nav_icons/*.png; do
+            grep -Fxq "$asset" build/apk-entries.txt || { echo "Missing APK asset: $asset" >&2; exit 1; }
+          done
 
       - name: Sign and verify against the official Release
         id: sign

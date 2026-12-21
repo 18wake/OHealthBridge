@@ -30,12 +30,17 @@ public class Config {
     public static final String AMAP_FLUID_KEY = "amap_compat_card_sync";
     public static final String FOCUS_FLUID_KEY = "focus_fluid_sync";
     public static final String FLUID_SYNC_KEY = "fluid_sync";
+    /** 实验：由 OHealthBridge 在健康进程内模拟 UMS 环境，运行原生 Seedling 引擎。 */
+    public static final String NATIVE_SEEDLING_KEY = "native_seedling";
     public static final String CAMERA_KEY = "camera_sync";
     public static final String BATTERY_KEY = "battery_reminder";
     public static final String MUSIC_KEY = "music_control";
     public static final String AUDIO_BRIDGE_KEY = "audio_bridge";
     public static final String AUDIO_PREFER_PHONE_KEY = "audio_prefer_phone";
     public static final String WATCH_CARD_KEY = "watch_card";
+    public static final String WATCH_LOW_BATTERY_KEY = "watch_low_battery";
+    public static final String WATCH_LOW_BATTERY_THRESHOLD_KEY = "watch_low_battery_threshold";
+    public static final int DEFAULT_WATCH_LOW_BATTERY_THRESHOLD = 20;
     public static final String HOURLY_CHARTS_KEY = "hourly_charts";
     public static final String AUTO_SNORE_KEY = "auto_snore_on_sleep";
 
@@ -43,6 +48,7 @@ public class Config {
     public final boolean dndSync;
     public final boolean alarmSync;
     public final boolean fluidSync;
+    public final boolean nativeSeedling;
     public final boolean cameraSync;
     public final boolean batteryReminder;
     public final String batteryGeneration;
@@ -50,6 +56,8 @@ public class Config {
     public final boolean audioBridge;
     public final boolean audioPreferPhone;
     public final boolean watchCard;
+    public final boolean watchLowBattery;
+    public final int watchLowBatteryThreshold;
     /** 仅放行图表 UI 调用点的分时图，默认关闭 */
     public final boolean hourlyCharts;
     /** 手表开启睡眠模式后自动启动手机鼾声监测，默认关闭 */
@@ -71,14 +79,16 @@ public class Config {
 
     private Config(boolean enabled, boolean dnd, boolean alarm, boolean anyPkg, boolean root,
                    boolean strict, boolean dndAllProc, String mode, java.util.List<String> pkgs,
-                   boolean fluidSync, boolean cameraSync,
+                   boolean fluidSync, boolean nativeSeedling, boolean cameraSync,
                    boolean batteryReminder, boolean musicControl, String batteryGeneration,
                    boolean audioBridge, boolean audioPreferPhone, boolean watchCard,
+                   boolean watchLowBattery, int watchLowBatteryThreshold,
                    boolean hourlyCharts, boolean autoSnoreOnSleep) {
         this.enabled = enabled;
         this.dndSync = dnd;
         this.alarmSync = alarm;
         this.fluidSync = fluidSync;
+        this.nativeSeedling = nativeSeedling;
         this.cameraSync = cameraSync;
         this.batteryReminder = batteryReminder;
         this.batteryGeneration = batteryGeneration;
@@ -86,6 +96,8 @@ public class Config {
         this.audioBridge = audioBridge;
         this.audioPreferPhone = audioPreferPhone;
         this.watchCard = watchCard;
+        this.watchLowBattery = watchLowBattery;
+        this.watchLowBatteryThreshold = clampWatchLowBatteryThreshold(watchLowBatteryThreshold);
         this.hourlyCharts = hourlyCharts;
         this.autoSnoreOnSleep = autoSnoreOnSleep;
         this.anyPackage = anyPkg;
@@ -98,6 +110,12 @@ public class Config {
 
     public static boolean defaultAmapFluidSync() {
         return "xiaomi".equalsIgnoreCase(android.os.Build.MANUFACTURER);
+    }
+
+    public static int clampWatchLowBatteryThreshold(int value) {
+        if (value < 1) return 1;
+        if (value > 100) return 100;
+        return value;
     }
 
     private static java.util.List<String> parsePkgs(String csv) {
@@ -168,8 +186,11 @@ public class Config {
         boolean enabled = true, dnd = true, alarm = true, anyPkg = true, root = true,
                 strict = true, dndAllProc = false;
         boolean fluidSync = defaultAmapFluidSync();
+        boolean nativeSeedling = false;
         boolean cameraSync = true, batteryReminder = true, musicControl = true,
                 audioBridge = true, audioPreferPhone = true, watchCard = true;
+        boolean watchLowBattery = false;
+        int watchLowBatteryThreshold = DEFAULT_WATCH_LOW_BATTERY_THRESHOLD;
         boolean hourlyCharts = false;
         boolean autoSnoreOnSleep = false;
         String batteryGeneration = "0";
@@ -191,6 +212,7 @@ public class Config {
                 dnd = parseBool(xml, "dnd_sync", dnd);
                 alarm = parseBool(xml, "alarm_sync", alarm);
                 fluidSync = readFluidSync(xml, fluidSync);
+                nativeSeedling = parseBool(xml, NATIVE_SEEDLING_KEY, false);
                 cameraSync = parseBool(xml, CAMERA_KEY, true);
                 batteryReminder = parseBool(xml, BATTERY_KEY, true);
                 batteryGeneration = parseString(xml, "battery_generation", "0");
@@ -198,6 +220,9 @@ public class Config {
                 audioBridge = parseBool(xml, AUDIO_BRIDGE_KEY, true);
                 audioPreferPhone = audioBridge && parseBool(xml, AUDIO_PREFER_PHONE_KEY, true);
                 watchCard = parseBool(xml, WATCH_CARD_KEY, true);
+                watchLowBattery = parseBool(xml, WATCH_LOW_BATTERY_KEY, false);
+                watchLowBatteryThreshold = clampWatchLowBatteryThreshold(
+                        parseInt(xml, WATCH_LOW_BATTERY_THRESHOLD_KEY, DEFAULT_WATCH_LOW_BATTERY_THRESHOLD));
                 hourlyCharts = parseBool(xml, HOURLY_CHARTS_KEY, false);
                 autoSnoreOnSleep = parseBool(xml, AUTO_SNORE_KEY, false);
                 anyPkg = parseBool(xml, "any_package", anyPkg);
@@ -211,9 +236,9 @@ public class Config {
         }
 
         return new Config(enabled, dnd, alarm, anyPkg, root, strict, dndAllProc,
-                mode, parsePkgs(pkgs), fluidSync, cameraSync,
+                mode, parsePkgs(pkgs), fluidSync, nativeSeedling, cameraSync,
                 batteryReminder, musicControl, batteryGeneration, audioBridge, audioPreferPhone, watchCard,
-                hourlyCharts, autoSnoreOnSleep);
+                watchLowBattery, watchLowBatteryThreshold, hourlyCharts, autoSnoreOnSleep);
     }
 
     static boolean readFluidSync(String xml, boolean amapDefault) {
@@ -229,6 +254,21 @@ public class Config {
             v = elementText(xml, name);
         }
         return v == null ? def : Boolean.parseBoolean(v);
+    }
+
+    private static int parseInt(String xml, String name, int def) {
+        String v = attrValue(xml, name, "value");
+        if (v == null) {
+            v = elementText(xml, name);
+        }
+        if (v == null) {
+            return def;
+        }
+        try {
+            return Integer.parseInt(v.trim());
+        } catch (NumberFormatException ignored) {
+            return def;
+        }
     }
 
     private static String parseString(String xml, String name, String def) {

@@ -14,6 +14,7 @@ import java.lang.reflect.Method;
 import java.net.URLDecoder;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import dev.ohealth.bridge.Xp;
 import io.github.libxposed.api.XposedInterface;
@@ -22,6 +23,7 @@ import io.github.libxposed.api.XposedInterface;
 final class AmapLocalGuidance {
     private static final AtomicBoolean DRIVE_SEEN = new AtomicBoolean();
     private static final AtomicBoolean TRANSIT_SEEN = new AtomicBoolean();
+    private static final AtomicLong TRANSIT_NOTICE_SESSION = new AtomicLong();
     private static volatile Object drivingPresenter;
     private static final AtomicBoolean OBSERVER_REGISTERED = new AtomicBoolean();
     private static volatile boolean drivingPage;
@@ -64,8 +66,9 @@ final class AmapLocalGuidance {
                     Xp.hookMethod(m, new Xp.MethodHook() {
                         @Override
                         protected Object after(XposedInterface.Chain chain, Object result) {
-                            if (TRANSIT_SEEN.get()) {
-                                AmapSceneSource.sendTransitEnd("route_notice_cancel");
+                            long session = TRANSIT_NOTICE_SESSION.get();
+                            if (session > 0L) {
+                                AmapSceneSource.sendTransitEndForSession(session, "route_notice_cancel");
                             }
                             return result;
                         }
@@ -82,10 +85,10 @@ final class AmapLocalGuidance {
                                     AmapFluidBridge.clean((String) title.invoke(data)),
                                     AmapFluidBridge.clean((String) content.invoke(data)), true);
                             if (trip != null && trip.type == AmapSceneSource.TRANSIT) {
-                                if (!trip.end) {
-                                    AmapSceneSource.markTransitActive();
-                                }
                                 publish(trip, TRANSIT_SEEN, "route_notice");
+                                if (!trip.end) {
+                                    TRANSIT_NOTICE_SESSION.set(AmapSceneSource.transitSession());
+                                }
                             }
                         } catch (ReflectiveOperationException | RuntimeException e) {
                             Xp.log(AmapSceneSource.TAG, "route_notice_skipped " + e.getClass().getSimpleName());
@@ -323,7 +326,6 @@ final class AmapLocalGuidance {
             return;
         }
         cueManeuverId = maneuverId;
-        Xp.log(AmapSceneSource.TAG, "drive_cue id=" + maneuverId + " meters=" + distance);
         publishCue(trip);
     }
 
@@ -359,7 +361,6 @@ final class AmapLocalGuidance {
         cueManeuverId = maneuverId;
         AmapSceneData trip = new AmapSceneData(AmapSceneSource.DRIVE, false,
                 distance + "米 " + turn, road, -1, -1, -1);
-        Xp.log(AmapSceneSource.TAG, "drive_segment id=" + maneuverId + " meters=" + distance);
         publishCue(trip);
     }
 
@@ -389,11 +390,11 @@ final class AmapLocalGuidance {
 
     private static void publish(AmapSceneData trip, AtomicBoolean seen, String source) {
         try {
-            AmapSceneSource.send(trip);
+            AmapSceneSource.send(trip.withDetails(new JSONObject().put("source", "engine")));
             if (!trip.end && seen.compareAndSet(false, true)) {
                 Xp.log(AmapSceneSource.TAG, "local_event " + source);
             }
-        } catch (ReflectiveOperationException | RuntimeException e) {
+        } catch (ReflectiveOperationException | RuntimeException | org.json.JSONException e) {
             Xp.log(AmapSceneSource.TAG, "local_event_skipped " + e.getClass().getSimpleName());
         }
     }

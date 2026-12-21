@@ -80,6 +80,9 @@ final class FluidTemplateSpec {
     /** 打车当前剩余分钟数（-1 表示未知）。 */
     int taxiEtaMin = -1;
 
+    /** 火车/高铁与航班结构化元数据（供 536879171 Seedling 模板使用）。 */
+    TravelMeta travelMeta;
+
     FluidTemplateSpec(String sceneName, String keyTypes) {
         this.sceneName = sceneName;
         this.keyTypes = keyTypes;
@@ -197,6 +200,7 @@ final class FluidTemplateSpec {
         final int foreColorInt;   // 例如 0xFFFFD100
         final byte[] d12Bytes;    // 进度条小图标（同时写入 fluid_images 的 D12 层）
         final String[] d13Nodes;  // 3 段进度节点文案，如 ["接单", "取货", "送达"]
+        boolean customD12;        // true 表示携带自定义/彩色进度滑块图（如打车彩色小车）
 
         ProcessSpec(int allSteps, int currentStep, int percent,
                     int bgColorInt, int foreColorInt,
@@ -234,6 +238,42 @@ final class FluidTemplateSpec {
             this.curIndex = curIndex;
             this.isCurrent = isCurrent;
             this.isTransferLine = isTransferLine;
+        }
+    }
+
+    /** 火车/高铁与航班结构化字段快照。 */
+    static final class TravelMeta {
+        final boolean isFlight;
+        final String statusTitle;
+        final int statusColor;
+        final String number;
+        final String date;
+        final String depStation;
+        final String arrStation;
+        final String depTime;
+        final String arrTime;
+        final String gateLabel;
+        final String gateValue;
+        final String seatLabel;
+        final String seatValue;
+
+        TravelMeta(boolean isFlight, String statusTitle, int statusColor,
+                   String number, String date, String depStation, String arrStation,
+                   String depTime, String arrTime, String gateLabel, String gateValue,
+                   String seatLabel, String seatValue) {
+            this.isFlight = isFlight;
+            this.statusTitle = statusTitle == null ? "" : statusTitle;
+            this.statusColor = statusColor;
+            this.number = number == null ? "" : number;
+            this.date = date == null ? "" : date;
+            this.depStation = depStation == null ? "" : depStation;
+            this.arrStation = arrStation == null ? "" : arrStation;
+            this.depTime = depTime == null ? "" : depTime;
+            this.arrTime = arrTime == null ? "" : arrTime;
+            this.gateLabel = gateLabel == null ? "" : gateLabel;
+            this.gateValue = gateValue == null ? "" : gateValue;
+            this.seatLabel = seatLabel == null ? "" : seatLabel;
+            this.seatValue = seatValue == null ? "" : seatValue;
         }
     }
 }

@@ -8,7 +8,7 @@ SDK="$(cygpath -u "${ANDROID_HOME:-$ROOT/../analysis/tools/android-sdk}")"
 BT="$SDK/build-tools/36.0.0"
 AJAR="$SDK/platforms/android-34/android.jar"
 BUILD="$ROOT/build"
-OUT_APK="$ROOT/OHealthBridge-v2.96.27.apk"
+OUT_APK="$ROOT/OHealthBridge-v2.100.64.apk"
 KOTLIN_LIB="${KOTLIN_LIB:-}"
 if [ -z "$KOTLIN_LIB" ]; then
     PROFILE_DIR="$(cygpath -u "$USERPROFILE" 2>/dev/null || echo "$USERPROFILE")"
@@ -148,7 +148,7 @@ curl -fsSL 'https://repo.maven.apache.org/maven2/org/luckypray/dexkit/2.0.2/dexk
 curl -fsSL 'https://repo.maven.apache.org/maven2/com/google/flatbuffers/flatbuffers-java/23.5.26/flatbuffers-java-23.5.26.jar' -o "$DEPS/flatbuffers.jar"
 echo "430140012bd24a5747dc419485aae01e7e00fa9d18b37343058c0f643e762715  $DEPS/dexkit.aar" | sha256sum -c -
 echo "8d10cac2ea9878896077ba437d76fdb1b9a07f55a863c560bb8a024b04103f8b  $DEPS/flatbuffers.jar" | sha256sum -c -
-(cd "$DEPS" && unzip -oq dexkit.aar)
+(cd "$DEPS" && jar xf dexkit.aar)
 DEXKIT="$DEPS/classes.jar"
 FLATBUFFERS="$DEPS/flatbuffers.jar"
 LIBXPOSED_VERSION=102.0.0
@@ -157,8 +157,9 @@ curl -fsSL "$LIBXPOSED_REPO/service/$LIBXPOSED_VERSION/service-$LIBXPOSED_VERSIO
 curl -fsSL "$LIBXPOSED_REPO/interface/$LIBXPOSED_VERSION/interface-$LIBXPOSED_VERSION.aar" -o "$DEPS/interface.aar"
 echo "a665e4af4638924047f5d5cb610553e15bc2c0ea2ce64a27afb6dee257ff014c  $DEPS/service.aar" | sha256sum -c -
 echo "4e0b76d6050be1d3dc0d35525180ad7d9b60a47fd8d8fe1d18c2bdc840be9ddb  $DEPS/interface.aar" | sha256sum -c -
-unzip -oq "$DEPS/service.aar" classes.jar -d "$DEPS/service"
-unzip -oq "$DEPS/interface.aar" classes.jar -d "$DEPS/interface"
+mkdir -p "$DEPS/service" "$DEPS/interface"
+(cd "$DEPS/service" && jar xf ../service.aar classes.jar)
+(cd "$DEPS/interface" && jar xf ../interface.aar classes.jar)
 SERVICE="$(to_win "$DEPS/service/classes.jar")"
 SERVICE_INTERFACE="$(to_win "$DEPS/interface/classes.jar")"
 
@@ -196,6 +197,7 @@ D8 --release --min-api 26 --lib "$AJAR" --classpath "$(to_win "$BUILD/apistub")"
 echo "== 4. package resources/manifest =="
 "$AAPT" package -f \
     -M "$ROOT/AndroidManifest.xml" \
+    -A "$ROOT/assets" \
     -S "$ROOT/res" \
     -I "$AJAR" \
     -F "$BUILD/unsigned/base.apk"

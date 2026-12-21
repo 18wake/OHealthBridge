@@ -1,6 +1,7 @@
 package dev.ohealth.bridge.fluid;
 
 import android.app.Notification;
+import dev.ohealth.bridge.miums.NavigationDelegate;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -41,6 +42,11 @@ import io.github.libxposed.api.XposedInterface;
 
 /** 将高德的导航与行程数据转发为 OPPO 健康 6.11.10 的流体云卡片。 */
 public final class AmapFluidBridge {
+    /** 供原生 Standard 卡片复用在 D12 绘制汽车、步行或骑行轮廓。 */
+    public static byte[] drawNavigationModeIcon(String mode) {
+        return FluidTemplateRouter.drawNavModeIconPng(mode);
+    }
+
     private static final String TAG = "OHealthBridge.Amap";
     private static final String AMAP = "com.autonavi.minimap";
     private static final String ROUTE_CHANNEL = "ROUTE_CHANNEL_ID";
@@ -54,6 +60,7 @@ public final class AmapFluidBridge {
     private static final String NATIVE_DRIVE_KEY = "amap:drive";
     private static final long DRIVE_TIMEOUT_MS = 120_000L;
     private static final long TRIP_TIMEOUT_MS = 1_800_000L;
+    private static final long NATIVE_TRANSIT_TIMEOUT_MS = 90_000L;
     private static final long NATIVE_DRIVE_PRIORITY_MS = 15_000L;
     private static final long FOCUS_FALLBACK_DELAY_MS = 1_200L;
     private static final int PROGRESS_COLOR = 0xff009dff;
@@ -65,6 +72,7 @@ public final class AmapFluidBridge {
     private final Method remove;
     private final Class<?> transceiver;
     private final boolean enabled;
+    private final boolean nativeMode;
     private final FocusFluidCards focusCards;
     private boolean cleanupSubmitted;
     private String activeKey;
@@ -86,13 +94,30 @@ public final class AmapFluidBridge {
     private String lastFocusKey;
     private Runnable pendingFocusTask;
     private int pendingFocusSeq;
+    private final AmapNavigationSession nativeSession = new AmapNavigationSession();
+    private final Runnable nativeTimer = new Runnable() {
+        @Override public void run() {
+            queueFocus(new Runnable() { @Override public void run() { tickNative(); } });
+        }
+    };
+    private final NativeStartRetry nativeRetry = new NativeStartRetry();
+    private final Runnable nativeRetryTask = new Runnable() {
+        @Override public void run() {
+            queueFocus(new Runnable() { @Override public void run() { retryNativePublish(); } });
+        }
+    };
+    private AmapNavigationSession.Change nativePending;
+    private long nativeRound;
+    private long taxiAt = -1;
+    private boolean compatFallback;
+    private boolean nativeTransitPrepared;
     private final Map<Integer, TripCard> tripCards = new HashMap<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile int listenerGeneration;
 
     private AmapFluidBridge(Method enqueue, Object postTarget, Method post,
                             Object removeTarget, Method remove, Class<?> transceiver,
-                            boolean enabled) {
+                            boolean enabled, boolean nativeMode) {
         this.enqueue = enqueue;
         this.postTarget = postTarget;
         this.post = post;
@@ -100,14 +125,26 @@ public final class AmapFluidBridge {
         this.remove = remove;
         this.transceiver = transceiver;
         this.enabled = enabled;
-        this.focusCards = new FocusFluidCards(enabled, postTarget, post, removeTarget, remove);
+        this.nativeMode = nativeMode;
+        this.focusCards = new FocusFluidCards(enabled,
+                postTarget, post, removeTarget, remove);
     }
 
     public static void install(ClassLoader cl, XposedInterface xp, boolean enabled) {
+        install(cl, xp, enabled, false);
+    }
+
+    /** 高德原生消息优先，通知仅作备用。 */
+    public static void installNative(ClassLoader cl, XposedInterface xp) {
+        install(cl, xp, true, true);
+    }
+
+    private static void install(ClassLoader cl, XposedInterface xp, boolean enabled,
+                                boolean nativeMode) {
         try {
             Object[] injectRes = OHealthCompat.resolveDoInject(cl);
             Object[] removeRes = OHealthCompat.resolveDoRemove(cl);
-            if (injectRes == null || removeRes == null) {
+            if (!nativeMode && (injectRes == null || removeRes == null)) {
                 record("injector_missing");
                 return;
             }
@@ -128,9 +165,9 @@ public final class AmapFluidBridge {
             }
             AmapFluidBridge bridge = new AmapFluidBridge(
                     enqueue,
-                    injectRes[0], (Method) injectRes[1],
-                    removeRes[0], (Method) removeRes[1],
-                    transceiver, enabled);
+                    injectRes == null ? null : injectRes[0], injectRes == null ? null : (Method) injectRes[1],
+                    removeRes == null ? null : removeRes[0], removeRes == null ? null : (Method) removeRes[1],
+                    transceiver, enabled, nativeMode);
             Class<?> listener = Xp.findClass(
                     "com.heytap.health.watch.commonnotification.HeytapNotificationListenerService");
             boolean posted = enabled && Xp.hookMethod(listener, "onNotificationPosted",
@@ -146,7 +183,9 @@ public final class AmapFluidBridge {
                             }
                             if (AMAP.equals(sbn.getPackageName())) {
                                 bridge.updated(sbn, false);
-                                return hasAmapFocusParam(sbn) ? null : PROCEED;
+                                return hasAmapFocusParam(sbn)
+                                        || (nativeMode && isNativeHandledAmap(sbn))
+                                        ? null : PROCEED;
                             }
                             if (bridge.focusCards.accepts(sbn)) {
                                 try {
@@ -263,18 +302,26 @@ public final class AmapFluidBridge {
                     if (!AmapSceneData.supports(type)) {
                         return;
                     }
+                    long sent = intent.getLongExtra("sent_at", SystemClock.elapsedRealtime());
+                    JSONObject details = null;
+                    String meta = intent.getStringExtra("details");
+                    if (meta != null) {
+                        if (meta.length() > 2048) return;
+                        try { details = new JSONObject(meta); } catch (JSONException ignored) { return; }
+                    }
                     AmapSceneData event = new AmapSceneData(type, intent.getBooleanExtra("end", false),
                             intent.getStringExtra("title"), intent.getStringExtra("body"),
                             intent.getIntExtra("meters", -1), intent.getIntExtra("seconds", -1),
                             intent.getIntExtra("percent", -1), intent.getByteArrayExtra("arrow"),
-                            intent.getStringExtra("transit_nodes"), intent.getIntExtra("transit_index", -1));
+                            intent.getStringExtra("transit_nodes"), intent.getIntExtra("transit_index", -1), details);
                     if (event.end) {
                         record("amap_trip_end type=" + type);
                     }
                     queueFocus(new Runnable() {
                         @Override
                         public void run() {
-                            applyNativeTrip(event);
+                            if (nativeMode) directNative(event, sent);
+                            else if (type != AmapSceneSource.WALK && type != AmapSceneSource.RIDE) applyNativeTrip(event);
                         }
                     });
                 }
@@ -282,6 +329,132 @@ public final class AmapFluidBridge {
             tripReceiverRegistered = true;
             record("trip_receiver_ready");
         } catch (RuntimeException e) {
+            recordFocusFailure(e);
+        }
+    }
+
+    private synchronized void directNative(AmapSceneData event, long sent) {
+        long now = SystemClock.elapsedRealtime();
+        if (AmapSceneData.isTaxi(event.type)) {
+            // 当前只有导航 UPK。订单沿用独立的打车模板，不占用导航的服务与回调。
+            if (now - sent > AmapNavigationSession.SOURCE_TIMEOUT || sent < taxiAt || post == null || remove == null) return;
+            taxiAt = sent;
+            try { applyTripCard(event, null); }
+            catch (ReflectiveOperationException | RuntimeException e) { recordFocusFailure(e); }
+            return;
+        }
+        publishNative(nativeSession.receive(event, sent, now));
+    }
+
+    private synchronized void tickNative() {
+        publishNative(nativeSession.tick(SystemClock.elapsedRealtime()));
+    }
+
+    private synchronized void nativeNotice(String key, AmapSceneData candidate) {
+        long now = SystemClock.elapsedRealtime();
+        if (candidate == null) {
+            nativeSession.removed(key, now);
+            publishNative(null);
+        } else {
+            publishNative(nativeSession.notification(key, candidate, now));
+        }
+    }
+
+    /** 公共交通继续使用带线路、站点和到站信息的专用卡片，不进入 Standard 导航页。 */
+    private void nativeTransit(AmapSceneData event, String notificationKey) {
+        try {
+            if (!event.end) {
+                if (!nativeTransitPrepared) {
+                    cancelNativeRetry();
+                    mainHandler.removeCallbacks(nativeTimer);
+                    nativeSession.reset();
+                    nativeRound = 0L;
+                    NavigationDelegate.clear();
+                    nativeTransitPrepared = true;
+                }
+                cancelPendingFocus();
+                if (activeKey != null) withdrawNavigation(activeKey);
+            } else {
+                nativeTransitPrepared = false;
+            }
+            if (post == null || remove == null) {
+                record("transit_compat_unavailable");
+                Xp.log(TAG, "transit_compat_unavailable");
+                return;
+            }
+            applyTripCard(event, notificationKey);
+            if (!event.end) Xp.log(TAG, "transit_compat_submitted");
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            record("transit_compat_failed " + e.getClass().getSimpleName());
+            recordFocusFailure(e);
+        }
+    }
+
+    private synchronized void retryNativePublish() {
+        AmapNavigationSession.Change pending = nativePending;
+        if (pending != null) publishNative(pending);
+    }
+
+    private void cancelNativeRetry() {
+        nativePending = null;
+        nativeRetry.reset();
+        mainHandler.removeCallbacks(nativeRetryTask);
+    }
+
+    private synchronized void publishNative(AmapNavigationSession.Change change) {
+        long now = SystemClock.elapsedRealtime();
+        mainHandler.removeCallbacks(nativeTimer);
+        long due = nativeSession.nextAt();
+        if (due != Long.MAX_VALUE) mainHandler.postDelayed(nativeTimer,
+                Math.max(1L, due - now));
+        if (change == null) return;
+        AmapSceneData t = change.trip;
+        try {
+            if (t == null || nativeRound != change.round) {
+                cancelNativeRetry();
+                if (t != null) nativeTransitPrepared = false;
+                if (compatFallback && activeKey != null) withdrawNavigation(activeKey);
+                if (nativeRound != 0 && !compatFallback) NavigationDelegate.clear();
+                compatFallback = false;
+                nativeRound = t == null ? 0L : change.round;
+                if (t == null) return;
+            }
+            NavigationText nav = new NavigationText(t.title, t.body,
+                    NavigationText.compactSummary(t.title, t.body), "", "");
+            if (!compatFallback) {
+                String source = change.fallback ? "focus" : t.details == null ? "wearable"
+                        : t.details.optString("source", "wearable");
+                if (NavigationDelegate.publish(nav, t.meters, t.seconds, t.percent,
+                        t.type, t.end, t.details, t.arrow, t.transitNodes, t.transitIndex, source)) {
+                    boolean recovered = nativePending != null;
+                    cancelNativeRetry();
+                    if (recovered) Xp.log(TAG, "native_start_recovered");
+                    return;
+                }
+                if (t.end || post == null || remove == null) return;
+                // Provider 被冻结时 Binder 会返回 BR_FROZEN_REPLY；保留原生会话并投递最新帧。
+                boolean firstFailure = nativePending == null;
+                nativePending = change;
+                if (nativeRetry.arm(now)) {
+                    if (firstFailure) Xp.log(TAG, "native_start_retry");
+                    mainHandler.removeCallbacks(nativeRetryTask);
+                    long delay = nativeRetry.nextDelay(now);
+                    if (delay >= 0L) mainHandler.postDelayed(nativeRetryTask, delay);
+                    return;
+                }
+                cancelNativeRetry();
+                NavigationDelegate.clear();
+                compatFallback = true;
+                record("native_unavailable_compat after_retry");
+                Xp.log(TAG, "native_unavailable_compat after_retry");
+            }
+            if (t.end) {
+                if (activeKey != null) withdrawNavigation(activeKey);
+            } else {
+                applyNavigation(NATIVE_DRIVE_KEY, nav, t.meters, t.seconds, t.percent,
+                        t.arrow != null ? t.arrow : FluidTemplateRouter.turnArrowPng(t.title));
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
             recordFocusFailure(e);
         }
     }
@@ -416,7 +589,7 @@ public final class AmapFluidBridge {
         String sourceKey = notificationKey == null && previous != null ? previous.notificationKey : notificationKey;
         tripCards.put(id, new TripCard(trip, sourceKey, connection, sentTripTime, focusFingerprint, p1, arr, t3));
         if (previous == null) {
-            scheduleTripExpiry(id, TRIP_TIMEOUT_MS);
+            scheduleTripExpiry(id, tripTimeoutMs(id));
         }
         record(id == TAXI_CARD_ID ? "taxi_submitted" : "transit_submitted");
     }
@@ -426,7 +599,7 @@ public final class AmapFluidBridge {
         if (card == null) {
             return;
         }
-        long remaining = TRIP_TIMEOUT_MS - (SystemClock.elapsedRealtime() - card.updated);
+        long remaining = tripTimeoutMs(id) - (SystemClock.elapsedRealtime() - card.updated);
         if (remaining > 0) {
             scheduleTripExpiry(id, remaining);
             return;
@@ -436,6 +609,10 @@ public final class AmapFluidBridge {
         } catch (ReflectiveOperationException e) {
             recordFocusFailure(e);
         }
+    }
+
+    private long tripTimeoutMs(int id) {
+        return nativeMode && id == TRANSIT_CARD_ID ? NATIVE_TRANSIT_TIMEOUT_MS : TRIP_TIMEOUT_MS;
     }
 
     private void withdrawTrip(int id) throws ReflectiveOperationException {
@@ -519,6 +696,8 @@ public final class AmapFluidBridge {
                             }
                             if (hasBaiduGuide(service) && !BaiduTransitBridge.isActive()) {
                                 removeAllBaiduGuides(service);
+                            } else if (BaiduTransitBridge.isActive()) {
+                                BaiduTransitBridge.replayActiveIfNeeded();
                             }
                             StatusBarNotification[] active = service.getActiveNotifications();
                             if (active != null) {
@@ -562,6 +741,38 @@ public final class AmapFluidBridge {
             Xp.log(TAG, "baidu_guide skipped: watch not ready cardId=" + cardId);
             return false;
         }
+        if (nativeMode && BaiduSeedlingChannel.isReady()) {
+            BaiduSeedlingChannel.PublishResult res =
+                    BaiduSeedlingChannel.tryPublish(title, body, spec, level);
+            if (res == BaiduSeedlingChannel.PublishResult.DELIVERED) {
+                Xp.log(TAG, "baidu_guide seedling posted cardId=" + cardId
+                        + " type=" + spec.keyTypes + " level=" + level);
+                if (remove != null && removeTarget != null) {
+                    int[] staleIds = new int[]{BaiduTransitBridge.BUS_CARD_ID, BaiduTransitBridge.NAV_CARD_ID};
+                    for (int staleId : staleIds) {
+                        try {
+                            Bundle cleanup = new Bundle();
+                            cleanup.putString("sbn_package", BaiduTransitHook.BAIDU_MAP_PKG);
+                            cleanup.putInt("sbn_id", staleId);
+                            remove.invoke(removeTarget, cleanup);
+                        } catch (ReflectiveOperationException ignored) {
+                        }
+                    }
+                }
+                context.getSharedPreferences("ohealth_bridge_baidu", Context.MODE_PRIVATE)
+                        .edit().putBoolean("card_active_" + cardId, true).apply();
+                try {
+                    focusCards.removeBaiduNavigationCards(context);
+                } catch (ReflectiveOperationException e) {
+                    recordFocusFailure(e);
+                }
+                return true;
+            }
+            Xp.log(TAG, "baidu_guide seedling result=" + res + ", falling back to external injector");
+        }
+        if (post == null || postTarget == null) {
+            return false;
+        }
         try {
             post.invoke(postTarget, FluidCardPayload.build(BaiduTransitHook.BAIDU_MAP_PKG, title, body, spec,
                     cardId, level));
@@ -585,24 +796,34 @@ public final class AmapFluidBridge {
                 context.getSharedPreferences("ohealth_bridge_baidu", Context.MODE_PRIVATE);
         String key = "card_active_" + cardId;
         boolean legacyBus = cardId == BaiduTransitBridge.BUS_CARD_ID && prefs.getBoolean("card_active", false);
-        if ((!prefs.getBoolean(key, false) && !legacyBus) || readyConnectId() == null) {
+        boolean active = prefs.getBoolean(key, false) || legacyBus;
+        if (!active && !(nativeMode && BaiduSeedlingChannel.isReady())) {
             return false;
         }
-        try {
-            Bundle payload = new Bundle();
-            payload.putString("sbn_package", BaiduTransitHook.BAIDU_MAP_PKG);
-            payload.putInt("sbn_id", cardId);
-            remove.invoke(removeTarget, payload);
+        boolean handled = false;
+        if (nativeMode && !BaiduTransitBridge.isActive()) {
+            BaiduSeedlingChannel.clear();
+            handled = true;
+        }
+        if (active && readyConnectId() != null && remove != null && removeTarget != null) {
+            try {
+                Bundle payload = new Bundle();
+                payload.putString("sbn_package", BaiduTransitHook.BAIDU_MAP_PKG);
+                payload.putInt("sbn_id", cardId);
+                remove.invoke(removeTarget, payload);
+                handled = true;
+            } catch (ReflectiveOperationException e) {
+                recordFocusFailure(e);
+            }
+        }
+        if (handled || active) {
             android.content.SharedPreferences.Editor ed = prefs.edit().remove(key);
             if (cardId == BaiduTransitBridge.BUS_CARD_ID) {
                 ed.remove("card_active");
             }
             ed.apply();
-            return true;
-        } catch (ReflectiveOperationException e) {
-            recordFocusFailure(e);
-            return false;
         }
+        return handled;
     }
 
     private void removeAllBaiduGuides(Context context) {
@@ -649,7 +870,7 @@ public final class AmapFluidBridge {
                 if (active == null) {
                     return;
                 }
-                if (readyConnectId() == null && attempt < 9) {
+                if (!nativeMode && readyConnectId() == null && attempt < 9) {
                     replayActiveNavigation(service, generation, attempt + 1);
                     return;
                 }
@@ -714,6 +935,11 @@ public final class AmapFluidBridge {
 
     private void apply(StatusBarNotification sbn, boolean removed) throws Exception {
         String key = sbn.getKey();
+        if (removed && nativeMode) {
+            nativeNotice(key, null);
+            withdrawNotificationTrips(key);
+            return;
+        }
         if (removed) {
             cancelPendingFocus();
             withdrawNavigation(key);
@@ -742,8 +968,12 @@ public final class AmapFluidBridge {
         if (extras.containsKey(FOCUS_PARAM)) {
             HyperOsFocusParser.FocusData focusData = HyperOsFocusParser.parse(sbn, null);
             if (focusData != null && focusData.isCarHailing()) {
-                cancelPendingFocus();
-                withdrawNavigation(key);
+                if (nativeMode && (post == null || remove == null || (taxiAt >= 0
+                        && SystemClock.elapsedRealtime() - taxiAt < NATIVE_DRIVE_PRIORITY_MS))) return;
+                if (!nativeMode) {
+                    cancelPendingFocus();
+                    withdrawNavigation(key);
+                }
                 if (focusData.cancelled) {
                     withdrawTrip(TAXI_CARD_ID, true);
                     return;
@@ -763,21 +993,45 @@ public final class AmapFluidBridge {
         AmapSceneData ordinary = AmapSceneData.fromNotification(title, body,
                 ROUTE_CHANNEL.equals(channel) || Notification.CATEGORY_NAVIGATION.equals(notification.category));
         if (ordinary != null && ordinary.type != AmapSceneSource.DRIVE) {
+            if (nativeMode) {
+                if (AmapSceneData.isTaxi(ordinary.type)) {
+                    if (post != null && remove != null && (taxiAt < 0 || SystemClock.elapsedRealtime()
+                            - taxiAt >= NATIVE_DRIVE_PRIORITY_MS)) applyTripCard(ordinary, key);
+                } else nativeNotice(key, ordinary);
+                return;
+            }
             cancelPendingFocus();
             withdrawNavigation(key);
             applyTripCard(ordinary, key);
             return;
         }
+        int meters = extras.getInt(AmapRouteSource.EXTRA_DISTANCE, -1);
+        int seconds = extras.getInt(AmapRouteSource.EXTRA_TIME, -1);
+        int progress = extras.getInt(AmapRouteSource.EXTRA_PROGRESS, -1);
         String focus = extras.getString(FOCUS_PARAM);
-        NavigationText nav = NavigationText.read(focus, notification.category, channel, title, body);
+        NavigationText nav = NavigationText.read(focus, notification.category, channel,
+                title, body, nativeMode);
         byte[] turnIcon = null;
         if (nav != null) {
             lastFocusAt = SystemClock.elapsedRealtime();
-            turnIcon = readTurnIcon(extras, nav);
+            if (!nativeMode) turnIcon = readTurnIcon(extras, nav);
         } else if (ordinary != null) {
             String summary = title.isEmpty() ? body : title;
             nav = new NavigationText(summary, body, NavigationText.compactSummary(title, body), "", "");
-            turnIcon = FluidTemplateRouter.turnArrowPng(title + " " + body);
+            if (!nativeMode) turnIcon = FluidTemplateRouter.turnArrowPng(title + " " + body);
+        }
+        if (nativeMode) {
+            if (nav == null) {
+                if (isAmapNavNotification(sbn)) nativeNotice(key, null);
+                return;
+            }
+            String label = nav.title + " " + nav.detail;
+            boolean arrived = label.contains("已到达终点") || label.contains("已到终点");
+            boolean ended = arrived || label.contains("导航结束") || label.contains("结束导航")
+                    || label.contains("导航已结束") || label.contains("已退出导航");
+            nativeNotice(key, new AmapSceneData(0, ended, nav.title, nav.detail, meters,
+                    seconds, progress, null, "", -1, new JSONObject().put("arrived", arrived)));
+            return;
         }
         if (nav == null) {
             cancelPendingFocus();
@@ -794,9 +1048,6 @@ public final class AmapFluidBridge {
         if (tripCards.containsKey(TRANSIT_CARD_ID)) {
             return;
         }
-        int meters = extras.getInt(AmapRouteSource.EXTRA_DISTANCE, -1);
-        int seconds = extras.getInt(AmapRouteSource.EXTRA_TIME, -1);
-        int progress = extras.getInt(AmapRouteSource.EXTRA_PROGRESS, -1);
         if (key.equals(activeKey)) {
             cancelPendingFocus();
             applyNavigation(key, nav, meters, seconds, progress, turnIcon);
@@ -857,6 +1108,22 @@ public final class AmapFluidBridge {
         }
         String p = ex.getString(FOCUS_PARAM);
         return p != null && !p.trim().isEmpty();
+    }
+
+    /** native 模式由 MiUMS 原生卡接管的通知不能再交给健康旧通道，否则会先发旧卡再发新卡。 */
+    private static boolean isNativeHandledAmap(StatusBarNotification sbn) {
+        Notification n = sbn == null ? null : sbn.getNotification();
+        Bundle ex = n == null ? null : n.extras;
+        if (ex == null) return false;
+        String title = clean(ex.getCharSequence(Notification.EXTRA_TITLE));
+        String body = clean(ex.getCharSequence(Notification.EXTRA_TEXT));
+        if (body.isEmpty()) body = clean(ex.getCharSequence(Notification.EXTRA_BIG_TEXT));
+        String channel = n.getChannelId();
+        boolean route = ROUTE_CHANNEL.equals(channel)
+                || Notification.CATEGORY_NAVIGATION.equals(n.category);
+        if (AmapSceneData.fromNotification(title, body, route) != null) return true;
+        String focus = ex.getString(FOCUS_PARAM);
+        return NavigationText.read(focus, n.category, channel, title, body, true) != null;
     }
 
     private static boolean isAmapNavNotification(StatusBarNotification sbn) {
@@ -1049,7 +1316,7 @@ public final class AmapFluidBridge {
                 ? (String) id : null;
     }
 
-    static String formatRemaining(int meters, int seconds) {
+    public static String formatRemaining(int meters, int seconds) {
         if (meters < 0 || seconds < 0) {
             return "";
         }
@@ -1182,17 +1449,17 @@ public final class AmapFluidBridge {
         Diag.record("amap_fluid", status);
     }
 
-    static final class NavigationText {
+    public static final class NavigationText {
         private static final Pattern DIRECTION = Pattern.compile(
                 "向右转|向左转|右转|左转|向右|向左|掉头|调头|直行");
         private static final Pattern DISTANCE = Pattern.compile(
                 "[0-9]+(?:\\.[0-9]+)?\\s*(?:公里|千米|米|km|m)", Pattern.CASE_INSENSITIVE);
 
-        final String title;
-        final String detail;
-        final String summary;
-        final String icon;
-        final String darkIcon;
+        public final String title;
+        public final String detail;
+        public final String summary;
+        public final String icon;
+        public final String darkIcon;
 
         NavigationText(String title, String detail, String summary, String icon, String darkIcon) {
             this.title = title;
@@ -1203,7 +1470,8 @@ public final class AmapFluidBridge {
         }
 
         static NavigationText read(String focus, String category, String channel,
-                                   String notificationTitle, String notificationText) {
+                                   String notificationTitle, String notificationText,
+                                   boolean preserveEnding) {
             if (focus == null || focus.length() > 65536) {
                 return null;
             }
@@ -1248,8 +1516,11 @@ public final class AmapFluidBridge {
                         || business.contains("nav")
                         || text.contains("导航") || text.contains("左转") || text.contains("右转")
                         || text.contains("直行") || text.contains("掉头");
-                if (!navigation || title.isEmpty() || text.contains("导航已结束")
-                        || text.contains("已结束导航") || text.contains("已退出导航")) {
+                boolean ending = text.contains("导航已结束") || text.contains("已结束导航")
+                        || text.contains("已退出导航") || text.contains("导航结束")
+                        || text.contains("到达终点") || text.contains("已到达")
+                        || text.contains("已到终点");
+                if (!navigation || title.isEmpty() || (!preserveEnding && ending)) {
                     return null;
                 }
                 String summary = compactSummary(ticker, title);

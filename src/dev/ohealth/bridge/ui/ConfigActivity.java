@@ -7,7 +7,11 @@ import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.text.Editable;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -194,12 +198,20 @@ public class ConfigActivity extends Activity {
         final boolean[] vFocus = {draftValues.getBoolean(Config.FLUID_SYNC_KEY, uiPrefs.getBoolean(Config.FLUID_SYNC_KEY,
                 uiPrefs.getBoolean(Config.AMAP_FLUID_KEY, Config.defaultAmapFluidSync())
                         || uiPrefs.getBoolean(Config.FOCUS_FLUID_KEY, false)))};
+        final boolean[] vNativeSeedling = {draftValues.getBoolean(Config.NATIVE_SEEDLING_KEY,
+                uiPrefs.getBoolean(Config.NATIVE_SEEDLING_KEY, false))};
         final boolean[] vCamera = {draftValues.getBoolean(Config.CAMERA_KEY, uiPrefs.getBoolean(Config.CAMERA_KEY, true))};
         final boolean[] vBattery = {draftValues.getBoolean(Config.BATTERY_KEY, uiPrefs.getBoolean(Config.BATTERY_KEY, true))};
         final boolean[] vMusic = {draftValues.getBoolean(Config.MUSIC_KEY, uiPrefs.getBoolean(Config.MUSIC_KEY, true))};
         final boolean[] vAudioBridge = {draftValues.getBoolean(Config.AUDIO_BRIDGE_KEY, uiPrefs.getBoolean(Config.AUDIO_BRIDGE_KEY, true))};
         final boolean[] vAudioPreferPhone = {draftValues.getBoolean(Config.AUDIO_PREFER_PHONE_KEY, uiPrefs.getBoolean(Config.AUDIO_PREFER_PHONE_KEY, true))};
         final boolean[] vWatchCard = {draftValues.getBoolean(Config.WATCH_CARD_KEY, uiPrefs.getBoolean(Config.WATCH_CARD_KEY, true))};
+        final boolean[] vWatchLowBattery = {draftValues.getBoolean(Config.WATCH_LOW_BATTERY_KEY,
+                uiPrefs.getBoolean(Config.WATCH_LOW_BATTERY_KEY, false))};
+        final int[] vWatchLowBatteryThreshold = {Config.clampWatchLowBatteryThreshold(
+                draftValues.getInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY,
+                        uiPrefs.getInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY,
+                                Config.DEFAULT_WATCH_LOW_BATTERY_THRESHOLD)))};
         final boolean[] vHourlyCharts = {draftValues.getBoolean(Config.HOURLY_CHARTS_KEY,
                 uiPrefs.getBoolean(Config.HOURLY_CHARTS_KEY, false))};
         final boolean[] vAutoSnore = {draftValues.getBoolean(Config.AUTO_SNORE_KEY,
@@ -209,6 +221,15 @@ public class ConfigActivity extends Activity {
                     public void onChanged(boolean checked) {
                         vFocus[0] = checked;
                         draftValues.putBoolean(Config.FLUID_SYNC_KEY, checked);
+                    }
+                }));
+        Miuix.addDivider(this, cardFn);
+        cardFn.addView(homeSwitchRow("◇", "原生 Seedling 引擎（实验）",
+                "优先读取高德行程消息，缺少导航数据时使用超级岛。保存后重启 OPPO 健康",
+                vNativeSeedling[0], new Miuix.SwitchRowListener() {
+                    public void onChanged(boolean checked) {
+                        vNativeSeedling[0] = checked;
+                        draftValues.putBoolean(Config.NATIVE_SEEDLING_KEY, checked);
                     }
                 }));
         Miuix.addDivider(this, cardFn);
@@ -269,6 +290,78 @@ public class ConfigActivity extends Activity {
                         draftValues.putBoolean(Config.WATCH_CARD_KEY, checked);
                     }
                 }));
+        final LinearLayout lowBatSubContainer = new LinearLayout(this);
+        lowBatSubContainer.setOrientation(LinearLayout.VERTICAL);
+        lowBatSubContainer.setVisibility(vWatchLowBattery[0] ? View.VISIBLE : View.GONE);
+        Miuix.addDivider(this, lowBatSubContainer);
+        LinearLayout lowBatPanel = new LinearLayout(this);
+        lowBatPanel.setOrientation(LinearLayout.VERTICAL);
+        lowBatPanel.setPadding(Miuix.dp(this, 68), Miuix.dp(this, 10),
+                Miuix.dp(this, 18), Miuix.dp(this, 12));
+        LinearLayout lowBatHeader = new LinearLayout(this);
+        lowBatHeader.setOrientation(LinearLayout.HORIZONTAL);
+        lowBatHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TextView lowBatLabel = label("提醒阈值", 13, Miuix.textMain(this), false);
+        lowBatHeader.addView(lowBatLabel, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        final EditText lowBatInput = Miuix.edit(this, String.valueOf(vWatchLowBatteryThreshold[0]));
+        lowBatInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        lowBatInput.setGravity(Gravity.CENTER);
+        lowBatInput.setSingleLine(true);
+        lowBatInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3)});
+        LinearLayout.LayoutParams lowBatInputLp = new LinearLayout.LayoutParams(
+                Miuix.dp(this, 72), LinearLayout.LayoutParams.WRAP_CONTENT);
+        lowBatInputLp.rightMargin = Miuix.dp(this, 6);
+        lowBatHeader.addView(lowBatInput, lowBatInputLp);
+        TextView lowBatUnit = label("%", 13, Miuix.textMain(this), true);
+        lowBatHeader.addView(lowBatUnit);
+        lowBatPanel.addView(lowBatHeader);
+        TextView lowBatNote = label(
+                "支持 1%～100% 自定义填写（默认 20%）。开启后会每 12 分钟后台轮询查询手表电量，略微增加手表耗电；关闭后仅下拉设备中心时按需刷新。",
+                11, Miuix.textSub(this), false);
+        LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        noteLp.topMargin = Miuix.dp(this, 6);
+        lowBatPanel.addView(lowBatNote, noteLp);
+        lowBatSubContainer.addView(lowBatPanel);
+
+        Miuix.addDivider(this, cardFn);
+        final View lowBatSwitchRow = homeSwitchRow("⚡", "手表低电量提醒",
+                "电量 ≤ " + vWatchLowBatteryThreshold[0] + "% 时手机通知；每 12 分钟后台查一次电量（略微影响耗电）",
+                vWatchLowBattery[0], new Miuix.SwitchRowListener() {
+                    public void onChanged(boolean checked) {
+                        vWatchLowBattery[0] = checked;
+                        draftValues.putBoolean(Config.WATCH_LOW_BATTERY_KEY, checked);
+                        lowBatSubContainer.setVisibility(checked ? View.VISIBLE : View.GONE);
+                    }
+                });
+        final TextView lowBatSubtitleView = (TextView) ((LinearLayout) ((LinearLayout) lowBatSwitchRow).getChildAt(1)).getChildAt(1);
+        lowBatInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                String raw = s == null ? "" : s.toString().trim();
+                if (raw.isEmpty()) {
+                    return;
+                }
+                try {
+                    int val = Config.clampWatchLowBatteryThreshold(Integer.parseInt(raw));
+                    vWatchLowBatteryThreshold[0] = val;
+                    draftValues.putInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY, val);
+                    lowBatSubtitleView.setText("电量 ≤ " + val + "% 时手机通知；每 12 分钟后台查一次电量（略微影响耗电）");
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        });
+        cardFn.addView(lowBatSwitchRow);
+        cardFn.addView(lowBatSubContainer);
         Miuix.addDivider(this, cardFn);
         cardFn.addView(homeSwitchRow("▥", "24 小时分时图（实验）", "仅作用于图表界面；关闭时保持原样",
                 vHourlyCharts[0], new Miuix.SwitchRowListener() {
@@ -474,13 +567,13 @@ public class ConfigActivity extends Activity {
             @Override
             public void onClick(View v) {
                 runAsync("echo '== db 注册状态(出现次数) =='; "
-                        + "grep -ahoE '(dev.ohealth.bridge|com.heytap.health)' /data/adb/lspd/config/modules_config.db /data/adb/lspd/config/modules_config.db-wal 2>/dev/null | sort | uniq -c; "
+                        + "grep -ahoE '(" + Config.MODULE_PKG + "|com.heytap.health)' /data/adb/lspd/config/modules_config.db /data/adb/lspd/config/modules_config.db-wal 2>/dev/null | sort | uniq -c; "
                         + "echo '== modules.log 中模块记录 =='; "
                         + "grep -ai ohealth /data/adb/lspd/log/modules_*.log 2>/dev/null | tail -20; "
                         + "echo '== verbose.log 中模块记录 =='; "
                         + "grep -ai ohealth /data/adb/lspd/log/verbose_*.log 2>/dev/null | tail -20; "
                         + "true",
-                        "出现 dev.ohealth.bridge 即已注册，日志含加载结果");
+                        "出现 " + Config.MODULE_PKG + " 即已注册，日志含加载结果");
             }
         });
 
@@ -502,10 +595,24 @@ public class ConfigActivity extends Activity {
         save.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                String rawTh = lowBatInput.getText().toString().trim();
+                int thVal = Config.DEFAULT_WATCH_LOW_BATTERY_THRESHOLD;
+                if (!rawTh.isEmpty()) {
+                    try {
+                        thVal = Integer.parseInt(rawTh);
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                thVal = Config.clampWatchLowBatteryThreshold(thVal);
+                vWatchLowBatteryThreshold[0] = thVal;
+                if (!String.valueOf(thVal).equals(rawTh)) {
+                    lowBatInput.setText(String.valueOf(thVal));
+                }
                 saveConfigToHealth(vEnabled[0], vDnd[0], alarmSwitch.isChecked(),
                         vAny[0], vRoot[0], editPkgs.getText().toString().trim(), vFocus[0],
-                        vCamera[0], vBattery[0], vMusic[0], vAudioBridge[0], vAudioPreferPhone[0],
-                        vWatchCard[0], vHourlyCharts[0], vAutoSnore[0]);
+                        vNativeSeedling[0], vCamera[0], vBattery[0], vMusic[0], vAudioBridge[0], vAudioPreferPhone[0],
+                        vWatchCard[0], vWatchLowBattery[0], thVal,
+                        vHourlyCharts[0], vAutoSnore[0]);
             }
         });
         if (savedInstanceState != null && savedInstanceState.getBoolean("settingsPage", false)) {
@@ -610,9 +717,10 @@ public class ConfigActivity extends Activity {
 
     private void saveConfigToHealth(boolean enabled, boolean dnd, boolean alarm,
                                     boolean anyPkg, boolean root, String pkgs, boolean fluidSync,
-                                    boolean camera, boolean battery, boolean music,
+                                    boolean nativeSeedling, boolean camera, boolean battery, boolean music,
                                     boolean audioBridge, boolean audioPreferPhone,
-                                    boolean watchCard, boolean hourlyCharts, boolean autoSnore) {
+                                    boolean watchCard, boolean watchLowBattery, int watchLowBatteryThreshold,
+                                    boolean hourlyCharts, boolean autoSnore) {
         boolean updateAlarm = alarmEdited;
         int revision = ++alarmEditRevision;
         // 目标 prefs XML（SharedPreferences 格式）
@@ -622,6 +730,7 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"dnd_sync\" value=\"").append(dnd).append("\" />\n");
         x.append("    <boolean name=\"alarm_sync\" value=\"").append(alarm).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.FLUID_SYNC_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.NATIVE_SEEDLING_KEY).append("\" value=\"").append(nativeSeedling).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.AMAP_FLUID_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.FOCUS_FLUID_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.CAMERA_KEY).append("\" value=\"").append(camera).append("\" />\n");
@@ -631,6 +740,8 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"").append(Config.AUDIO_BRIDGE_KEY).append("\" value=\"").append(audioBridge).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.AUDIO_PREFER_PHONE_KEY).append("\" value=\"").append(audioBridge && audioPreferPhone).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.WATCH_CARD_KEY).append("\" value=\"").append(watchCard).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.WATCH_LOW_BATTERY_KEY).append("\" value=\"").append(watchLowBattery).append("\" />\n");
+        x.append("    <int name=\"").append(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY).append("\" value=\"").append(Config.clampWatchLowBatteryThreshold(watchLowBatteryThreshold)).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.HOURLY_CHARTS_KEY).append("\" value=\"").append(hourlyCharts).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.AUTO_SNORE_KEY).append("\" value=\"").append(autoSnore).append("\" />\n");
         x.append("    <boolean name=\"any_package\" value=\"").append(anyPkg).append("\" />\n");
@@ -725,6 +836,8 @@ public class ConfigActivity extends Activity {
                 boolean watchCardEnabled = enabled && watchCard;
                 boolean cameraChanged = cameraPrefs.getBoolean("enabled", true) != cameraEnabled;
                 boolean fluidChanged = cameraPrefs.getBoolean("fluid_enabled", true) != fluidEnabled;
+                boolean nativeChanged = cameraPrefs.getBoolean("native_seedling_enabled", false)
+                        != (enabled && nativeSeedling);
                 boolean audioChanged = !cameraPrefs.contains("audio_prefer_phone_enabled")
                         || cameraPrefs.getBoolean("audio_bridge_enabled", true) != audioBridgeEnabled
                         || cameraPrefs.getBoolean("audio_prefer_phone_enabled", true) != effectiveAudioPreferPhone;
@@ -734,12 +847,13 @@ public class ConfigActivity extends Activity {
                 // 也避开了自定义 authority 在目标进程解析不到（Unknown authority）的问题。
                 boolean remoteWritten = RemoteSettings.writeFlags(
                         cameraEnabled, fluidEnabled, audioBridgeEnabled, effectiveAudioPreferPhone,
-                        watchCardEnabled);
+                        watchCardEnabled, enabled && nativeSeedling);
 
                 boolean cameraStopped = !cameraChanged
                         || SuShell.exec("am force-stop com.android.camera", 20L).success;
-                boolean mapsStopped = !fluidChanged || SuShell.exec(
-                        "am force-stop com.autonavi.minimap && am force-stop com.baidu.BaiduMap", 20L).success;
+                boolean mapsStopped = (!fluidChanged && !nativeChanged) || SuShell.exec(
+                        "am force-stop com.autonavi.minimap"
+                                + (fluidChanged ? " && am force-stop com.baidu.BaiduMap" : ""), 20L).success;
                 boolean audioStopped = !audioChanged || SuShell.exec(
                         "am force-stop com.android.incallui && (pkill -x com.android.incallui 2>/dev/null || true)",
                         20L).success;
@@ -756,6 +870,7 @@ public class ConfigActivity extends Activity {
                 }
                 if (mapsStopped) {
                     camEditor.putBoolean("fluid_enabled", fluidEnabled);
+                    camEditor.putBoolean("native_seedling_enabled", enabled && nativeSeedling);
                 }
                 if (audioStopped) {
                     camEditor.putBoolean("audio_bridge_enabled", audioBridgeEnabled);
@@ -768,6 +883,7 @@ public class ConfigActivity extends Activity {
 
                 uiPrefs.edit().putBoolean("enabled", enabled).putBoolean("dnd_sync", dnd)
                         .putBoolean(Config.FLUID_SYNC_KEY, fluidSync)
+                        .putBoolean(Config.NATIVE_SEEDLING_KEY, nativeSeedling)
                         .putBoolean(Config.AMAP_FLUID_KEY, fluidSync)
                         .putBoolean(Config.FOCUS_FLUID_KEY, fluidSync)
                         .putBoolean(Config.CAMERA_KEY, camera)
@@ -777,10 +893,14 @@ public class ConfigActivity extends Activity {
                         .putBoolean(Config.AUDIO_BRIDGE_KEY, audioBridge)
                         .putBoolean(Config.AUDIO_PREFER_PHONE_KEY, audioPreferPhone)
                         .putBoolean(Config.WATCH_CARD_KEY, watchCard)
+                        .putBoolean(Config.WATCH_LOW_BATTERY_KEY, watchLowBattery)
+                        .putInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY, Config.clampWatchLowBatteryThreshold(watchLowBatteryThreshold))
                         .putBoolean(Config.HOURLY_CHARTS_KEY, hourlyCharts)
                         .putBoolean(Config.AUTO_SNORE_KEY, autoSnore)
                         .putBoolean("any_package", anyPkg).putBoolean("root_fallback", root)
-                        .putString("clock_pkgs", pkgs).apply();
+                        .putString("clock_pkgs", pkgs).commit();
+                dev.ohealth.bridge.miums.VirtualUmsProvider.setEnabled(
+                        getApplicationContext(), enabled && nativeSeedling);
                 clearModuleCache();
                 String msg = (!cameraStopped || !mapsStopped || !audioStopped || !milinkStopped)
                         ? "配置已保存并清除缓存，请到系统设置中重启相关应用及 OPPO 健康后生效"
@@ -876,7 +996,8 @@ public class ConfigActivity extends Activity {
                 SuShell.exec("rm -f " + dst + " " + dst + "-wal " + dst + "-shm"
                         + " && cp /data/adb/lspd/config/modules_config.db " + dst
                         + " && cp /data/adb/lspd/config/modules_config.db-wal " + dst + "-wal 2>/dev/null"
-                        + " ; chown $(stat -c %u /data/data/dev.ohealth.bridge):$(stat -c %g /data/data/dev.ohealth.bridge) "
+                        + " ; chown $(stat -c %u /data/data/" + Config.MODULE_PKG
+                        + "):$(stat -c %g /data/data/" + Config.MODULE_PKG + ") "
                         + dst + " " + dst + "-wal 2>/dev/null ; chmod 600 " + dst + " ; true");
                 runOnUiThread(new Runnable() {
                     @Override

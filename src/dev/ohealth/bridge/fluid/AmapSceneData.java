@@ -14,6 +14,8 @@ final class AmapSceneData {
     final byte[] arrow;
     final String transitNodes;
     final int transitIndex;
+    // 只保存解析器白名单内的业务字段。禁止在此携带上游原文、坐标或订单 ID。
+    final JSONObject details;
 
     AmapSceneData(int type, boolean end, String title, String body, int meters, int seconds, int percent) {
         this(type, end, title, body, meters, seconds, percent, null);
@@ -26,21 +28,36 @@ final class AmapSceneData {
 
     AmapSceneData(int type, boolean end, String title, String body, int meters, int seconds,
                   int percent, byte[] arrow, String transitNodes, int transitIndex) {
+        this(type, end, title, body, meters, seconds, percent, arrow, transitNodes, transitIndex, null);
+    }
+
+    AmapSceneData(int type, boolean end, String title, String body, int meters, int seconds,
+                  int percent, byte[] arrow, String transitNodes, int transitIndex, JSONObject details) {
         this.type = type;
         this.end = end;
         this.title = AmapFluidBridge.clean(title);
         this.body = AmapFluidBridge.clean(body);
-        this.meters = meters;
-        this.seconds = seconds;
-        this.percent = percent;
-        this.arrow = arrow == null || arrow.length == 0 ? null : arrow;
-        this.transitNodes = transitNodes == null ? "" : transitNodes;
+        this.meters = meters >= 0 && meters <= 50_000_000 ? meters : -1;
+        this.seconds = seconds >= 0 && seconds <= 2_592_000 ? seconds : -1;
+        this.percent = percent >= 0 && percent <= 100 ? percent : -1;
+        this.arrow = arrow == null || arrow.length == 0 || arrow.length > 65536 ? null : arrow;
+        this.transitNodes = transitNodes == null || transitNodes.length() > 640 ? "" : transitNodes;
         this.transitIndex = transitIndex;
+        this.details = details;
+    }
+
+    AmapSceneData withDetails(JSONObject value) {
+        return new AmapSceneData(type, end, title, body, meters, seconds, percent,
+                arrow, transitNodes, transitIndex, value);
+    }
+
+    static boolean isNavigation(int type) {
+        return type == AmapSceneSource.WALK || type == AmapSceneSource.RIDE
+                || type == AmapSceneSource.DRIVE || type == AmapSceneSource.DRIVE_GLASS;
     }
 
     static boolean supports(int type) {
-        return type == AmapSceneSource.TRANSIT || type == AmapSceneSource.DRIVE
-                || type == AmapSceneSource.DRIVE_GLASS || isTaxi(type);
+        return type == AmapSceneSource.TRANSIT || isNavigation(type) || isTaxi(type);
     }
 
     static boolean isTaxi(int type) {
@@ -146,11 +163,12 @@ final class AmapSceneData {
                         }
                     }
                     String directionText = direction.isEmpty() ? "" : "开往" + direction;
-                    String detail = join(directionText, remaining);
                     StringBuilder plan = new StringBuilder();
                     org.json.JSONArray stages = card.optJSONArray("planData");
                     if (stages != null) {
-                        for (int i = 0; i < stages.length() && i < 5; i++) {
+                        for (int i = 0; i < stages.length() && i < 12; i++) {
+                            // 保留空节点占位，保证 plan 下标仍与 location.index 对齐。
+                            if (i > 0) plan.append('|');
                             JSONObject stage = stages.optJSONObject(i);
                             if (stage == null) {
                                 continue;
@@ -162,16 +180,15 @@ final class AmapSceneData {
                             } else if (stageText.isEmpty()) {
                                 stageText = suffix;
                             }
-                            if (!stageText.isEmpty()) {
-                                if (plan.length() > 0) {
-                                    plan.append('|');
-                                }
-                                plan.append(stageText);
-                            }
+                            plan.append(stageText);
                         }
                     }
                     JSONObject location = card.optJSONObject("location");
                     int stageIndex = location == null ? -1 : location.optInt("index", -1);
+                    if (!AmapTransitPhase.isRiding(plan.toString(), stageIndex)) {
+                        remaining = AmapTransitPhase.stripStopCount(remaining);
+                    }
+                    String detail = join(directionText, remaining);
                     int seconds = card.optInt("pathRemainTime", -1);
                     return new AmapSceneData(type, false, join(line, station), detail,
                             -1, seconds, -1, null, plan.toString(), stageIndex);

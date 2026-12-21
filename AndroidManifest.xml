@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.ohealth.bridge"
-    android:versionCode="130"
-    android:versionName="2.96.27">
+    android:versionCode="218"
+    android:versionName="2.100.64">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28" />
 
@@ -29,6 +29,13 @@
         <provider
             android:name="dev.ohealth.bridge.watchcard.WatchStateProvider"
             android:authorities="dev.ohealth.bridge.watch.state"
+            android:exported="true" />
+
+        <!-- 虚拟 UMS 只在原生模式下向健康提供业务决策、快照和 UPK。 -->
+        <provider
+            android:name="dev.ohealth.bridge.miums.VirtualUmsProvider"
+            android:authorities="com.oplus.pantanal.ums.decision;com.oplus.pantanal.ums.scenedecision;com.oplus.pantanal.ums.statictis;com.oplus.pantanal.ums.IntentProvider"
+            android:enabled="false"
             android:exported="true" />
 
         <activity

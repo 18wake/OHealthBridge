@@ -5,18 +5,21 @@
 package dev.ohealth.bridge.fluid;
 
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -97,6 +100,9 @@ final class FluidTemplateRouter {
 
     private static final Pattern DISTANCE_PATTERN = Pattern.compile(
             "([0-9]+(?:\\.[0-9]+)?)\\s*(公里|千米|米|km|KM|m)");
+
+    private static final Pattern CAR_COLOR_PATTERN = Pattern.compile(
+            "(?:^|[\\s,，(（·])([黑白红蓝绿黄橙银灰棕金紫咖褐])(?:色)?(?=·|色|[\\s,，）)]|$)");
 
     private FluidTemplateRouter() {
     }
@@ -621,9 +627,39 @@ final class FluidTemplateRouter {
         spec.legacyC1 = sub1;
         spec.legacyC2 = sub2;
         spec.defaultC = headline;
+        final boolean isFlightTravel = !is12306;
+        final String metaGateVal = stripGatePrefix(gate);
+        final String metaGateLabel = extractGateLabel(gate, isFlightTravel);
+        final String metaSeatVal;
+        final String metaSeatLabel;
+        if (!seat.isEmpty()) {
+            metaSeatVal = seat;
+            metaSeatLabel = "座位";
+        } else if (!rvExtraMetric.isEmpty()) {
+            metaSeatVal = rvExtraMetric;
+            metaSeatLabel = "提示";
+        } else {
+            metaSeatVal = "";
+            metaSeatLabel = "";
+        }
+        spec.travelMeta = new FluidTemplateSpec.TravelMeta(
+                isFlightTravel, bigTitle, titleColor, number, date,
+                depStation, arrStation, depTime, arrTime,
+                metaGateLabel, metaGateVal, metaSeatLabel, metaSeatVal);
         spec.stateFingerprint = ("travel:" + number + "|" + travelStatus + "|" + depStation + "|"
                 + arrStation + "|" + gate + "|" + depTime).hashCode();
         return spec;
+    }
+
+    private static String extractGateLabel(String gate, boolean isFlight) {
+        if (gate != null) {
+            final String s = gate.trim();
+            if (s.startsWith("值机柜台")) return "值机柜台";
+            if (s.startsWith("行李转盘")) return "行李转盘";
+            if (s.startsWith("登机口")) return "登机口";
+            if (s.startsWith("检票口")) return "检票口";
+        }
+        return isFlight ? "登机口" : "检票口";
     }
 
     private static String cleanRv(String raw) {
@@ -1342,9 +1378,23 @@ final class FluidTemplateRouter {
 
         final int effColor = (focus != null && focus.progressColor != 0)
                 ? focus.progressColor : accentColor;
-        final byte[] d12 = (focus != null && focus.progressIconPng != null)
+        boolean hasCustomD12 = focus != null && focus.progressIconPng != null
+                && focus.progressIconPng.length > 0;
+        byte[] d12 = hasCustomD12
                 ? focus.progressIconPng
                 : drawProgressDotPng(effColor, isBike ? "车" : "驾");
+        if (!hasCustomD12 && isBaidu && !isBike) {
+            final int carColor = extractTaxiCarColor(focus != null ? focus.subTitle : "");
+            final int resolvedCarColor = carColor != 0
+                    ? carColor : extractTaxiCarColor(mainText + " " + subText);
+            if (resolvedCarColor != 0) {
+                final byte[] coloredCar = drawColoredCarPng(resolvedCarColor);
+                if (coloredCar != null && coloredCar.length > 0) {
+                    d12 = coloredCar;
+                    hasCustomD12 = true;
+                }
+            }
+        }
 
         final boolean skipCallingProgress = "calling".equals(rawStage)
                 && (focus == null || !focus.hasProgress());
@@ -1389,6 +1439,7 @@ final class FluidTemplateRouter {
             spec.process = new FluidTemplateSpec.ProcessSpec(
                     2, effStep, effPercent, trackBgColor, effColor, d12,
                     isBike ? null : new String[]{"接单", "上车点", "目的地"});
+            spec.process.customD12 = hasCustomD12;
         }
 
         final String leftInd;
@@ -2064,10 +2115,115 @@ final class FluidTemplateRouter {
     }
 
     // ------------------------------------------------------------------
-    // 图标绘制（导航箭头 / 进度条节点小图 / 场景徽章）
+    // 图标绘制（优先加载内置官方 UPK 图标，失败回退自绘矢量图标）
     // ------------------------------------------------------------------
 
+    private static final Map<String, byte[]> ASSET_ICON_CACHE = new ConcurrentHashMap<>();
+    private static final byte[] ASSET_ICON_MISSING = new byte[0];
+
+    private static byte[] loadModuleAssetPng(String fileName, int targetSize) {
+        if (fileName == null || fileName.isEmpty()) {
+            return null;
+        }
+        final String cacheKey = fileName + "@" + targetSize;
+        final byte[] cached = ASSET_ICON_CACHE.get(cacheKey);
+        if (cached != null) {
+            return cached == ASSET_ICON_MISSING ? null : cached;
+        }
+        InputStream in = null;
+        try {
+            final ClassLoader loader = FluidTemplateRouter.class.getClassLoader();
+            in = loader != null ? loader.getResourceAsStream("assets/nav_icons/" + fileName) : null;
+            if (in == null) {
+                ASSET_ICON_CACHE.put(cacheKey, ASSET_ICON_MISSING);
+                return null;
+            }
+            final ByteArrayOutputStream rawOut = new ByteArrayOutputStream();
+            final byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    rawOut.write(buf, 0, n);
+                }
+            }
+            final byte[] raw = rawOut.toByteArray();
+            if (raw.length == 0) {
+                ASSET_ICON_CACHE.put(cacheKey, ASSET_ICON_MISSING);
+                return null;
+            }
+            byte[] result = raw;
+            if (targetSize > 0) {
+                final Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                if (bmp != null) {
+                    if (bmp.getWidth() != targetSize || bmp.getHeight() != targetSize) {
+                        final Bitmap scaled = Bitmap.createScaledBitmap(bmp, targetSize, targetSize, true);
+                        result = toPng(scaled);
+                        if (scaled != bmp) {
+                            scaled.recycle();
+                        }
+                    }
+                    bmp.recycle();
+                }
+            }
+            ASSET_ICON_CACHE.put(cacheKey, result);
+            return result;
+        } catch (Throwable ignored) {
+            ASSET_ICON_CACHE.put(cacheKey, ASSET_ICON_MISSING);
+            return null;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     static byte[] turnArrowPng(String text) {
+        final String rawText = text == null ? "" : text;
+        final String assetName;
+        if (rawText.contains("到达") || rawText.contains("终点")) {
+            assetName = "default_ride_action_end.png";
+        } else if (rawText.contains("人行横道") || rawText.contains("斑马线")) {
+            assetName = "fnt_crosswalk.png";
+        } else if (rawText.contains("天桥")) {
+            assetName = "fnt_flyover.png";
+        } else if (rawText.contains("地下通道")) {
+            assetName = "fnt_underpass.png";
+        } else if (rawText.contains("扶梯")) {
+            assetName = "fnt_escalator.png";
+        } else if (rawText.contains("直梯") || rawText.contains("电梯")) {
+            assetName = "fnt_lift.png";
+        } else if (rawText.contains("楼梯") || rawText.contains("台阶")) {
+            assetName = "fnt_stair.png";
+        } else if (rawText.contains("地铁口") || rawText.contains("进站") || rawText.contains("出站") || rawText.contains("站口")) {
+            assetName = "subway_exit_light.png";
+        } else if ((rawText.contains("过马路") || rawText.contains("过街")) && rawText.contains("左")) {
+            assetName = "maneuver_icon_turn_left_across.png";
+        } else if ((rawText.contains("过马路") || rawText.contains("过街")) && rawText.contains("右")) {
+            assetName = "maneuver_icon_turn_right_across.png";
+        } else if (rawText.contains("掉头") || rawText.contains("调头")) {
+            assetName = "default_ride_action_7.png";
+        } else if (rawText.contains("左前")) {
+            assetName = "fnt_action3.png";
+        } else if (rawText.contains("右前")) {
+            assetName = "fnt_action4.png";
+        } else if (rawText.contains("左后")) {
+            assetName = "fnt_action5.png";
+        } else if (rawText.contains("右后")) {
+            assetName = "fnt_action6.png";
+        } else if (rawText.contains("左")) {
+            assetName = "fnt_action1.png";
+        } else if (rawText.contains("右")) {
+            assetName = "fnt_action2.png";
+        } else {
+            assetName = "fnt_action0.png";
+        }
+        final byte[] assetPng = loadModuleAssetPng(assetName, 120);
+        if (assetPng != null) {
+            return assetPng;
+        }
         try {
             final int size = 120;
             final Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
@@ -2167,6 +2323,21 @@ final class FluidTemplateRouter {
     }
 
     static byte[] drawNavModeIconPng(String mode, int size) {
+        if ("walk".equals(mode)) {
+            byte[] assetPng = loadModuleAssetPng(
+                    size <= 64 ? "progress_walk.png" : "default_foot_icon.png", size);
+            if (assetPng == null && size <= 64) {
+                assetPng = loadModuleAssetPng("default_foot_icon.png", size);
+            }
+            if (assetPng != null) {
+                return assetPng;
+            }
+        } else if ("bike".equals(mode)) {
+            final byte[] assetPng = loadModuleAssetPng("default_ride_icon.png", size);
+            if (assetPng != null) {
+                return assetPng;
+            }
+        }
         try {
             final Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             final Canvas canvas = new Canvas(bmp);
@@ -2255,6 +2426,88 @@ final class FluidTemplateRouter {
                 final float ty = r - (fm.ascent + fm.descent) / 2f;
                 canvas.drawText(glyph, r, ty, tp);
             }
+            return toPng(bmp);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static int extractTaxiCarColor(String text) {
+        if (text == null || text.isEmpty()) {
+            return 0;
+        }
+        final Matcher m = CAR_COLOR_PATTERN.matcher(text);
+        if (!m.find()) {
+            return 0;
+        }
+        final String ch = m.group(1);
+        if ("白".equals(ch)) return 0; // 白色回退官方 car_progress_white.png
+        if ("黑".equals(ch)) return 0xFF424752;
+        if ("红".equals(ch)) return 0xFFE53935;
+        if ("蓝".equals(ch)) return 0xFF2979FF;
+        if ("绿".equals(ch) || "青".equals(ch)) return 0xFF26A65B;
+        if ("黄".equals(ch)) return 0xFFFFC107;
+        if ("橙".equals(ch)) return 0xFFFF7043;
+        if ("银".equals(ch)) return 0xFFC0C7D0;
+        if ("灰".equals(ch)) return 0xFF8C94A0;
+        if ("棕".equals(ch) || "咖".equals(ch) || "褐".equals(ch)) return 0xFF8D6E63;
+        if ("金".equals(ch)) return 0xFFD4AF37;
+        if ("紫".equals(ch)) return 0xFF8E24AA;
+        return 0;
+    }
+
+    /** 绘制 48x48 侧面彩色小车进度条滑块图标（带浅色描边以保证深色车在暗背景清晰可见）。 */
+    private static byte[] drawColoredCarPng(int bodyColor) {
+        try {
+            final Bitmap bmp = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888);
+            final Canvas canvas = new Canvas(bmp);
+
+            final Path body = new Path();
+            body.moveTo(6f, 30f);
+            body.lineTo(8f, 22f);
+            body.lineTo(14f, 13f);
+            body.lineTo(31f, 13f);
+            body.lineTo(37f, 22f);
+            body.lineTo(42f, 24f);
+            body.lineTo(42f, 32f);
+            body.lineTo(6f, 32f);
+            body.close();
+
+            final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(bodyColor);
+            canvas.drawPath(body, fill);
+
+            final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
+            outline.setStyle(Paint.Style.STROKE);
+            outline.setStrokeWidth(1.8f);
+            outline.setStrokeJoin(Paint.Join.ROUND);
+            outline.setColor(0xAAFFFFFF);
+            canvas.drawPath(body, outline);
+
+            final Path window = new Path();
+            window.moveTo(12.5f, 21f);
+            window.lineTo(16f, 15.5f);
+            window.lineTo(29.5f, 15.5f);
+            window.lineTo(33.5f, 21f);
+            window.close();
+            final Paint winPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            winPaint.setStyle(Paint.Style.FILL);
+            winPaint.setColor(0xFF1A222C);
+            canvas.drawPath(window, winPaint);
+
+            final Paint tire = new Paint(Paint.ANTI_ALIAS_FLAG);
+            tire.setStyle(Paint.Style.FILL);
+            tire.setColor(0xFF14181F);
+            canvas.drawCircle(14.5f, 33f, 5.2f, tire);
+            canvas.drawCircle(34f, 33f, 5.2f, tire);
+
+            final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
+            rim.setStyle(Paint.Style.FILL);
+            rim.setColor(0xFFDDE3EC);
+            canvas.drawCircle(14.5f, 33f, 2.3f, rim);
+            canvas.drawCircle(34f, 33f, 2.3f, rim);
+
             return toPng(bmp);
         } catch (Throwable t) {
             return null;
