@@ -112,6 +112,15 @@ public final class VirtualUmsProvider extends ContentProvider {
             TIMER.sendMessageDelayed(TIMER.obtainMessage(0, state), delay);
             return false;
         }
+        HostDeathLink link = HOST_LINKS.get(state.slot);
+        if (link != null && link.binder.isBinderAlive() && state.lastTtlMs > 10000L) {
+            long newDeadline = now + state.business.maxTtlMs();
+            state.deadline = newDeadline;
+            persistState(sContext, state, false);
+            TIMER.sendMessageDelayed(TIMER.obtainMessage(0, state), newDeadline - now);
+            Log.i(TAG, "host alive, renewed sid=" + state.slot.serviceId + " slot=" + state.slot.index);
+            return false;
+        }
         resetState(sContext, state);
         return true;
     }

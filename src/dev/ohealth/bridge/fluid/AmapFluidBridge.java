@@ -819,6 +819,11 @@ public final class AmapFluidBridge {
                             StatusBarNotification[] active = service.getActiveNotifications();
                             if (active != null) {
                                 reconcileSeedlingNotifications(active, true);
+                                if (nativeMode && BaiduSeedlingChannel.isReady()
+                                        && !BaiduTransitBridge.isActive()
+                                        && !hasActiveBaiduNavNotification(active)) {
+                                    BaiduSeedlingChannel.clearIfNotPage(BaiduSeedlingData.PAGE_TAXI_PROGRESS);
+                                }
                             }
                         } catch (RuntimeException ignored) {
                         } finally {

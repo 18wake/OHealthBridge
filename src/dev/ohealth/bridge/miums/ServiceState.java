@@ -24,6 +24,7 @@ final class ServiceState {
     String variant;
     long overrideVersion;
     String notificationKey = "";
+    long lastTtlMs;
 
     ServiceState(UmsBusiness business) {
         this(new ServiceSlot(business, 0), null);
@@ -100,6 +101,7 @@ final class ServiceState {
         digest = hash;
         variant = frame.variant;
         deadline = limit;
+        lastTtlMs = frame.ttlMs;
         return restart;
     }
 
@@ -109,6 +111,7 @@ final class ServiceState {
         decisionTime = deadline = 0L;
         variant = business.defaultVariant();
         notificationKey = "";
+        lastTtlMs = 0L;
         generation++;
     }
 
@@ -116,7 +119,8 @@ final class ServiceState {
         return new JSONObject().put("active", active).put("uiData", uiData == null ? JSONObject.NULL : uiData)
                 .put("generation", generation).put("decisionTime", decisionTime)
                 .put("deadline", deadline).put("variant", variant)
-                .put("notificationKey", notificationKey == null ? "" : notificationKey).toString();
+                .put("notificationKey", notificationKey == null ? "" : notificationKey)
+                .put("lastTtlMs", lastTtlMs).toString();
     }
 
     /** 旧版 putString(null) 会移除 uiData，已清空的状态也要保留原代次。 */
@@ -145,6 +149,7 @@ final class ServiceState {
         deadline = saved.optLong("deadline", 0L);
         variant = template;
         notificationKey = saved.optString("notificationKey", "");
+        lastTtlMs = saved.optLong("lastTtlMs", 0L);
         return legacy;
     }
 
