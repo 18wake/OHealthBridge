@@ -10,6 +10,7 @@ final class BaiduBusiness implements UmsBusiness {
     private static final int CARD_TYPE = Integer.parseInt(SERVICE_ID);
     private static final String PACKAGE = "com.baidu.BaiduMap";
     private static final String DEFAULT_PAGE = "pages/walkAndBike";
+    private static final long ACTIVE_TTL_MS = 1800000L;
     private static final Upk TRANSIT_UPK = new Upk(1000063L, SERVICE_ID + "_baidu_transit.upk", true);
 
     private BaiduBusiness() {}
@@ -20,7 +21,7 @@ final class BaiduBusiness implements UmsBusiness {
     @Override public String action() { return "pantanal.intent.navigation.SUPER_TRAVEL_NAVIGATION_V1"; }
     @Override public boolean acceptsCardType(int type) { return type == CARD_TYPE; }
     @Override public String defaultVariant() { return DEFAULT_PAGE; }
-    @Override public long maxTtlMs() { return 120000L; }
+    @Override public long maxTtlMs() { return ACTIVE_TTL_MS; }
 
     @Override public Frame accept(String uiData) {
         if (uiData == null) throw new IllegalArgumentException("missing baidu UIData");
@@ -35,7 +36,7 @@ final class BaiduBusiness implements UmsBusiness {
                 throw new IllegalArgumentException("invalid baidu frame");
             }
             boolean ended = ui.optBoolean("ended", false);
-            return new Frame(ended ? 3000L : 120000L, pageId);
+            return new Frame(ended ? 3000L : ACTIVE_TTL_MS, pageId);
         } catch (JSONException e) {
             throw new IllegalArgumentException("invalid baidu UIData", e);
         }
