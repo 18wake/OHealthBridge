@@ -23,6 +23,7 @@ final class ServiceState {
     long deadline;
     String variant;
     long overrideVersion;
+    String notificationKey = "";
 
     ServiceState(UmsBusiness business) {
         this(new ServiceSlot(business, 0), null);
@@ -107,13 +108,15 @@ final class ServiceState {
         uiData = digest = null;
         decisionTime = deadline = 0L;
         variant = business.defaultVariant();
+        notificationKey = "";
         generation++;
     }
 
     String encode() throws JSONException {
         return new JSONObject().put("active", active).put("uiData", uiData == null ? JSONObject.NULL : uiData)
                 .put("generation", generation).put("decisionTime", decisionTime)
-                .put("deadline", deadline).put("variant", variant).toString();
+                .put("deadline", deadline).put("variant", variant)
+                .put("notificationKey", notificationKey == null ? "" : notificationKey).toString();
     }
 
     /** 旧版 putString(null) 会移除 uiData，已清空的状态也要保留原代次。 */
@@ -141,6 +144,7 @@ final class ServiceState {
         if (active) primary.lastStarted = Math.max(primary.lastStarted, decisionTime);
         deadline = saved.optLong("deadline", 0L);
         variant = template;
+        notificationKey = saved.optString("notificationKey", "");
         return legacy;
     }
 

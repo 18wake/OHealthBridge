@@ -200,6 +200,15 @@ public final class TravelSeedlingChannel {
                 && NativeSeedlingClient.forSlot(sid, 0) != null;
     }
 
+    static void setNotificationKey(int slot, String key) {
+        if (slot < 0 || slot >= SLOT_COUNT) return;
+        String sid = TravelSeedlingData.serviceIdForSlot(slot);
+        NativeSeedlingClient client = NativeSeedlingClient.forSlot(sid, 0);
+        if (client != null) {
+            client.setNotificationKey(key);
+        }
+    }
+
     static PublishResult tryPublish(int slot, String targetPkg, String title, String body,
                                     FluidTemplateSpec spec, int level) {
         if (slot < 0 || slot >= SLOT_COUNT || targetPkg == null || targetPkg.isEmpty()) {
@@ -258,6 +267,7 @@ public final class TravelSeedlingChannel {
                     payload.putString("sbn_package", old.dataSourcePkg);
                     payload.putInt("sbn_id", watchCardId(slot));
                     ((Method) remover[1]).invoke(remover[0], payload);
+                    NativeSeedlingClient.forgetActiveWatchCard(old.dataSourcePkg, watchCardId(slot));
                 }
             } catch (Throwable t) {
                 Xp.log(TAG, "travel watch card remove failed " + t.getClass().getSimpleName());
@@ -561,6 +571,7 @@ public final class TravelSeedlingChannel {
                         ov.dataSourcePkg, ov.rawTitle, ov.rawBody, ov.spec,
                         watchCardId(ov.slot), level);
                 ((Method) injector[1]).invoke(injector[0], payload);
+                NativeSeedlingClient.recordActiveWatchCard(ov.dataSourcePkg, watchCardId(ov.slot));
                 sLastDeliveredFp[ov.slot] = ov.fingerprint;
                 sLastDeliveredAt[ov.slot] = now;
                 Xp.log(TAG, "travel watch card dispatched sid=" + ov.serviceId

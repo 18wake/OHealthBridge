@@ -10,7 +10,9 @@ import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
+import android.os.RemoteException;
 import android.util.Base64;
 import android.util.Log;
 
@@ -23,9 +25,12 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.ByteArrayInputStream;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -71,9 +76,20 @@ public final class VirtualUmsProvider extends ContentProvider {
     // 锁序：STATE_LOCK 在外。持有账本锁或 SUBSCRIPTION_PERSIST_LOCK 时不得反向获取 STATE_LOCK。
     private static final Object STATE_LOCK = new Object();
     private static final Map<ServiceSlot, ServiceState> STATES = new LinkedHashMap<>();
+    private static final Map<ServiceSlot, HostDeathLink> HOST_LINKS = new LinkedHashMap<>();
     static {
         for (ServiceSlot slot : SeedlingBusinesses.slots()) {
             STATES.put(slot, new ServiceState(slot, STATES.get(SeedlingBusinesses.slot(slot.serviceId, 0))));
+        }
+    }
+
+    private static final class HostDeathLink {
+        final IBinder binder;
+        final IBinder.DeathRecipient recipient;
+
+        HostDeathLink(IBinder binder, IBinder.DeathRecipient recipient) {
+            this.binder = binder;
+            this.recipient = recipient;
         }
     }
 
@@ -352,8 +368,56 @@ public final class VirtualUmsProvider extends ContentProvider {
         return cursor;
     }
 
+    /** 调用方持有 STATE_LOCK。令牌、订阅和恢复记录都按本轮完整实例号匹配。 */
+    private static void unlinkHostLocked(ServiceSlot slot) {
+        HostDeathLink old = HOST_LINKS.remove(slot);
+        if (old == null) return;
+        try {
+            old.binder.unlinkToDeath(old.recipient, 0);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static boolean bindHostTokenLocked(final ServiceState state, IBinder token) {
+        if (token == null) return true;
+        HostDeathLink existing = HOST_LINKS.get(state.slot);
+        if (existing != null && existing.binder == token) {
+            return token.isBinderAlive();
+        }
+        unlinkHostLocked(state.slot);
+        final HostDeathLink[] ref = new HostDeathLink[1];
+        IBinder.DeathRecipient recipient = new IBinder.DeathRecipient() {
+            @Override
+            public void binderDied() {
+                boolean cleared = false;
+                synchronized (STATE_LOCK) {
+                    if (HOST_LINKS.get(state.slot) != ref[0]) return;
+                    HOST_LINKS.remove(state.slot);
+                    if (state.active) {
+                        resetState(sContext, state);
+                        cleared = true;
+                    }
+                }
+                if (cleared) {
+                    Log.i(TAG, "host died sid=" + state.slot.serviceId + " slot=" + state.slot.index);
+                    notifyDecision(sContext);
+                }
+            }
+        };
+        ref[0] = new HostDeathLink(token, recipient);
+        try {
+            token.linkToDeath(recipient, 0);
+            HOST_LINKS.put(state.slot, ref[0]);
+            return true;
+        } catch (RemoteException e) {
+            Log.i(TAG, "host token already dead sid=" + state.slot.serviceId + " slot=" + state.slot.index);
+            return false;
+        }
+    }
+
     /** 调用方持有 STATE_LOCK，重置不会删除覆盖模板或改变其他服务。 */
     private static void resetState(Context context, ServiceState state) {
+        unlinkHostLocked(state.slot);
         if (state.active) SUBSCRIPTIONS.closeService(state.slot.serviceId, state.instanceId());
         TIMER.removeMessages(0, state);
         state.reset();
@@ -382,7 +446,7 @@ public final class VirtualUmsProvider extends ContentProvider {
         return result;
     }
 
-    private Bundle applyState(String json) {
+    private Bundle applyState(String json, Bundle extras) {
         try {
             if (json == null || json.length() > 160000) return rejectedState();
             JSONObject input = new JSONObject(json);
@@ -390,16 +454,38 @@ public final class VirtualUmsProvider extends ContentProvider {
             if (state == null) return rejectedState();
             if (!input.optBoolean("active", true)) return clearState(state);
             String uiData = input.getString("uiData");
+            String nKey = input.optString("notificationKey", "");
+            if (nKey == null) nKey = "";
+            nKey = nKey.trim();
+            IBinder hostToken = extras == null ? null : extras.getBinder("hostToken");
             UmsBusiness.Frame frame = state.business.accept(uiData);
             long now = System.currentTimeMillis();
             long deadline = input.optLong("deadline", now + frame.ttlMs);
             String digest = UmsSubscriptionLedger.digest(uiData);
-            boolean restart;
+            boolean restart = false;
+            boolean hostDead = false;
+            boolean hostCleared = false;
             synchronized (STATE_LOCK) {
-                String previous = state.instanceId();
-                restart = state.update(frame, uiData, digest, now, deadline);
-                if (restart && !previous.isEmpty()) SUBSCRIPTIONS.closeService(state.slot.serviceId, previous);
-                persistState(getContext(), state, false);
+                if (hostToken != null && !bindHostTokenLocked(state, hostToken)) {
+                    hostDead = true;
+                    if (state.active) {
+                        resetState(getContext(), state);
+                        hostCleared = true;
+                    }
+                } else {
+                    if (hostToken == null && !nKey.isEmpty()) {
+                        unlinkHostLocked(state.slot);
+                    }
+                    String previous = state.instanceId();
+                    restart = state.update(frame, uiData, digest, now, deadline);
+                    state.notificationKey = nKey;
+                    if (restart && !previous.isEmpty()) SUBSCRIPTIONS.closeService(state.slot.serviceId, previous);
+                    persistState(getContext(), state, false);
+                }
+            }
+            if (hostDead) {
+                if (hostCleared) notifyDecision(getContext());
+                return rejectedState();
             }
             persistSubscriptions(getContext(), false);
             expire(state);
@@ -408,6 +494,49 @@ public final class VirtualUmsProvider extends ContentProvider {
         } catch (Exception | StackOverflowError ignored) {
             return rejectedState();
         }
+    }
+
+    private Bundle reconcileNotifications(Bundle extras) {
+        ArrayList<String> activeKeys = extras == null ? null : extras.getStringArrayList("activeKeys");
+        if (activeKeys == null) return rejectedState();
+        boolean renew = extras.getBoolean("renew", false);
+        Set<String> activeSet = new HashSet<>();
+        for (String key : activeKeys) {
+            if (key != null && !key.isEmpty()) activeSet.add(key);
+        }
+        boolean changed = false;
+        int renewed = 0;
+        ArrayList<String> clearedSlots = new ArrayList<>();
+        long now = System.currentTimeMillis();
+        synchronized (STATE_LOCK) {
+            for (ServiceState state : STATES.values()) {
+                if (!state.active || state.notificationKey == null || state.notificationKey.isEmpty()) {
+                    continue;
+                }
+                if (!activeSet.contains(state.notificationKey)) {
+                    Log.i(TAG, "notification gone sid=" + state.slot.serviceId
+                            + " slot=" + state.slot.index + " key=" + state.notificationKey);
+                    resetState(getContext(), state);
+                    clearedSlots.add(state.slot.storageId);
+                    changed = true;
+                } else if (renew) {
+                    long newDeadline = now + state.business.maxTtlMs();
+                    if (newDeadline > state.deadline) {
+                        state.deadline = newDeadline;
+                        persistState(getContext(), state, false);
+                        TIMER.removeMessages(0, state);
+                        TIMER.sendMessageDelayed(TIMER.obtainMessage(0, state), newDeadline - now);
+                        renewed++;
+                    }
+                }
+            }
+        }
+        if (changed) notifyDecision(getContext());
+        Bundle out = new Bundle();
+        out.putBoolean("result", true);
+        out.putStringArrayList("clearedSlots", clearedSlots);
+        out.putInt("renewed", renewed);
+        return out;
     }
 
     private Bundle clearState(ServiceState state) {
@@ -642,7 +771,8 @@ public final class VirtualUmsProvider extends ContentProvider {
         if (!permitted(false) || !nativeEnabled()) {
             return null;
         }
-        if ("miumsSetState".equals(method)) return applyState(arg);
+        if ("miumsSetState".equals(method)) return applyState(arg, extras);
+        if ("miumsReconcileNotifications".equals(method)) return reconcileNotifications(extras);
         if ("miumsGetState".equals(method) || "miumsClear".equals(method) || "miumsRefresh".equals(method)) {
             ServiceState state = requestedState(extras == null ? null : extras.get("serviceId"),
                     extras == null ? null : extras.get("slot"));

@@ -445,11 +445,9 @@ public final class FluidGates {
     private static void logSoft(String className, String methodName, Throwable t) {
         if (t instanceof ClassNotFoundException || t instanceof NoSuchMethodException
                 || t instanceof NoSuchFieldException) {
-            Xp.log(TAG, "SKIP (absent): " + className + "#" + methodName
-                    + " :: " + t.getClass().getSimpleName());
-        } else {
-            Xp.log(TAG, "hook FAILED: " + className + "#" + methodName + " :: " + t);
+            return;
         }
+        Xp.log(TAG, "hook FAILED: " + className + "#" + methodName + " :: " + t);
     }
 
     private static void logOnce(String key, String message) {

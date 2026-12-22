@@ -217,6 +217,20 @@ public final class BaiduSeedlingChannel {
                 && NativeSeedlingClient.forSlot(SERVICE_ID, 0) != null;
     }
 
+    static void bindHostToken(android.os.IBinder token) {
+        NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
+        if (client != null) {
+            client.bindHostToken(token);
+        }
+    }
+
+    static void setNotificationKey(String key) {
+        NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
+        if (client != null) {
+            client.setNotificationKey(key);
+        }
+    }
+
     static PublishResult tryPublish(String title, String body, FluidTemplateSpec spec, int level) {
         NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
         if (!NativeSeedlingClient.isReady() || client == null) {
@@ -242,6 +256,12 @@ public final class BaiduSeedlingChannel {
 
     static void clearIfPage(String pageId) {
         if (pageId != null && pageId.equals(sPublishedPage)) {
+            clear();
+        }
+    }
+
+    static void clearIfNotPage(String excludedPageId) {
+        if (excludedPageId == null || !excludedPageId.equals(sPublishedPage)) {
             clear();
         }
     }
