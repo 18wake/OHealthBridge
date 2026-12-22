@@ -409,6 +409,11 @@ final class BaiduTransitBridge {
                         String scene = event.getStringExtra("scene");
                         int type = event.getIntExtra("type", -1);
                         String json = event.getStringExtra("json");
+                        android.os.Bundle hostBundle = event.getBundleExtra("hostBundle");
+                        android.os.IBinder hostToken = hostBundle != null ? hostBundle.getBinder("hostToken") : null;
+                        if (hostToken != null) {
+                            BaiduSeedlingChannel.bindHostToken(hostToken);
+                        }
                         if (scene != null && json != null && !json.isEmpty()
                                 && json.length() <= BaiduTransitHook.MAX_PAYLOAD) {
                             bridge.queueFocus(new Runnable() {

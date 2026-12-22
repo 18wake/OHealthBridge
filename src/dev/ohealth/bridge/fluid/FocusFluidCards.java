@@ -236,6 +236,9 @@ final class FocusFluidCards {
         final int seedlingKind;
         final int seedlingSlot;
         final String sentTag;
+        if (isBaiduTaxi && BaiduSeedlingChannel.isReady()) {
+            BaiduSeedlingChannel.setNotificationKey(sbn.getKey());
+        }
         if (isBaiduTaxi && BaiduSeedlingChannel.isReady()
                 && BaiduSeedlingChannel.tryPublish(title, text, spec, alert)
                 == BaiduSeedlingChannel.PublishResult.DELIVERED) {
@@ -249,19 +252,30 @@ final class FocusFluidCards {
             seedlingKind = 1;
             seedlingSlot = 0;
             sentTag = "sent taxi-2step (seedling)";
-        } else if (isTravel && TravelSeedlingChannel.isReady(travelSlot)
-                && TravelSeedlingChannel.tryPublish(travelSlot, target, title, text, spec, alert)
-                == TravelSeedlingChannel.PublishResult.DELIVERED) {
-            if (stored != null && remove != null) {
-                final Bundle stalePayload = new Bundle();
-                stalePayload.putString("sbn_package", stored);
-                stalePayload.putInt("sbn_id", cardNumId);
-                remove.invoke(removeTarget, stalePayload);
-                prefs.edit().remove(id).apply();
+        } else if (isTravel && TravelSeedlingChannel.isReady(travelSlot)) {
+            TravelSeedlingChannel.setNotificationKey(travelSlot, sbn.getKey());
+            if (TravelSeedlingChannel.tryPublish(travelSlot, target, title, text, spec, alert)
+                    == TravelSeedlingChannel.PublishResult.DELIVERED) {
+                if (stored != null && remove != null) {
+                    final Bundle stalePayload = new Bundle();
+                    stalePayload.putString("sbn_package", stored);
+                    stalePayload.putInt("sbn_id", cardNumId);
+                    remove.invoke(removeTarget, stalePayload);
+                    prefs.edit().remove(id).apply();
+                }
+                seedlingKind = 2;
+                seedlingSlot = travelSlot;
+                sentTag = "sent travel (seedling slot=" + travelSlot + ")";
+            } else {
+                if (post == null) {
+                    return false;
+                }
+                post.invoke(postTarget, FluidCardPayload.build(target, title, text, spec, cardNumId, alert));
+                prefs.edit().putString(id, target).apply();
+                seedlingKind = 0;
+                seedlingSlot = 0;
+                sentTag = "sent " + spec.sceneName;
             }
-            seedlingKind = 2;
-            seedlingSlot = travelSlot;
-            sentTag = "sent travel (seedling slot=" + travelSlot + ")";
         } else {
             if (post == null) {
                 return false;
@@ -440,7 +454,7 @@ final class FocusFluidCards {
         return custom != null && !custom.trim().isEmpty();
     }
 
-    private static boolean isBaiduTaxi(Bundle extras, String title, String text) {
+    static boolean isBaiduTaxi(Bundle extras, String title, String text) {
         if (FluidTemplateRouter.isBaiduTaxiNotification(title, text)) {
             return true;
         }

@@ -114,6 +114,7 @@ public final class BaiduTransitHook {
             "com.baidu.baidumaps.desktopwidget.walkinfo.ExtGuideService";
 
     static final int MAX_PAYLOAD = 380_000;
+    private static final android.os.Binder HOST_TOKEN = new android.os.Binder();
 
     private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
     private static volatile Context sAppContext;
@@ -1230,6 +1231,9 @@ public final class BaiduTransitHook {
         intent.putExtra("scene", scene);
         intent.putExtra("type", type);
         intent.putExtra("json", payload);
+        final android.os.Bundle hostBundle = new android.os.Bundle();
+        hostBundle.putBinder("hostToken", HOST_TOKEN);
+        intent.putExtra("hostBundle", hostBundle);
         if (Build.VERSION.SDK_INT >= 34) {
             final BroadcastOptions options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true);
             ctx.sendBroadcast(intent, null, options.toBundle());

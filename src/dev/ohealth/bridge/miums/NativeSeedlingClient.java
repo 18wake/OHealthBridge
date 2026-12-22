@@ -43,6 +43,9 @@ public final class NativeSeedlingClient {
             Uri.parse("content://com.oplus.card.server.health.provider");
     private static final String CLIENT_NAME = "seedling_client_health";
     private static final String CLEANUP_PREFS = "miums_card_cleanup";
+    private static final String KEY_LIVE_WATCH_CARDS = "live_watch_cards";
+    private static final Object WATCH_CARD_LEDGER_LOCK = new Object();
+    private static volatile boolean sOrphanSweepDone = false;
     private static final String SUBSCRIBER = "com.heytap.health";
     private static final String SERVER = "provider";
     private static final String LOCAL = "local";
@@ -92,9 +95,214 @@ public final class NativeSeedlingClient {
     private volatile boolean rebindEndpointsToActive;
     private int pendingStaleCleanupCardId = -1;
     private long lastRefresh;
+    private android.os.IBinder hostToken;
+    private String notificationKey;
 
     private NativeSeedlingClient(ServiceSlot slot) {
         this.slot = slot;
+    }
+
+    /** 绑定源业务进程的匿名 Binder 令牌，供独立 UMS 进程通过 linkToDeath 监听进程存活。 */
+    public synchronized void bindHostToken(android.os.IBinder token) {
+        this.hostToken = token;
+        if (token != null) {
+            this.notificationKey = null;
+        }
+    }
+
+    /** 绑定关联的系统通知 key，供独立 UMS 进程在重启对账与低频巡检时清理失效卡并自动续期。 */
+    public synchronized void setNotificationKey(String key) {
+        String normalized = (key == null || key.trim().isEmpty()) ? null : key.trim();
+        this.notificationKey = normalized;
+        if (normalized != null) {
+            this.hostToken = null;
+        }
+    }
+
+    /** 将当前系统通知栏活跃 key 集合同步给独立 UMS 进程，自动清理缺失槽位并可按需静默续期。 */
+    public static void reconcileActiveNotifications(java.util.Collection<String> activeKeys, boolean renew) {
+        if (activeKeys == null) return;
+        Bundle extras = new Bundle();
+        extras.putStringArrayList("activeKeys", new ArrayList<String>(activeKeys));
+        extras.putBoolean("renew", renew);
+        Bundle result = call("miumsReconcileNotifications", null, extras);
+        if (result == null || !result.getBoolean("result", false)) return;
+        ArrayList<String> clearedSlots = result.getStringArrayList("clearedSlots");
+        if (clearedSlots == null || clearedSlots.isEmpty()) return;
+        for (NativeSeedlingClient client : CLIENTS.values()) {
+            if (!clearedSlots.contains(client.slot.storageId)) continue;
+            synchronized (client) {
+                client.pendingWrite = false;
+                client.fingerprint = null;
+                client.notificationKey = null;
+                client.remember(null);
+            }
+            client.log("cleared by notification reconcile");
+        }
+    }
+
+    /** 提取 UIData options.dataSourcePkgName 供通用孤儿卡账本使用。 */
+    private static String extractDataSourcePkg(String uiData) {
+        if (uiData == null || uiData.isEmpty()) return "";
+        try {
+            JSONObject root = new JSONObject(uiData);
+            JSONObject options = root.optJSONObject("options");
+            if (options == null) return "";
+            String pkg = options.optString("dataSourcePkgName", "");
+            return pkg == null ? "" : pkg.trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** 记录当前进程已在手表侧激活的卡片 (pkg, cardId)，强杀重启后据此自动清理孤儿卡。 */
+    public static void recordActiveWatchCard(String pkg, int cardId) {
+        if (pkg == null) return;
+        String cleanPkg = pkg.trim();
+        if (cleanPkg.isEmpty() || cardId < 0) return;
+        Context context = currentApplication();
+        if (context == null) return;
+        String prefix = cleanPkg + "|" + cardId + "|";
+        String entry = prefix + sessionId();
+        synchronized (WATCH_CARD_LEDGER_LOCK) {
+            SharedPreferences prefs = context.getSharedPreferences(CLEANUP_PREFS, Context.MODE_PRIVATE);
+            java.util.Set<String> stored = prefs.getStringSet(KEY_LIVE_WATCH_CARDS, null);
+            java.util.Set<String> updated = new java.util.HashSet<String>();
+            if (stored != null) {
+                for (String existing : stored) {
+                    if (existing != null && !existing.startsWith(prefix)) {
+                        updated.add(existing);
+                    }
+                }
+            }
+            if (stored != null && stored.contains(entry) && updated.size() + 1 == stored.size()) {
+                return;
+            }
+            updated.add(entry);
+            prefs.edit().putStringSet(KEY_LIVE_WATCH_CARDS, updated).commit();
+        }
+    }
+
+    /** 卡片正常销毁或撤销后，从通用孤儿卡账本中注销。 */
+    public static void forgetActiveWatchCard(String pkg, int cardId) {
+        if (pkg == null) return;
+        String cleanPkg = pkg.trim();
+        if (cleanPkg.isEmpty() || cardId < 0) return;
+        Context context = currentApplication();
+        if (context == null) return;
+        String prefix = cleanPkg + "|" + cardId + "|";
+        synchronized (WATCH_CARD_LEDGER_LOCK) {
+            SharedPreferences prefs = context.getSharedPreferences(CLEANUP_PREFS, Context.MODE_PRIVATE);
+            java.util.Set<String> stored = prefs.getStringSet(KEY_LIVE_WATCH_CARDS, null);
+            if (stored == null || stored.isEmpty()) return;
+            java.util.Set<String> updated = new java.util.HashSet<String>();
+            boolean removed = false;
+            for (String existing : stored) {
+                if (existing != null && existing.startsWith(prefix)) {
+                    removed = true;
+                } else if (existing != null) {
+                    updated.add(existing);
+                }
+            }
+            if (removed) {
+                prefs.edit().putStringSet(KEY_LIVE_WATCH_CARDS, updated).apply();
+            }
+        }
+    }
+
+    private static boolean hasLiveEndpointForWatchCard(String pkg, int cardId) {
+        for (NativeSeedlingClient client : CLIENTS.values()) {
+            for (Endpoint endpoint : client.endpoints()) {
+                synchronized (endpoint) {
+                    if (!endpoint.closed && pkg.equals(endpoint.dataSourcePkg)
+                            && callbackCardId(endpoint.callbackId) == cardId) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 重启连表且原生通知转换器就绪后，统一向手表补发上一进程遗留的所有孤儿卡移除指令。 */
+    private static void flushOrphanWatchCards(Context context, boolean online) {
+        if (sOrphanSweepDone || !online || context == null || sAppCl == null) return;
+        if (!watchNotificationReady(sAppCl)) return;
+        String currentSession = sessionId();
+        List<String> orphans = new ArrayList<String>();
+        synchronized (WATCH_CARD_LEDGER_LOCK) {
+            SharedPreferences prefs = context.getSharedPreferences(CLEANUP_PREFS, Context.MODE_PRIVATE);
+            java.util.Set<String> stored = prefs.getStringSet(KEY_LIVE_WATCH_CARDS, null);
+            if (stored == null || stored.isEmpty()) {
+                sOrphanSweepDone = true;
+                return;
+            }
+            for (String entry : stored) {
+                if (entry == null) continue;
+                int first = entry.indexOf('|');
+                int second = entry.indexOf('|', first + 1);
+                if (first <= 0 || second <= first + 1) {
+                    orphans.add(entry);
+                    continue;
+                }
+                String entrySession = entry.substring(second + 1);
+                if (!currentSession.equals(entrySession)) {
+                    orphans.add(entry);
+                }
+            }
+        }
+        if (orphans.isEmpty()) {
+            sOrphanSweepDone = true;
+            return;
+        }
+        int swept = 0;
+        try {
+            Object[] target = OHealthCompat.resolveDoRemove(sAppCl);
+            if (target == null || !(target[1] instanceof Method)) {
+                return;
+            }
+            Object instance = target[0];
+            Method remove = (Method) target[1];
+            remove.setAccessible(true);
+            for (String entry : orphans) {
+                int first = entry.indexOf('|');
+                int second = entry.indexOf('|', first + 1);
+                if (first <= 0 || second <= first + 1) continue;
+                String pkg = entry.substring(0, first);
+                int cardId;
+                try {
+                    cardId = Integer.parseInt(entry.substring(first + 1, second));
+                } catch (NumberFormatException ignored) {
+                    continue;
+                }
+                if (hasLiveEndpointForWatchCard(pkg, cardId)) continue;
+                Bundle bundle = new Bundle();
+                bundle.putString("sbn_package", pkg);
+                bundle.putInt("sbn_id", cardId);
+                remove.invoke(instance, bundle);
+                swept++;
+            }
+        } catch (Throwable t) {
+            log("orphan watch card sweep unavailable " + t.getClass().getSimpleName());
+            return;
+        }
+        synchronized (WATCH_CARD_LEDGER_LOCK) {
+            SharedPreferences prefs = context.getSharedPreferences(CLEANUP_PREFS, Context.MODE_PRIVATE);
+            java.util.Set<String> stored = prefs.getStringSet(KEY_LIVE_WATCH_CARDS, null);
+            java.util.Set<String> updated = new java.util.HashSet<String>();
+            if (stored != null) {
+                for (String existing : stored) {
+                    if (existing != null && !orphans.contains(existing)) {
+                        updated.add(existing);
+                    }
+                }
+            }
+            prefs.edit().putStringSet(KEY_LIVE_WATCH_CARDS, updated).apply();
+        }
+        sOrphanSweepDone = true;
+        if (swept > 0) {
+            log("orphan watch cards swept count=" + swept);
+        }
     }
 
     public static NativeSeedlingClient forSlot(String serviceId, int index) {
@@ -134,6 +342,7 @@ public final class NativeSeedlingClient {
         final String nonce;
         String targetInstanceId;
         String token;
+        String dataSourcePkg;
         boolean wasRegistered;
         boolean closed;
         long grantGeneration = Long.MIN_VALUE;
@@ -360,9 +569,14 @@ public final class NativeSeedlingClient {
                     sessionId() + "-" + NONCE.incrementAndGet(), targetInstanceId);
             live.put(callbackId, endpoint);
         }
+        String pkg = extractDataSourcePkg(state.uiData);
+        endpoint.dataSourcePkg = pkg;
         if (retired != null) {
             discardPendingAck(retired);
             queueUnsubscribe(retired);
+        }
+        if (!pkg.isEmpty() && cardId >= 0) {
+            recordActiveWatchCard(pkg, cardId);
         }
         log("channel ready " + callbackId);
         if (slot.business == NavigationBusiness.INSTANCE && cardId >= 0) {
@@ -592,6 +806,7 @@ public final class NativeSeedlingClient {
     private void channelDestroyed(String callbackId, Object owner) {
         if (callbackId == null) return;
         String token = null;
+        String pkg = null;
         synchronized (live) {
             Endpoint endpoint = live.get(callbackId);
             if (endpoint == null || endpoint.owner != owner) return;
@@ -599,8 +814,12 @@ public final class NativeSeedlingClient {
             synchronized (endpoint) {
                 endpoint.closed = true;
                 token = endpoint.token;
+                pkg = endpoint.dataSourcePkg;
                 endpoint.token = null;
             }
+        }
+        if (pkg != null && !pkg.isEmpty()) {
+            forgetActiveWatchCard(pkg, callbackCardId(callbackId));
         }
         if (token != null) {
             discardPendingAck(token);
@@ -659,6 +878,8 @@ public final class NativeSeedlingClient {
     public synchronized void clear() {
         pendingWrite = false;
         fingerprint = null;
+        hostToken = null;
+        notificationKey = null;
         remember(null);
         List<Endpoint> current = endpoints();
         resetLocalFallback(current);
@@ -701,7 +922,15 @@ public final class NativeSeedlingClient {
     private Snapshot writeProvider(String data, long deadline) throws Exception {
         JSONObject input = new JSONObject().put("active", true).put("deadline", deadline).put("uiData", data);
         if (!slot.isLegacy()) input.put("serviceId", slot.serviceId).put("slot", slot.index);
-        Bundle b = call("miumsSetState", input.toString(), null);
+        if (notificationKey != null && !notificationKey.isEmpty()) {
+            input.put("notificationKey", notificationKey);
+        }
+        Bundle extras = null;
+        if (hostToken != null) {
+            extras = new Bundle();
+            extras.putBinder("hostToken", hostToken);
+        }
+        Bundle b = call("miumsSetState", input.toString(), extras);
         if (b == null) return null;
         Snapshot result = providerSnapshot(b);
         if (result == null) throw new IllegalArgumentException("snapshot rejected");
@@ -998,6 +1227,7 @@ public final class NativeSeedlingClient {
     }
 
     private static boolean hasWork() {
+        if (!sOrphanSweepDone) return true;
         synchronized (PENDING_UNSUBSCRIBE) {
             if (!PENDING_UNSUBSCRIBE.isEmpty()) return true;
         }
@@ -1045,6 +1275,7 @@ public final class NativeSeedlingClient {
         flushUnsubscribes();
         flushAcks();
         flushNativeCleanup(online);
+        flushOrphanWatchCards(context, online);
         for (NativeSeedlingClient client : CLIENTS.values()) {
             if (!client.needsPump()) continue;
             try {

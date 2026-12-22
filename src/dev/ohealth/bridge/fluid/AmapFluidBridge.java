@@ -1,6 +1,7 @@
 package dev.ohealth.bridge.fluid;
 
 import android.app.Notification;
+import dev.ohealth.bridge.miums.NativeSeedlingClient;
 import dev.ohealth.bridge.miums.NavigationDelegate;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -753,14 +754,25 @@ public final class AmapFluidBridge {
                                 }
                                 return;
                             }
+                            StatusBarNotification[] active = service.getActiveNotifications();
                             if (hasBaiduGuide(service) && !BaiduTransitBridge.isActive()) {
-                                removeAllBaiduGuides(service);
+                                if (nativeMode && BaiduSeedlingChannel.isReady()) {
+                                    if (active != null && hasActiveBaiduNavNotification(active)) {
+                                        Xp.log(TAG, "baidu nav notification still active on restart, keep seedling state");
+                                    } else {
+                                        BaiduSeedlingChannel.clearIfNotPage(BaiduSeedlingData.PAGE_TAXI_PROGRESS);
+                                        clearLegacyBaiduGuideState(service);
+                                    }
+                                } else {
+                                    removeAllBaiduGuides(service);
+                                }
                             } else if (BaiduTransitBridge.isActive()) {
                                 BaiduTransitBridge.replayActiveIfNeeded();
                             }
-                            StatusBarNotification[] active = service.getActiveNotifications();
                             if (active != null) {
                                 focusCards.replay(service, active, connection);
+                                reconcileSeedlingNotifications(active, true);
+                                scheduleNotificationKeepalive(service, generation);
                             }
                         } catch (ReflectiveOperationException | RuntimeException e) {
                             recordFocusFailure(e);
@@ -769,6 +781,62 @@ public final class AmapFluidBridge {
                 });
             }
         }, 1500L);
+    }
+
+    private static final long NOTIFICATION_KEEPALIVE_MS = 10L * 60L * 1000L;
+    private Runnable notificationKeepaliveTask;
+
+    private static void reconcileSeedlingNotifications(StatusBarNotification[] active, boolean renew) {
+        if (active == null) {
+            return;
+        }
+        ArrayList<String> keys = new ArrayList<String>(active.length);
+        for (StatusBarNotification sbn : active) {
+            if (sbn != null && sbn.getKey() != null && !sbn.getKey().isEmpty()) {
+                keys.add(sbn.getKey());
+            }
+        }
+        NativeSeedlingClient.reconcileActiveNotifications(keys, renew);
+    }
+
+    private void scheduleNotificationKeepalive(final NotificationListenerService service, final int generation) {
+        if (notificationKeepaliveTask != null) {
+            mainHandler.removeCallbacks(notificationKeepaliveTask);
+        }
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                if (generation != listenerGeneration) {
+                    return;
+                }
+                queueFocus(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (generation != listenerGeneration) {
+                            return;
+                        }
+                        try {
+                            StatusBarNotification[] active = service.getActiveNotifications();
+                            if (active != null) {
+                                reconcileSeedlingNotifications(active, true);
+                                if (nativeMode && BaiduSeedlingChannel.isReady()
+                                        && !BaiduTransitBridge.isActive()
+                                        && !hasActiveBaiduNavNotification(active)) {
+                                    BaiduSeedlingChannel.clearIfNotPage(BaiduSeedlingData.PAGE_TAXI_PROGRESS);
+                                }
+                            }
+                        } catch (RuntimeException ignored) {
+                        } finally {
+                            if (generation == listenerGeneration) {
+                                scheduleNotificationKeepalive(service, generation);
+                            }
+                        }
+                    }
+                });
+            }
+        };
+        notificationKeepaliveTask = task;
+        mainHandler.postDelayed(task, NOTIFICATION_KEEPALIVE_MS);
     }
 
     void queueFocus(Runnable work) {
@@ -883,6 +951,55 @@ public final class AmapFluidBridge {
             ed.apply();
         }
         return handled;
+    }
+
+    private static boolean hasActiveBaiduNavNotification(StatusBarNotification[] active) {
+        if (active == null) {
+            return false;
+        }
+        for (StatusBarNotification sbn : active) {
+            if (sbn == null || !BaiduTransitHook.BAIDU_MAP_PKG.equals(sbn.getPackageName())) {
+                continue;
+            }
+            Notification n = sbn.getNotification();
+            if (n == null) {
+                continue;
+            }
+            if ((n.flags & Notification.FLAG_ONGOING_EVENT) == 0
+                    && (n.flags & Notification.FLAG_FOREGROUND_SERVICE) == 0) {
+                continue;
+            }
+            String title = n.extras == null ? "" : clean(n.extras.getCharSequence(Notification.EXTRA_TITLE));
+            String text = n.extras == null ? "" : clean(n.extras.getCharSequence(Notification.EXTRA_TEXT));
+            if (!FocusFluidCards.isBaiduTaxi(n.extras, title, text)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void clearLegacyBaiduGuideState(Context context) {
+        android.content.SharedPreferences prefs =
+                context.getSharedPreferences("ohealth_bridge_baidu", Context.MODE_PRIVATE);
+        int[] ids = new int[]{BaiduTransitBridge.BUS_CARD_ID, BaiduTransitBridge.NAV_CARD_ID};
+        android.content.SharedPreferences.Editor ed = prefs.edit();
+        for (int cardId : ids) {
+            String key = "card_active_" + cardId;
+            boolean legacyBus = cardId == BaiduTransitBridge.BUS_CARD_ID && prefs.getBoolean("card_active", false);
+            boolean active = prefs.getBoolean(key, false) || legacyBus;
+            if (active && readyConnectId() != null && remove != null && removeTarget != null) {
+                try {
+                    Bundle payload = new Bundle();
+                    payload.putString("sbn_package", BaiduTransitHook.BAIDU_MAP_PKG);
+                    payload.putInt("sbn_id", cardId);
+                    remove.invoke(removeTarget, payload);
+                } catch (ReflectiveOperationException e) {
+                    recordFocusFailure(e);
+                }
+            }
+            ed.remove(key);
+        }
+        ed.remove("card_active").apply();
     }
 
     private void removeAllBaiduGuides(Context context) {
