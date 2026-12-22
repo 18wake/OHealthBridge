@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2.102.2（220，集成：高德公交地铁适配）
+
+- 适配健康 6.13.2 与 Seedling 插件的 DexKit，并加入离线撤卡重试。
+- 高德公交地铁接收器提前注册，启动失败后重试；原生通道不可用时公交兼容回退。
+- 已用 Git Bash 完成正式同证书签名构建，`apksigner`（v2/v3）、`aapt`（2.102.2 / 220）及 SHA-256 核验通过；JVM 969 项检查全部通过。
+- 已 `adb install -r` 覆盖唯一测试机（2.102.1 / 219 → 2.102.2 / 220），保留应用数据；仅重启 OPPO 健康后，transport 日志出现 `trip_receiver_ready`，且 `dumpsys activity broadcasts` 中 `dev.ohealth.bridge.action.AMAP_TRIP` 动态接收器归属于 transport。DexKit 缓存命中，无 FATAL 崩溃；未对高德强停或改配置。复测确认正常公共交通帧到达健康端、注册订阅和卡片注入返回 0，手表显示与撤卡仍待验证。
+
 ## 2.100.26（180，主分支集成 MiUMS 原生 Seedling）
 
 - 以 `origin/main` 的 `80534d4 / 2.96.27` 为基线，完整接入 `feat/ums-subscription` 的 `45e65b6`，包括原生 Seedling 插件与 UPK 资产、虚拟 UMS Provider、订阅账本、高德消息源、导航会话、Standard 驾驶页、公交地铁原生 Lite、旧通知拦截和逐卡清理。

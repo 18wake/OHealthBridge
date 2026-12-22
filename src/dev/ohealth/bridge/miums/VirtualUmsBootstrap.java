@@ -26,6 +26,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONObject;
 
 import dev.ohealth.bridge.Xp;
+import dev.ohealth.bridge.Targets;
+import dev.ohealth.bridge.fluid.FluidMethods;
+import dev.ohealth.bridge.fluid.FluidSettingsHooks;
 import dev.ohealth.bridge.util.Diag;
 import io.github.libxposed.api.XposedInterface;
 
@@ -49,6 +52,18 @@ public final class VirtualUmsBootstrap {
     private static final Map<Object, Object> STANDARD_PARSE_CALLBACKS =
             Collections.synchronizedMap(new WeakHashMap<Object, Object>());
 
+    private static volatile java.util.Properties plugin = new java.util.Properties();
+    private static volatile String configClass = "f8.t5";
+    private static volatile String configMethod = "b";
+    private static volatile String proxyClass = "z5.d";
+    private static volatile java.util.Set<String> managerClasses =
+            new java.util.HashSet<>(java.util.Arrays.asList("x5.b0", "x5.d0", "x5.g0"));
+
+    private static String pluginMethod(String key, String fallback) {
+        String hit = plugin.getProperty("hook." + key, "");
+        return hit.startsWith(proxyClass + "#") ? hit.substring(hit.indexOf('#') + 1) : fallback;
+    }
+
     private static volatile boolean sInstalled;
     private static volatile boolean sT5Hooked;
     private static volatile String sModulePath;
@@ -59,6 +74,18 @@ public final class VirtualUmsBootstrap {
     public static synchronized void install(ClassLoader appCl, XposedInterface xp) {
         if (sInstalled || appCl == null || xp == null) {
             return;
+        }
+        if (Targets.coreDex() != null) {
+            plugin = Targets.coreDex().fluidHooks;
+            String config = plugin.getProperty("hook.systemConfig", "");
+            if (config.contains("#")) {
+                configClass = config.substring(0, config.indexOf('#'));
+                configMethod = config.substring(config.indexOf('#') + 1);
+            }
+            String managers = plugin.getProperty("hook.managers");
+            if (managers != null) managerClasses = new java.util.HashSet<>(java.util.Arrays.asList(managers.split(",")));
+            String proxy = plugin.getProperty("hook.proxy", "");
+            if (proxy.contains("#")) proxyClass = proxy.substring(0, proxy.indexOf('#'));
         }
         sInstalled = true;
         log("P0 install");
@@ -104,7 +131,7 @@ public final class VirtualUmsBootstrap {
                         if (result instanceof Class<?>) {
                             patchCardEngineClass(name, (Class<?>) result, xp);
                         }
-                        if ("f8.t5".equals(name)) {
+                        if (configClass.equals(name)) {
                             patchSystemConfig(result);
                         }
                         return result;
@@ -160,6 +187,7 @@ public final class VirtualUmsBootstrap {
                         try {
                             Object loaded = chain.proceed();
                             if (loaded instanceof Class<?>) {
+                                if (configClass.equals(name)) patchSystemConfig(loaded);
                                 patchCardEngineClass(name, (Class<?>) loaded, xp);
                             }
                             return loaded;
@@ -196,11 +224,11 @@ public final class VirtualUmsBootstrap {
      */
     private static int hookSystemConfigId(ClassLoader appCl, XposedInterface xp) {
         try {
-            Class<?> type = Class.forName("f8.t5", false, appCl);
+            Class<?> type = Class.forName(configClass, false, appCl);
             patchSystemConfig(type);
             return sT5Hooked ? 1 : 0;
         } catch (Throwable t) {
-            log("f8.t5 unavailable " + t);
+            log("waiting for plugin config " + configClass);
             return 0;
         }
     }
@@ -210,12 +238,12 @@ public final class VirtualUmsBootstrap {
             return;
         }
         Class<?> type = (Class<?>) loadedClass;
-        if (!"f8.t5".equals(type.getName())) {
+        if (!configClass.equals(type.getName())) {
             return;
         }
         try {
             for (Method method : type.getDeclaredMethods()) {
-                if (!method.getName().equals("b") || method.getParameterCount() != 1
+                if (!method.getName().equals(configMethod) || method.getParameterCount() != 1
                         || method.getParameterTypes()[0] != Context.class
                         || method.getReturnType() != String.class) {
                     continue;
@@ -229,11 +257,11 @@ public final class VirtualUmsBootstrap {
                     }
                 });
                 sT5Hooked = true;
-                log("f8.t5.b hooked");
+                log("plugin config hooked " + configClass + "#" + configMethod);
                 return;
             }
         } catch (Throwable t) {
-            log("f8.t5.b patch failed " + t);
+            log("plugin config patch failed " + t);
         }
     }
 
@@ -268,6 +296,10 @@ public final class VirtualUmsBootstrap {
                 xp.hook(method).intercept(new XposedInterface.Hooker() {
                     @Override
                     public Object intercept(XposedInterface.Chain chain) {
+                        if ("isSupportFluidCloud".equals(name)
+                                && FluidSettingsHooks.isSettingsQuery()) {
+                            return Boolean.FALSE;
+                        }
                         return Boolean.TRUE;
                     }
                 });
@@ -281,57 +313,29 @@ public final class VirtualUmsBootstrap {
         }
     }
 
-    private static int hookAbilityGate(ClassLoader appCl, XposedInterface xp) {
-        try {
-            Class<?> type = Class.forName("com.heytap.health.watch.notification.t0", false, appCl);
-            for (Method method : type.getDeclaredMethods()) {
-                if (!method.getName().equals("E") || method.getParameterCount() != 0) {
-                    continue;
-                }
-                if (method.getReturnType() != boolean.class && method.getReturnType() != Boolean.class) {
-                    continue;
-                }
-                method.setAccessible(true);
-                xp.hook(method).intercept(new XposedInterface.Hooker() {
-                    @Override
-                    public Object intercept(XposedInterface.Chain chain) {
-                        return Boolean.TRUE;
-                    }
-                });
-                log("ability gate E() -> true");
-                return 1;
-            }
-        } catch (Throwable t) {
-            log("ability gate unavailable " + t);
-        }
-        return 0;
+    private static int hookAbilityGate(ClassLoader cl, XposedInterface xp) {
+        return hookSupport(cl, xp, "ability", "com.heytap.health.watch.notification.t0", "E");
     }
 
-    private static int hookOsUtils(ClassLoader appCl, XposedInterface xp) {
+    private static int hookOsUtils(ClassLoader cl, XposedInterface xp) {
+        String owner = "com.pantanal.fundation.internal.utils.b";
+        return hookSupport(cl, xp, "os14", owner, "a", boolean.class)
+                + hookSupport(cl, xp, "os141", owner, "b");
+    }
+
+    private static int hookSupport(ClassLoader cl, XposedInterface xp, String key,
+                                   String owner, String name, Class<?>... params) {
         try {
-            Class<?> type = Class.forName("com.pantanal.fundation.internal.utils.b", false, appCl);
-            int count = 0;
-            for (Method method : type.getDeclaredMethods()) {
-                if (method.getReturnType() != boolean.class) {
-                    continue;
+            Method method = FluidMethods.resolve(cl, key, owner, name, boolean.class, params);
+            xp.hook(method).intercept(new XposedInterface.Hooker() {
+                @Override public Object intercept(XposedInterface.Chain chain) {
+                    return Boolean.TRUE;
                 }
-                boolean hit = method.getName().equals("a") && method.getParameterCount() == 1
-                        && method.getParameterTypes()[0] == boolean.class;
-                hit |= method.getName().equals("b") && method.getParameterCount() == 0;
-                if (!hit) {
-                    continue;
-                }
-                method.setAccessible(true);
-                xp.hook(method).intercept(new XposedInterface.Hooker() {
-                    @Override
-                    public Object intercept(XposedInterface.Chain chain) {
-                        return Boolean.TRUE;
-                    }
-                });
-                count++;
-            }
-            return count;
-        } catch (Throwable ignored) {
+            });
+            log("support hook " + key + " ready " + method.getDeclaringClass().getName());
+            return 1;
+        } catch (Throwable t) {
+            log("support hook " + key + " unavailable " + t.getClass().getSimpleName());
             return 0;
         }
     }
@@ -345,7 +349,7 @@ public final class VirtualUmsBootstrap {
         try {
             Class<?> configuration = Class.forName("pantanal.app.bean.Configuration", false, appCl);
             Class<?> engineType = Class.forName("pantanal.app.seedling.SeedingEngineType", false, appCl);
-            Class<?> seedingConfig = Class.forName("pantanal.app.seedling.l", false, appCl);
+            Class<?> seedingConfig = configuration.getDeclaredMethod("getSeedingConfiguration").getReturnType();
             @SuppressWarnings({"rawtypes", "unchecked"})
             Object standardEnum = Enum.valueOf((Class<? extends Enum>) engineType, "Standard");
             final Object standardConfig = seedingConfig.getConstructor(engineType)
@@ -366,7 +370,7 @@ public final class VirtualUmsBootstrap {
             Class<?> builder = Class.forName("pantanal.app.bean.Configuration$Builder", false, appCl);
             final Method build = builder.getDeclaredMethod("build");
             build.setAccessible(true);
-            final Field field = configuration.getDeclaredField("seedingConfiguration");
+            final Field field = FluidMethods.uniqueField(configuration, seedingConfig, false);
             field.setAccessible(true);
             xp.hook(build).intercept(new XposedInterface.Hooker() {
                 @Override
@@ -401,15 +405,18 @@ public final class VirtualUmsBootstrap {
         Thread thread = new Thread(new Runnable() {
             @Override
             public void run() {
-                String[] names = {"x5.b0", "x5.d0", "x5.g0", "z5.d"};
-                for (int i = 0; i < 600 && CARD_ENGINE_HOOKED.size() < names.length; i++) {
+                java.util.Set<String> names = new java.util.HashSet<>(managerClasses);
+                names.add(proxyClass);
+                names.add(configClass);
+                for (int i = 0; i < 600 && (CARD_ENGINE_HOOKED.size() < names.size() - 1 || !sT5Hooked); i++) {
                     for (String name : names) {
-                        if (CARD_ENGINE_HOOKED.contains(name)) {
+                        if (CARD_ENGINE_HOOKED.contains(name) || (configClass.equals(name) && sT5Hooked)) {
                             continue;
                         }
                         try {
                             Class<?> manager = Class.forName(name, false, appCl);
-                            patchCardEngineClass(name, manager, xp);
+                            if (configClass.equals(name)) patchSystemConfig(manager);
+                            else patchCardEngineClass(name, manager, xp);
                         } catch (Throwable ignored) {
                         }
                     }
@@ -431,23 +438,26 @@ public final class VirtualUmsBootstrap {
      */
     private static synchronized void patchCardEngineClass(String name, Class<?> type,
                                                           XposedInterface xp) {
-        if (!("x5.b0".equals(name) || "x5.d0".equals(name) || "x5.g0".equals(name)
-                || "z5.d".equals(name)) || !CARD_ENGINE_HOOKED.add(name)) {
+        if (!(managerClasses.contains(name) || proxyClass.equals(name)) || !CARD_ENGINE_HOOKED.add(name)) {
             return;
         }
-        if ("z5.d".equals(name)) {
+        if (proxyClass.equals(name)) {
             hookEngineViewProxyUpdate(type, xp);
             return;
         }
         try {
-            Class<?> enumType = Class.forName("x5.c0", false, type.getClassLoader());
-            Field standardField = enumType.getDeclaredField("e");
-            standardField.setAccessible(true);
-            final Object standard = standardField.get(null);
-            Field liteField = enumType.getDeclaredField("f");
-            liteField.setAccessible(true);
-            final Object lite = liteField.get(null);
-            Method getter = type.getDeclaredMethod("u0");
+            Method getter = type.getDeclaredMethod(plugin.getProperty("hook.getter." + name, "u0"));
+            Class<?> enumType = getter.getReturnType();
+            if (!enumType.isEnum() || !enumType.getName().equals(plugin.getProperty("hook.enum", "x5.c0"))) return;
+            Object standardValue = null;
+            Object liteValue = null;
+            for (Object value : enumType.getEnumConstants()) {
+                if ("STANDARD".equals(((Enum<?>) value).name())) standardValue = value;
+                if ("LITE".equals(((Enum<?>) value).name())) liteValue = value;
+            }
+            if (standardValue == null || liteValue == null) return;
+            final Object standard = standardValue;
+            final Object lite = liteValue;
             getter.setAccessible(true);
             final Method intentGetter = SeedlingCardInfo.intentGetter(type);
             xp.hook(getter).intercept(new XposedInterface.Hooker() {
@@ -476,11 +486,14 @@ public final class VirtualUmsBootstrap {
      */
     private static void hookEngineViewProxyUpdate(Class<?> type, XposedInterface xp) {
         try {
-            final Field standardView = type.getDeclaredField("b");
+            String view = plugin.getProperty("hook.view", "");
+            final Field standardView = view.contains("#")
+                    ? FluidMethods.uniqueField(type, Class.forName(view.substring(0, view.indexOf('#')),
+                            false, type.getClassLoader()), false) : type.getDeclaredField("b");
             standardView.setAccessible(true);
             Method update = null;
             for (Method method : type.getDeclaredMethods()) {
-                if ("X".equals(method.getName()) && method.getParameterCount() == 2
+                if (pluginMethod("update", "X").equals(method.getName()) && method.getParameterCount() == 2
                         && method.getParameterTypes()[0] == String.class) {
                     update = method;
                     break;
@@ -494,7 +507,7 @@ public final class VirtualUmsBootstrap {
             final Method standardUpdate = update;
             Method registerCallback = null;
             for (Method method : type.getDeclaredMethods()) {
-                if ("G".equals(method.getName()) && method.getParameterCount() == 1) {
+                if (pluginMethod("callback", "G").equals(method.getName()) && method.getParameterCount() == 1) {
                     registerCallback = method;
                     break;
                 }
@@ -515,7 +528,7 @@ public final class VirtualUmsBootstrap {
                     }
                 });
             }
-            Method legacy = type.getDeclaredMethod("D", String.class);
+            Method legacy = type.getDeclaredMethod(pluginMethod("proxy", "D"), String.class);
             legacy.setAccessible(true);
             xp.hook(legacy).intercept(new XposedInterface.Hooker() {
                 @Override
@@ -759,31 +772,15 @@ public final class VirtualUmsBootstrap {
      * 健康 transport 的 isPhoneSupportFluid 会读取 UMS APK 的 supportWatch 元数据。
      * 虚拟 UMS 没有独立 APK，只对这一个最终能力入口返回真，保留其余系统能力判定。
      */
-    private static int hookPhoneFluidSupport(ClassLoader appCl, XposedInterface xp) {
-        try {
-            Class<?> type = Class.forName("zs.h1", false, appCl);
-            for (Method method : type.getDeclaredMethods()) {
-                if (!method.getName().equals("n3") || method.getParameterCount() != 0
-                        || method.getReturnType() != boolean.class) {
-                    continue;
-                }
-                method.setAccessible(true);
-                xp.hook(method).intercept(new XposedInterface.Hooker() {
-                    @Override
-                    public Object intercept(XposedInterface.Chain chain) {
-                        return Boolean.TRUE;
-                    }
-                });
-                log("phone fluid support n3() -> true");
-                return 1;
-            }
-        } catch (Throwable t) {
-            log("phone fluid support unavailable " + t);
+    private static int hookPhoneFluidSupport(ClassLoader cl, XposedInterface xp) {
+        dev.ohealth.bridge.CoreDexResolver.Targets dex = Targets.coreDex();
+        if (dex != null && !dex.fluidSupportClass.isEmpty() && !dex.fluidSupportMethod.isEmpty()) {
+            int count = hookSupport(cl, xp, "phone", dex.fluidSupportClass, dex.fluidSupportMethod);
+            if (count > 0) return count;
         }
-        return 0;
+        return hookSupport(cl, xp, "phone", "zs.h1", "n3");
     }
 
-    /** 替换插件文件来源，后续复制、校验和更新步骤仍调用健康自己的实现。 */
     private static int hookPluginBootstrap(ClassLoader appCl, XposedInterface xp) {
         try {
             final Class<?> files = Class.forName(

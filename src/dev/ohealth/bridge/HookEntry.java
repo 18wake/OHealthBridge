@@ -42,7 +42,7 @@ import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.100.64";
+    public static final String MODULE_VERSION = "2.102.2";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -233,6 +233,9 @@ public class HookEntry extends XposedModule {
             }
             if (Config.get().fluidSync || nativeSeedling) {
                 FluidGates.install(cl, this, isMainProcess());
+            }
+            if (Config.get().fluidSync || nativeSeedling) {
+                dev.ohealth.bridge.fluid.FluidSettingsHooks.install(cl, this, isMainProcess());
             }
             if ((TARGET_PKG + ":transport").equals(sProcessName)) {
                 Diag.record("fluid_sync_enabled", String.valueOf(Config.get().fluidSync));

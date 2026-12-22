@@ -20,7 +20,7 @@ import dev.ohealth.bridge.Xp;
 /**
  * OPPO 健康 6.9.40（未混淆）与 6.11.10+（R8 混淆）的双版本兼容定位层。
  */
-final class OHealthCompat {
+public final class OHealthCompat {
 
     private static final String TAG = "OHealthBridge.Fluid";
 
@@ -42,6 +42,7 @@ final class OHealthCompat {
     static final String[] CONVERTER_WORKER_CLASSES = {
             "com.heytap.health.watch.notification.impl.transceiver.convert.ConverterWorker",
             "jg0.f",
+            "dd0.f",
     };
 
     private static volatile Map<String, DexKitResolver.TargetMethod> sDexKitTargets;
@@ -75,7 +76,7 @@ final class OHealthCompat {
         return sDexKitTargets;
     }
 
-    static Method resolveConvertFluidNew(ClassLoader cl) {
+    public static Method resolveConvertFluidNew(ClassLoader cl) {
         final CoreDexResolver.Targets dex = Targets.coreDex();
         if (dex != null && !dex.fluidConvertClass.isEmpty() && !dex.fluidConvertMethod.isEmpty()) {
             final Class<?> dexCls = findFirstClass(cl, dex.fluidConvertClass);
@@ -124,7 +125,12 @@ final class OHealthCompat {
             return null;
         }
         try {
-            final Field f = cls.getField("INSTANCE");
+            Field f;
+            try {
+                f = cls.getField("INSTANCE");
+            } catch (NoSuchFieldException missing) {
+                f = FluidMethods.uniqueField(cls, cls, true);
+            }
             f.setAccessible(true);
             return f.get(null);
         } catch (Throwable ignored) {
@@ -149,7 +155,13 @@ final class OHealthCompat {
         return null;
     }
 
-    static Object[] resolveDoInject(ClassLoader cl) {
+    public static Object[] resolveDoInject(ClassLoader cl) {
+        try {
+            Method hit = FluidMethods.resolve(cl, "inject", EXTERNAL_INJECTOR_CLASSES[1], "a",
+                    void.class, Bundle.class);
+            Object singleton = getSingleton(hit.getDeclaringClass());
+            if (singleton != null || Modifier.isStatic(hit.getModifiers())) return new Object[]{singleton, hit};
+        } catch (ReflectiveOperationException | LinkageError ignored) {}
         final Class<?> cls = findFirstClass(cl, EXTERNAL_INJECTOR_CLASSES);
         if (cls != null) {
             final Object inst = getSingleton(cls);
@@ -169,7 +181,13 @@ final class OHealthCompat {
         return null;
     }
 
-    static Object[] resolveDoRemove(ClassLoader cl) {
+    public static Object[] resolveDoRemove(ClassLoader cl) {
+        try {
+            Method hit = FluidMethods.resolve(cl, "remove", EXTERNAL_INJECTOR_CLASSES[1], "b",
+                    void.class, Bundle.class);
+            Object singleton = getSingleton(hit.getDeclaringClass());
+            if (singleton != null || Modifier.isStatic(hit.getModifiers())) return new Object[]{singleton, hit};
+        } catch (ReflectiveOperationException | LinkageError ignored) {}
         final Class<?> cls = findFirstClass(cl, EXTERNAL_INJECTOR_CLASSES);
         if (cls != null) {
             final Object inst = getSingleton(cls);
@@ -189,7 +207,11 @@ final class OHealthCompat {
         return null;
     }
 
-    private static Class<?> resolveConfigCenterClass(ClassLoader cl) {
+    static Class<?> resolveConfigCenterClass(ClassLoader cl) {
+        try {
+            return FluidMethods.resolve(cl, "traffic", FLUID_CONFIG_CENTER_CLASSES[1], "h",
+                    boolean.class, String.class, String.class).getDeclaringClass();
+        } catch (ReflectiveOperationException | LinkageError ignored) {}
         final Class<?> cls = findFirstClass(cl, FLUID_CONFIG_CENTER_CLASSES);
         if (cls != null) {
             return cls;
@@ -204,6 +226,19 @@ final class OHealthCompat {
         return null;
     }
 
+    private static Method configMethod(Class<?> cls, String resultName, String[] names, Class<?>... params) {
+        Method found = null;
+        for (Method candidate : cls.getDeclaredMethods()) {
+            if (!resultName.equals(candidate.getReturnType().getName())
+                    || !java.util.Arrays.equals(params, candidate.getParameterTypes())) continue;
+            if (found != null) return findFirstMethod(cls, names, params);
+            found = candidate;
+        }
+        if (found == null) return findFirstMethod(cls, names, params);
+        found.setAccessible(true);
+        return found;
+    }
+
     static Object getSupportApp(ClassLoader cl, String pkg) {
         if (pkg == null || pkg.isEmpty()) {
             return null;
@@ -213,7 +248,7 @@ final class OHealthCompat {
         if (inst == null) {
             return null;
         }
-        final Method m = findFirstMethod(cls, new String[]{"getSupportApp", "f"}, String.class);
+        final Method m = configMethod(cls, "com.heytap.health.watch.notification.impl.fluid.FluidAppInfo", new String[]{"getSupportApp", "f"}, String.class);
         if (m == null) {
             return null;
         }
@@ -230,7 +265,7 @@ final class OHealthCompat {
         if (inst == null) {
             return null;
         }
-        final Method m = findFirstMethod(cls, new String[]{"defaultApps", "c"});
+        final Method m = configMethod(cls, "java.util.List", new String[]{"defaultApps", "c"});
         if (m == null) {
             return null;
         }

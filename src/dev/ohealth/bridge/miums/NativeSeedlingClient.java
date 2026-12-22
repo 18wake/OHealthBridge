@@ -21,6 +21,9 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicLong;
 
 import dev.ohealth.bridge.Xp;
+import dev.ohealth.bridge.Targets;
+import dev.ohealth.bridge.fluid.FluidMethods;
+import dev.ohealth.bridge.fluid.OHealthCompat;
 import dev.ohealth.bridge.util.Diag;
 import io.github.libxposed.api.XposedInterface;
 
@@ -53,6 +56,8 @@ public final class NativeSeedlingClient {
     private static final List<String> PENDING_UNSUBSCRIBE = new ArrayList<>();
     /** 接收确认可能在健康原生回调线程触发，只入队，由工作线程向 UMS 回报。 */
     private static final List<AckReport> PENDING_ACK = new ArrayList<>();
+    /** Provider 不可达时仍需由健康进程自己撤掉的旧高德卡；跨端点生命周期。 */
+    private static final NativeCleanupQueue NATIVE_CLEANUP = new NativeCleanupQueue();
     private static final AtomicLong NONCE = new AtomicLong();
     private static final Object SESSION_LOCK = new Object();
     private static volatile String sSessionId;
@@ -71,6 +76,7 @@ public final class NativeSeedlingClient {
     private static volatile ClassLoader sAppCl;
     private static volatile boolean sInstalled, channelHook, ackHook;
     private static volatile long lastProviderFailureLog;
+    private static volatile long lastNativeRemovalFailureLog;
     private static boolean connected;
 
     private final ServiceSlot slot;
@@ -168,32 +174,28 @@ public final class NativeSeedlingClient {
 
         int installed = 0;
         try {
-            Class<?> channel = Class.forName("pantanal.internal.datachannel.d", false, appCl);
-            for (Method method : channel.getDeclaredMethods()) {
-                if (!"b".equals(method.getName()) || method.getParameterCount() != 6) {
-                    continue;
-                }
-                method.setAccessible(true);
-                xp.hook(method).intercept(new XposedInterface.Hooker() {
-                    @Override
-                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                        Object result = chain.proceed();
-                        try {
-                            Object cvi = chain.getArg(1);
-                            Callback callback = callback(cvi);
-                            if (callback == null) return result;
-                            Snapshot state = findSnapshot(callback.serviceId, callback.card);
-                            if (state == null) return result;
-                            CLIENTS.get(state.slot).channelReady(callback.id, cvi, state);
-                            Diag.record("native_seedling", "channel_ready");
-                        } catch (Throwable t) {
-                            log("channel parse failed " + t);
-                        }
-                        return result;
+            Method method = FluidMethods.resolve(appCl, "channel", "pantanal.internal.datachannel.d",
+                    "b", void.class, null, Class.forName("pantanal.app.bean.CardViewInfo", false, appCl),
+                    JSONObject.class, null, String.class, boolean.class);
+            xp.hook(method).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    Object result = chain.proceed();
+                    try {
+                        Object cvi = chain.getArg(1);
+                        Callback callback = callback(cvi);
+                        if (callback == null) return result;
+                        Snapshot state = findSnapshot(callback.serviceId, callback.card);
+                        if (state == null) return result;
+                        CLIENTS.get(state.slot).channelReady(callback.id, cvi, state);
+                        Diag.record("native_seedling", "channel_ready");
+                    } catch (Throwable t) {
+                        log("channel parse failed " + t);
                     }
-                });
-                installed++;
-            }
+                    return result;
+                }
+            });
+            installed++;
         } catch (Throwable t) {
             log("channel hook unavailable " + t);
         }
@@ -218,70 +220,65 @@ public final class NativeSeedlingClient {
      */
     private static int hookInitialData(ClassLoader appCl, final XposedInterface xp) {
         try {
-            Class<?> builder = Class.forName("pantanal.app.seedling.r", false, appCl);
-            final Field cardViewInfoField = builder.getDeclaredField("a");
-            cardViewInfoField.setAccessible(true);
-            for (Method method : builder.getDeclaredMethods()) {
-                if (!"b".equals(method.getName()) || method.getParameterCount() != 0) {
-                    continue;
-                }
-                method.setAccessible(true);
-                xp.hook(method).intercept(new XposedInterface.Hooker() {
-                    @Override
-                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                        String innerUiData = null;
-                        String pageId = "pages/index";
-                        try {
-                            Object cardInfo = cardViewInfoField.get(chain.getThisObject());
-                            Callback callback = callback(cardInfo);
-                            if (callback != null) {
-                                Method setUiData = cardInfo.getClass()
-                                        .getMethod("setCardUiData", String.class);
-                                Snapshot state = findSnapshot(callback.serviceId, callback.card);
-                                String uiData = state == null ? null : state.uiData;
-                                if (uiData != null && !uiData.isEmpty()) {
-                                    JSONObject root = new JSONObject(uiData);
-                                    JSONObject options = root.optJSONObject("options");
-                                    if (options != null) {
-                                        String configured = options.optString("pageId", "");
-                                        if (!configured.isEmpty()) pageId = configured;
-                                    }
-                                    JSONObject inner = root.optJSONObject("ui_data");
-                                    if (inner != null) {
-                                        innerUiData = inner.toString();
-                                        setUiData.invoke(cardInfo, innerUiData);
-                                    }
-                                    log("initial data attached sid=" + callback.serviceId
-                                            + " page=" + pageId
-                                            + " generation=" + state.generation
-                                            + " source=" + state.source
-                                            + " bytes=" + (innerUiData == null ? 0 : innerUiData.length()));
+            Method method = FluidMethods.resolve(appCl, "initial", "pantanal.app.seedling.r", "b",
+                    Class.forName("com.oplus.seedling.sdk.seedling.SeedlingIntent", false, appCl));
+            final Field cardViewInfoField = FluidMethods.uniqueField(method.getDeclaringClass(),
+                    Class.forName("pantanal.app.bean.CardViewInfo", false, appCl), false);
+            xp.hook(method).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    String innerUiData = null;
+                    String pageId = "pages/index";
+                    try {
+                        Object cardInfo = cardViewInfoField.get(chain.getThisObject());
+                        Callback callback = callback(cardInfo);
+                        if (callback != null) {
+                            Method setUiData = cardInfo.getClass()
+                                    .getMethod("setCardUiData", String.class);
+                            Snapshot state = findSnapshot(callback.serviceId, callback.card);
+                            String uiData = state == null ? null : state.uiData;
+                            if (uiData != null && !uiData.isEmpty()) {
+                                JSONObject root = new JSONObject(uiData);
+                                JSONObject options = root.optJSONObject("options");
+                                if (options != null) {
+                                    String configured = options.optString("pageId", "");
+                                    if (!configured.isEmpty()) pageId = configured;
                                 }
+                                JSONObject inner = root.optJSONObject("ui_data");
+                                if (inner != null) {
+                                    innerUiData = inner.toString();
+                                    setUiData.invoke(cardInfo, innerUiData);
+                                }
+                                log("initial data attached sid=" + callback.serviceId
+                                        + " page=" + pageId
+                                        + " generation=" + state.generation
+                                        + " source=" + state.source
+                                        + " bytes=" + (innerUiData == null ? 0 : innerUiData.length()));
+                            }
+                        }
+                    } catch (Throwable t) {
+                        log("initial data attach failed " + t.getClass().getSimpleName());
+                    }
+                    Object intent = chain.proceed();
+                    if (innerUiData != null && intent != null) {
+                        try {
+                            Object extra = intent.getClass().getMethod("getExtraData")
+                                    .invoke(intent);
+                            if (extra instanceof Map<?, ?>) {
+                                @SuppressWarnings("unchecked")
+                                Map<Object, Object> map = (Map<Object, Object>) extra;
+                                map.put("pageId", pageId);
+                                map.put("systemInitData", "{\"initData\":" + innerUiData + "}");
                             }
                         } catch (Throwable t) {
-                            log("initial data attach failed " + t.getClass().getSimpleName());
+                            log("initial extraData attach failed " + t);
                         }
-                        Object intent = chain.proceed();
-                        if (innerUiData != null && intent != null) {
-                            try {
-                                Object extra = intent.getClass().getMethod("getExtraData")
-                                        .invoke(intent);
-                                if (extra instanceof Map<?, ?>) {
-                                    @SuppressWarnings("unchecked")
-                                    Map<Object, Object> map = (Map<Object, Object>) extra;
-                                    map.put("pageId", pageId);
-                                    map.put("systemInitData", "{\"initData\":" + innerUiData + "}");
-                                }
-                            } catch (Throwable t) {
-                                log("initial extraData attach failed " + t);
-                            }
-                        }
-                        return intent;
                     }
-                });
-                log("SeedCardIntent initial data hooked");
-                return 1;
-            }
+                    return intent;
+                }
+            });
+            log("SeedCardIntent initial data hooked");
+            return 1;
         } catch (Throwable t) {
             log("initial data hook unavailable " + t);
         }
@@ -336,6 +333,11 @@ public final class NativeSeedlingClient {
         Endpoint endpoint;
         String retired = null;
         String targetInstanceId = state.instanceId();
+        int cardId = callbackCardId(callbackId);
+        // 同一卡号重新走 channelReady 代表一张新的活卡，不能继续执行上一轮的超时撤卡。
+        if (slot.business == NavigationBusiness.INSTANCE && cardId >= 0) {
+            NATIVE_CLEANUP.remove(cardId);
+        }
         synchronized (live) {
             Endpoint previous = live.get(callbackId);
             if (previous != null) {
@@ -363,7 +365,6 @@ public final class NativeSeedlingClient {
             queueUnsubscribe(retired);
         }
         log("channel ready " + callbackId);
-        int cardId = callbackCardId(callbackId);
         if (slot.business == NavigationBusiness.INSTANCE && cardId >= 0) {
             synchronized (this) {
                 if (cardId > pendingStaleCleanupCardId) pendingStaleCleanupCardId = cardId;
@@ -386,14 +387,18 @@ public final class NativeSeedlingClient {
     private static boolean watchNotificationReady(ClassLoader cl) {
         if (cl == null) return false;
         try {
-            Class<?> manager = Class.forName("ig0.n", false, cl);
-            Field listener = manager.getDeclaredField("d");
-            listener.setAccessible(true);
-            if (listener.get(null) == null) return false;
-            Object converter = manager.getField("c").get(null);
-            Field implementation = converter.getClass().getDeclaredField("a");
-            implementation.setAccessible(true);
-            return implementation.get(converter) != null;
+            String resolved = Targets.coreDex() == null ? "" : Targets.coreDex().fluidTransceiverClass;
+            Class<?> manager = Class.forName(resolved.isEmpty() ? "ig0.n" : resolved, false, cl);
+            Field listener;
+            try {
+                listener = FluidMethods.uniqueField(manager, Class.forName(
+                        "com.heytap.health.watch.commonnotification.HeytapNotificationListenerService",
+                        false, cl), true);
+            } catch (ReflectiveOperationException missing) {
+                listener = manager.getDeclaredField("d");
+                listener.setAccessible(true);
+            }
+            return listener.get(null) != null && FluidMethods.converterReady(manager);
         } catch (Throwable ignored) {
             // 其他健康版本若混淆名变化，保留原有注入器行为，避免永久卡住清扫。
             return true;
@@ -420,10 +425,10 @@ public final class NativeSeedlingClient {
         int end = currentCardId - 1;
         if (end <= last) return;
         try {
-            Class<?> injector = Class.forName(
-                    "com.heytap.health.watch.notification.impl.fluid.external.a", false, cl);
-            Object instance = injector.getField("INSTANCE").get(null);
-            Method remove = injector.getDeclaredMethod("b", Bundle.class);
+            Object[] target = OHealthCompat.resolveDoRemove(cl);
+            if (target == null) throw new NoSuchMethodException("remove");
+            Object instance = target[0];
+            Method remove = (Method) target[1];
             remove.setAccessible(true);
             int firstRemoved = last + 1;
             for (int id = firstRemoved; id <= end; id++) {
@@ -439,11 +444,75 @@ public final class NativeSeedlingClient {
         }
     }
 
+    /** 本轮仍有活跃 UI 要显示时，取消上一轮还没有发出的超时撤卡。 */
+    private void cancelNativeCleanupForOpenEndpoints() {
+        if (slot.business != NavigationBusiness.INSTANCE) return;
+        for (Endpoint endpoint : endpoints()) {
+            synchronized (endpoint) {
+                if (!endpoint.closed) NATIVE_CLEANUP.remove(callbackCardId(endpoint.callbackId));
+            }
+        }
+    }
+
+    /**
+     * Provider 的到期通知无法保证送达健康进程；丢掉实时通道前把当前卡片记入
+     * 健康侧待撤队列，由独立工作线程按 cardId 直调原生通知移除。
+     */
+    private boolean enqueueNativeCleanupForOpenEndpoints() {
+        boolean queued = false;
+        boolean navigation = slot.business == NavigationBusiness.INSTANCE;
+        for (Endpoint endpoint : endpoints()) {
+            synchronized (endpoint) {
+                queued |= NATIVE_CLEANUP.enqueue(navigation, !endpoint.closed,
+                        callbackCardId(endpoint.callbackId));
+            }
+        }
+        if (queued) log("native cleanup queued");
+        return queued;
+    }
+
+    /** 只在手表在线且原生通知转换器就绪时撤卡；失败保留队列，下一轮继续。 */
+    private static void flushNativeCleanup(boolean online) {
+        if (!online || sAppCl == null || !NATIVE_CLEANUP.hasPending()) return;
+        if (!watchNotificationReady(sAppCl)) return;
+        for (Integer cardId : NATIVE_CLEANUP.snapshot()) {
+            if (removeNativeAmapCard(sAppCl, cardId)) {
+                NATIVE_CLEANUP.remove(cardId);
+                log("native card removed id=" + cardId);
+            }
+        }
+    }
+
+    private static boolean removeNativeAmapCard(ClassLoader cl, int cardId) {
+        try {
+            Object[] target = OHealthCompat.resolveDoRemove(cl);
+            if (target == null) throw new NoSuchMethodException("remove");
+            Object instance = target[0];
+            Method remove = (Method) target[1];
+            remove.setAccessible(true);
+            Bundle bundle = new Bundle();
+            bundle.putString("sbn_package", dev.ohealth.bridge.fluid.AmapRouteSource.AMAP_PACKAGE);
+            bundle.putInt("sbn_id", cardId);
+            remove.invoke(instance, bundle);
+            return true;
+        } catch (Throwable t) {
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastNativeRemovalFailureLog >= 1000L) {
+                lastNativeRemovalFailureLog = now;
+                log("native card remove failed id=" + cardId + " error=" + t.getClass().getSimpleName());
+            }
+            return false;
+        }
+    }
+
     private static int hookReceiveAck(ClassLoader cl, XposedInterface xp) {
         try {
-            Class<?> impl = Class.forName("pantanal.app.seedling.k", false, cl);
-            final Field info = impl.getDeclaredField("c");
-            info.setAccessible(true);
+            Method method = FluidMethods.resolve(cl, "ack", "pantanal.app.seedling.k", "a",
+                    void.class, Class.forName("pantanal.app.bean.PantanalUIData", false, cl), null);
+            Class<?> impl = method.getDeclaringClass();
+            if (method.getParameterTypes()[1] != impl) return 0;
+            final Field info = FluidMethods.uniqueField(impl,
+                    Class.forName("pantanal.app.bean.CardViewInfo", false, cl), false);
             Xp.hookMethod(impl, "onDestroy", new Class<?>[0], new Xp.MethodHook() {
                 @Override protected Object before(XposedInterface.Chain c) {
                     try {
@@ -455,26 +524,22 @@ public final class NativeSeedlingClient {
                     return PROCEED;
                 }
             });
-            for (Method method : impl.getDeclaredMethods()) {
-                if (!"a".equals(method.getName()) || method.getParameterCount() != 2
-                        || method.getParameterTypes()[1] != impl) continue;
-                ackHook = Xp.hookMethod(method, new Xp.MethodHook() {
-                    @Override protected Object after(XposedInterface.Chain chain, Object result) {
-                        try {
-                            Object owner = info.get(chain.getArg(1));
-                            Callback callback = callback(owner);
-                            Object ui = chain.getArg(0);
-                            NativeSeedlingClient client = ownerClient(callback, owner);
-                            if (client != null && ui != null) {
-                                byte[] data = (byte[]) ui.getClass().getMethod("getData").invoke(ui);
-                                if (data != null) client.handleAck(callback.id, owner, data);
-                            }
-                        } catch (Exception ignored) {}
-                        return result;
-                    }
-                });
-                return ackHook ? 1 : 0;
-            }
+            ackHook = Xp.hookMethod(method, new Xp.MethodHook() {
+                @Override protected Object after(XposedInterface.Chain chain, Object result) {
+                    try {
+                        Object owner = info.get(chain.getArg(1));
+                        Callback callback = callback(owner);
+                        Object ui = chain.getArg(0);
+                        NativeSeedlingClient client = ownerClient(callback, owner);
+                        if (client != null && ui != null) {
+                            byte[] data = (byte[]) ui.getClass().getMethod("getData").invoke(ui);
+                            if (data != null) client.handleAck(callback.id, owner, data);
+                        }
+                    } catch (Exception ignored) {}
+                    return result;
+                }
+            });
+            return ackHook ? 1 : 0;
         } catch (Throwable t) {
             log("ack hook unavailable " + t.getClass().getSimpleName());
         }
@@ -545,7 +610,11 @@ public final class NativeSeedlingClient {
         log("channel destroyed " + callbackId);
     }
 
-    /** 每个卡位独立去重和续期，不共享本地镜像、延迟清空或重绑标记。 */
+    /**
+     * 每个卡位独立去重和续期，不共享本地镜像、延迟清空或重绑标记。
+     * 返回 true 表示 Provider 已受理，或已有登记通道能从本地镜像继续投递；
+     * Provider 不可达且没有这种通道（典型为首次建卡）时返回 false，交还调用方重试。
+     */
     public synchronized boolean publish(String uiData, String frameFingerprint, String description) {
         if (!channelHook || uiData == null || uiData.isEmpty() || frameFingerprint == null) return false;
         try {
@@ -560,9 +629,10 @@ public final class NativeSeedlingClient {
             boolean recovering = pendingWrite;
             // 未送达的清空必须先由 pump 完成，不能在 Provider 仍保留旧实例时直接覆盖。
             Snapshot state = pendingClear ? null : writeProvider(json, deadline);
-            if (state == null) {
+            boolean providerAccepted = state != null;
+            if (!providerAccepted) {
                 // Provider 被冻结时先保存到健康进程本地。已有订阅立即用镜像更新；
-                // 首次建卡仍等待 Provider 解冻后写回并触发决策。
+                // 首次建卡没有通道，最终返回 false，交还高德侧的有限重试。
                 long instance = continuing ? slot.localInstance(local.instance, local.uiData, frame, now) : now;
                 state = new Snapshot(slot, json, continuing ? local.generation + 1 : 1L,
                         instance, deadline, LOCAL, null);
@@ -574,11 +644,12 @@ public final class NativeSeedlingClient {
                 if (recovering) umsReconnectNeeded = true;
             }
             remember(state);
+            cancelNativeCleanupForOpenEndpoints();
             lastSave = now;
             fingerprint = frameFingerprint;
             if (!same) log(description + " generation=" + state.generation + " provider=" + !pendingWrite);
             schedule(0);
-            return true;
+            return NativePublishPolicy.accepted(providerAccepted, hasLocalDeliveryChannel(state));
         } catch (Throwable t) {
             log("publish failed " + t.getClass().getSimpleName());
             return false;
@@ -734,6 +805,21 @@ public final class NativeSeedlingClient {
         synchronized (live) {
             return new ArrayList<>(live.values());
         }
+    }
+
+    /**
+     * 本地镜像只有在已有登记且实例匹配的实时通道上才能继续投递。
+     * 首次建卡没有 Endpoint，不能把“已排队”当作已送达；已有卡仍返回 true。
+     */
+    private boolean hasLocalDeliveryChannel(Snapshot state) {
+        for (Endpoint endpoint : endpoints()) {
+            synchronized (endpoint) {
+                if (NativePublishPolicy.localChannelCanDeliver(pendingClear,
+                        endpoint.wasRegistered, endpoint.closed,
+                        endpoint.targetInstanceId, state.instanceId())) return true;
+            }
+        }
+        return false;
     }
 
     private boolean hasOpenEndpoints() {
@@ -918,6 +1004,7 @@ public final class NativeSeedlingClient {
         synchronized (PENDING_ACK) {
             if (!PENDING_ACK.isEmpty()) return true;
         }
+        if (NATIVE_CLEANUP.hasPending()) return true;
         for (NativeSeedlingClient client : CLIENTS.values()) {
             if (client.needsPump()) return true;
         }
@@ -957,6 +1044,7 @@ public final class NativeSeedlingClient {
         // 两个队列只持有全局唯一的令牌。最后一张卡撤销之后也要补报，不依赖某个卡位活跃。
         flushUnsubscribes();
         flushAcks();
+        flushNativeCleanup(online);
         for (NativeSeedlingClient client : CLIENTS.values()) {
             if (!client.needsPump()) continue;
             try {
@@ -970,6 +1058,9 @@ public final class NativeSeedlingClient {
     private void pumpSlot(Context context, boolean online, boolean reconnected) throws Exception {
         long scheduleDelay = Long.MAX_VALUE;
         Snapshot state;
+        boolean providerWasDown = providerDown || pendingWrite;
+        boolean invalidState = false;
+        boolean queuedNativeCleanup = false;
         synchronized (this) {
             if (pendingClear) {
                 Bundle cleared = stateCall("miumsClear");
@@ -995,7 +1086,11 @@ public final class NativeSeedlingClient {
                 }
             }
             state = readState(context);
-            if (state == null || !state.valid()) {
+            invalidState = state == null || !state.valid();
+            if (invalidState) {
+                // Provider 主线程的到期通知不是可靠的生命周期回调；健康进程自己
+                // 在关闭本地通道前把还显示着的卡交给直接移除队列。
+                queuedNativeCleanup = enqueueNativeCleanupForOpenEndpoints();
                 // 清空尚未送达时保留实时通道，等新导航可继续复用同一原生回调。
                 if (!pendingClear) {
                     closeEndpointsForInactiveState();
@@ -1003,15 +1098,22 @@ public final class NativeSeedlingClient {
                     if (local != null) remember(null);
                     fingerprint = null;
                 }
-                return;
+            } else {
+                if (providerWasDown && !providerDown && !pendingWrite) {
+                    umsReconnectNeeded = true;
+                }
+                if (SERVER.equals(state.source) && (local == null
+                        || local.instance != state.instance || local.generation != state.generation
+                        || !state.digest.equals(local.digest)
+                        || local.deadline != state.deadline)) {
+                    // 健康进程重启后也从 Provider 恢复本地热快照，供暂时失联降级使用。
+                    remember(state);
+                }
             }
-            if (SERVER.equals(state.source) && (local == null
-                    || local.instance != state.instance || local.generation != state.generation
-                    || !state.digest.equals(local.digest)
-                    || local.deadline != state.deadline)) {
-                // 健康进程重启后也从 Provider 恢复本地热快照，供暂时失联降级使用。
-                remember(state);
-            }
+        }
+        if (invalidState) {
+            if (queuedNativeCleanup) flushNativeCleanup(online);
+            return;
         }
 
         List<Endpoint> endpoints = endpoints();

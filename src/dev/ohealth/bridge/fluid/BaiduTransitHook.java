@@ -182,9 +182,8 @@ public final class BaiduTransitHook {
             synchronized (BaiduTransitHook.class) {
                 if (sDexKitCache == null) {
                     final Context ctx = resolveContext();
-                    sDexKitCache = ctx != null
-                            ? DexKitResolver.resolveBaiduTargets(ctx)
-                            : Collections.emptyMap();
+                    if (ctx == null) return Collections.emptyMap();
+                    sDexKitCache = DexKitResolver.resolveBaiduTargets(ctx);
                 }
             }
         }
@@ -194,7 +193,7 @@ public final class BaiduTransitHook {
     private static boolean tryInstallHooks(ClassLoader cl, String proc, XposedInterface xp) {
         final Class<?> subTypeClass = findClassOrNull(CLS_SUBSCRIBE_TYPE, cl);
         final Class<?> w0Class = findClassOrNull(CLS_MATERIAL_MANAGER, cl);
-        if (subTypeClass == null && w0Class == null) {
+        if (subTypeClass == null && w0Class == null && dexKitTargets().isEmpty()) {
             return false;
         }
         if (!INSTALLED.compareAndSet(false, true)) {
@@ -239,6 +238,10 @@ public final class BaiduTransitHook {
 
     private static Method resolveMethod(ClassLoader cl, String defaultClass, String defaultMethod,
                                         String dexKitKey, Class<?>... paramTypes) {
+        if (dexKitKey != null) {
+            Method resolved = DexKitResolver.loadMethod(cl, dexKitTargets().get(dexKitKey), paramTypes);
+            if (resolved != null) return resolved;
+        }
         if (defaultClass != null && defaultMethod != null) {
             try {
                 final Class<?> c = Class.forName(defaultClass, false, cl);
@@ -247,9 +250,6 @@ public final class BaiduTransitHook {
                 return m;
             } catch (Throwable ignored) {
             }
-        }
-        if (dexKitKey != null) {
-            return DexKitResolver.loadMethod(cl, dexKitTargets().get(dexKitKey), paramTypes);
         }
         return null;
     }

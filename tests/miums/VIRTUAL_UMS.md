@@ -4,7 +4,7 @@
 
 ### 多业务改造进度（工作区源码，尚未打包）
 
-两端共用 `SeedlingBusinesses` 的静态只读登记表。正式代码仍只登记高德，继续使用单卡、原有实例号和两套内置模板。多业务并发已用合成业务验证，尚未接入 12306，也未实测多卡上表。
+已完成 [施工文档](MULTI_BUSINESS_REFACTOR.md) 的阶段 1～3。两端共用 `SeedlingBusinesses` 的静态只读登记表。当前分支已同步上游原生铁路、航班和百度交通支持；高德导航仍保留原有实例号和两套内置模板，多业务并发已用合成业务验证。
 
 模块进程按服务号和卡位保存 `ServiceState`。每张卡独立续期、撤销、切换模板和恢复状态。到期消息用状态对象作为标记，批量检查到期时只通知一次。旧版状态及覆盖版本在首次读取时迁移，规则见 [订阅协议](UMS_SUBSCRIPTIONS.md)。
 
@@ -21,18 +21,20 @@
 
 ### 已有功能及实机记录
 
+设置页兼容通过独立的 `FluidSettingsHooks` 在健康主进程安装，旧模式和原生 Seedling 模式均可使用应用列表、开关及应用内详情页。只有 `FluidViewModel` 及其内部协程类的 SDK 支持查询返回 false 以跳过 Pantanal Content SDK；原生初始化及数据通道继续沿用原有支持判定。原生模式不会因此安装旧版 `FluidGates` 发送闸门。2.100.27（181）已通过编译、D8 和 JVM 检查并覆盖安装，实机确认流体云应用列表及高德详情页正常打开；本轮未重新实测导航发卡。
+
 模块总开关和「原生 Seedling 引擎」开启后，请在 LSPosed 给主模块勾选高德地图和 OPPO 健康，停用独立 message 探针，保存生效并重启两个应用。原生模式优先于旧流体云路径。高德直连消息依赖 Android 14 及以上的发送者身份校验。仅启用原有多应用开关时沿用旧路径。
 
 | 环节 | 职责与边界 |
 | --- | --- |
 | 高德主进程 | AmapMessageSource 与 AmapSceneSource 接收 JS、WearableService、设备适配器、OPPO 格式化结果和本地驾车引导。只向健康发送白名单字段。没有引入 message 的探针、包名或日志采集。 |
-| 健康 transport | AmapNavigationSession 选择当前导航。首个超级岛候选等待 1.2 秒，主消息停更 15 秒才允许新鲜候选接管，主消息恢复即优先。驾车灯态、车道等增量不能独立开卡。主通道的连续帧先在 100 毫秒窗口内合成为一次投递，结束立即下发。实机日志确认 Provider 写回会遇到 `BR_FROZEN_REPLY` 和 `FAILED BINDER TRANSACTION`。快照采用健康进程本地优先：首次和后续帧先持久化并在已有订阅上继续更新，Provider 解冻后由后台任务写回最新快照，不再用重试超时决定降级。Provider 调用异常按方法和异常类限频记录。结束态保留 1.5 秒，过滤 3 秒内同模式的末帧回放，快速重开可能等到下一次更新。 |
+| 健康 transport | AmapNavigationSession 选择当前导航。首个超级岛候选等待 1.2 秒，主消息停更 15 秒才允许新鲜候选接管，主消息恢复即优先。驾车灯态、车道等增量不能独立开卡。主通道的连续帧先在 100 毫秒窗口内合成为一次投递，结束立即下发。实机日志确认 Provider 写回会遇到 `BR_FROZEN_REPLY` 和 `FAILED BINDER TRANSACTION`。快照采用健康进程本地优先：首次和后续帧先持久化，已有订阅可继续用本地镜像更新，Provider 解冻后由后台任务写回最新快照，不因短暂不可用切回兼容卡。首次建卡没有可投递通道时仍交还高德侧的 3 秒有限重试，持续不可用再进入兼容卡兜底，避免长期没有首卡。Provider 调用异常按方法和异常类限频记录。结束态保留 1.5 秒，过滤 3 秒内同模式的末帧回放，快速重开可能等到下一次更新。 |
 | 模块进程 | VirtualUmsProvider 管理导航决策、实例、快照、过期、UPK 文件与校验，并通过通用 `UmsSubscriptionLedger` 保管权威订阅。相同内容续期不改变代次。未续期的导航最多保留 120 秒，结束快照最多保留 3 秒。仅模块、健康及本机 shell/root 可读取，模板覆盖仅限模块和调试身份。 |
 | 引擎选择 | VirtualUmsBootstrap 提供插件和缺失的 ColorOS 兼容类。步行、骑行和驾驶使用 Standard 页与版本 `1000004`；`mode=103` 的公交地铁按卡片选择 Lite 与版本 `1000010`。D12 模式图标按业务选择，汽车轮廓由模块绘制后放入原始图片资源。 |
 | 订阅与投递 | UMS 账本以 `serviceId + serviceInstanceId + subscriptionId` 登记宿主通道，决定代次、领取尝试、精确确认、退避重试和重连。当前只注册高德导航，但账本不解析导航字段。`NativeSeedlingClient` 只保存实时回调 owner、执行原生投递并回报确认、销毁和重连。Provider 暂时不可达时，健康只对已经登记过的通道使用本地快照做有限降级投递；恢复后重新以 UMS 账本为准。详细协议见 [UMS_SUBSCRIPTIONS.md](UMS_SUBSCRIPTIONS.md)。 |
 | 手表 | NavigationTransport 在公共交通实例期间让服务号 `536879184` 进入健康原生 `NTF_FluidTrafficTravel` 处理器，并在异步转换线程保留 `center:public-transit1` 与站点 `ProcessInfo`，不再降成 `center:compat`。Standard 卡继续按原通用处理器发送。native 模式同时拦截已被 MiUMS 接管的 Amap 原始通知，避免健康旧流程先发一张普通卡。 |
 | 提醒档位 | 健康转换会为 Standard 每次发送写入 `KEY_NOTIFY_LEVEL=1/2`，兼容卡注入器强制写 `1`。NavigationTransport 在最终发送前按业务状态覆写：新导航或新行程首卡为 `1`（弹卡并提醒），后续更新为 `0` 且 `KEY_NOTIFY_FORCE_SHOW=true`（原地静默刷新）。结束或清除会重置状态。 |
-| 失联清理 | 公交地铁在原生模式下每次有效更新都会顺延 90 秒存活期，正常结束立即撤卡。高德后台被杀导致后续更新中断时，到到期时间由健康 transport 主动移除旧卡。 |
+| 失联清理 | 原生导航快照的持续更新有效期上限为 120 秒，正常结束快照最多保留 3 秒。Provider 属于模块进程，可能被杀或暂时无法响应到期通知；健康 transport 在工作线程中发现状态失效或 Provider 不可达、需要关闭本地通道时，先把仍打开的当前卡片记入进程内待撤队列，在手表在线且原生通知转换器就绪后直接用健康自带的移除接口按 cardId 撤卡。失败保留重试；同一卡号重新建立通道或活跃端点受理成功会取消旧待办。该路径仅通过桌面检查，仍待实机验证。 |
 
 Standard 导航页负责高德步行、骑行和驾驶。公交、地铁共用 Lite 的 `public-transit1` 原生组件，展示线路、站点、当前站和步行换乘阶段，不再发送普通 `center:compat` 卡。打车沿用独立兼容卡。独立灯态和车道的专用图形展示尚未验证。未验证其他健康版本的混淆签名。临时覆盖 UPK 使用独立版本号，连续更换请递增 `--version`，恢复时运行 `python tests/miums/push_upk.py --clear`。手表图片资源仍来自内置包或高德转向 PNG。
 
@@ -199,7 +201,7 @@ P2 已在 2.97.6 中通过真机和样本双重复验。Provider 状态持久化
 
 健康 6.11.10 的插件 17.22.8 中，`x5.b0` 是实际承载数据通道回调的包装类。即使 `VirtualUmsBootstrap` 把 `u0()` 改成标准枚举并创建 `t6.g` 标准视图，`parseDataByEngine` 仍会走到 `z5.d.D(String)`，而该方法只支持 Lite 视图。标准视图必须调用 `z5.d.X(String, UTraceContext)`，由内部调用 `t6.g.k0(String, String)`。2.99.2 通过 Hook `z5.d.D(String)` 检测标准字段 `b` 并重定向到 `X()`，解决了业务更新落到 Lite 空分支的问题。
 
-`NativeSeedlingClient` 同时把最新导航快照持久化到健康自身 SharedPreferences。Provider 可访问时沿用 Provider 的 generation；Provider 被系统阻止启动或进程被回收导致 `Unknown authority` 时，改为读取健康进程内的本地快照并继续向同一 `seedling_client_health` 回调注入。该机制保证已建立卡片的后续更新不中断，首次建卡的决策 Cursor 和 UPK 文件仍由虚拟 Provider 提供。
+`NativeSeedlingClient` 同时把最新导航快照持久化到健康自身 SharedPreferences。Provider 可访问时沿用 Provider 的 generation；Provider 被系统阻止启动或进程被回收导致 `Unknown authority` 时，改为读取健康进程内的本地快照并继续向同一 `seedling_client_health` 回调注入。该机制保证已建立卡片的后续更新不中断，首次建卡的决策 Cursor 和 UPK 文件仍由虚拟 Provider 提供；没有已登记通道的首次建卡不会把本地排队当作已送达，仍由高德侧有限重试，持续失败后走兼容卡兜底。
 
 2.99.x 的设备验证范围仍为小米 2509FPN0BC、Android 17、OS 4.0、OPPO 健康 6.11.10_611314d_261125、插件 17.22.8-7c6ea7d5，未安装真实 `com.oplus.pantanal.ums`。已实测标准页首次加载、动态文字与转向图标解析、标准数据更新入口重定向以及 Provider 不可用时的本地快照注入。手机端创建的是 `0,0-0,0` 且无 Flutter Surface 的手表视图，因此 `render_node` 与 `SetRootRect` 的零缩放日志与其他内置标准 UPK 一致，真实手表屏幕的最终视觉仍需在实际手表端确认。
 
