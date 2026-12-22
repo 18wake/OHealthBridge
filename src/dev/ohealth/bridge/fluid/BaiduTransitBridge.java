@@ -62,6 +62,7 @@ final class BaiduTransitBridge {
     private static final long CAR_PUSH_COALESCE_MS = 900L;
     private static final long RIDING_PRIORITY_MS = 20_000L;
     private static final long CAR_TRAFFIC_TTL_MS = 15_000L;
+    private static final long SEEDLING_KEEPALIVE_MS = 10L * 60L * 1000L;
 
     private static final Pattern CLOCK_TIME_PATTERN = Pattern.compile(
             "(?:^|\\D)([01]?\\d|2[0-3]):([0-5]\\d)(?:\\D|$)");
@@ -91,6 +92,7 @@ final class BaiduTransitBridge {
     private static volatile boolean sBusCardInjected = false;
     private static volatile boolean sBusSuspendedByWalk = false;
     private static volatile long sBusLastActiveMs = 0L;
+    private static volatile long sBusLastPushMs = 0L;
     private static volatile long sLastBusAlertMs = 0L;
     private static String sLastBusTitle = "";
     private static String sLastBusBody = "";
@@ -100,6 +102,7 @@ final class BaiduTransitBridge {
     private static String sNavActiveScene = "";
     private static volatile boolean sNavCardInjected = false;
     private static volatile long sNavLastActiveMs = 0L;
+    private static volatile long sNavLastPushMs = 0L;
     private static String sLastWalkTitle = "";
     private static String sLastWalkBody = "";
     private static FluidTemplateSpec sLastWalkSpec = null;
@@ -442,7 +445,7 @@ final class BaiduTransitBridge {
     }
 
     private static boolean isTransitAlertFp(int vibFp) {
-        return vibFp == 8103 || vibFp == 8101 || vibFp == 8200;
+        return vibFp == 8104 || vibFp == 8103 || vibFp == 8101 || vibFp == 8200;
     }
 
     /**
@@ -614,7 +617,9 @@ final class BaiduTransitBridge {
         }
         if (sTransport.postBaiduGuide(sContext, NAV_CARD_ID,
                 sLastWalkTitle, sLastWalkBody, sLastWalkSpec, 0)) {
-            sNavLastActiveMs = System.currentTimeMillis();
+            long now = System.currentTimeMillis();
+            sNavLastActiveMs = now;
+            sNavLastPushMs = now;
             Log.i(TAG, "reasserted walk card priority after bus alert");
         }
     }
@@ -694,6 +699,7 @@ final class BaiduTransitBridge {
         sBusCardInjected = false;
         sBusSuspendedByWalk = false;
         sBusLastActiveMs = 0L;
+        sBusLastPushMs = 0L;
         sLastBusAlertMs = 0L;
         sLastBusTitle = "";
         sLastBusBody = "";
@@ -725,6 +731,7 @@ final class BaiduTransitBridge {
         if (sTransport.postBaiduGuide(sContext, BUS_CARD_ID,
                 sLastBusTitle, sLastBusBody, sLastBusSpec, 0)) {
             sBusCardInjected = true;
+            sBusLastPushMs = System.currentTimeMillis();
             Log.i(TAG, "restored suspended bus card silently");
         }
     }
@@ -739,6 +746,7 @@ final class BaiduTransitBridge {
         sNavCardInjected = false;
         sNavActiveScene = "";
         sNavLastActiveMs = 0L;
+        sNavLastPushMs = 0L;
         sLastWalkTitle = "";
         sLastWalkBody = "";
         sLastWalkSpec = null;
@@ -1307,8 +1315,10 @@ final class BaiduTransitBridge {
         final String mainText = titleSb.toString();
         final String subText = !roadName.isEmpty() ? (roadName + " · 巡航红绿灯") : "巡航红绿灯";
         final String renderSig = "cruise|" + mainText + "|" + subText;
-        if (renderSig.equals(sCruiseSession.lastRenderSig)
-                && BaiduTransitHook.SCENE_CRUISE.equals(sNavActiveScene)) {
+        final boolean sameSig = renderSig.equals(sCruiseSession.lastRenderSig)
+                && BaiduTransitHook.SCENE_CRUISE.equals(sNavActiveScene);
+        final long now = System.currentTimeMillis();
+        if (sameSig && (now - sNavLastPushMs) < SEEDLING_KEEPALIVE_MS) {
             return;
         }
 
@@ -1341,14 +1351,17 @@ final class BaiduTransitBridge {
         spec.defaultC = mainText;
 
         final boolean first = !sNavCardInjected || !BaiduTransitHook.SCENE_CRUISE.equals(sNavActiveScene);
-        final int notifyLevel = (first && !sCruiseSession.vibrated) ? 1 : 0;
+        final int notifyLevel = (!sameSig && first && !sCruiseSession.vibrated) ? 1 : 0;
         if (sTransport.postBaiduGuide(sContext, NAV_CARD_ID,
                 mainText, subText, spec, notifyLevel)) {
             sNavCardInjected = true;
             sNavActiveScene = BaiduTransitHook.SCENE_CRUISE;
             sCruiseSession.lastRenderSig = renderSig;
             sCruiseSession.vibrated = true;
-            Log.i(TAG, "sent cruise");
+            sNavLastPushMs = System.currentTimeMillis();
+            if (!sameSig) {
+                Log.i(TAG, "sent cruise");
+            }
         }
     }
 
@@ -1361,8 +1374,10 @@ final class BaiduTransitBridge {
                                     FluidTemplateSpec spec,
                                     int angle, int meters, boolean offRoute,
                                     String renderSig) {
-        if (renderSig.equals(sNavSession.lastRenderSig)
-                && sNavCardInjected && scene.equals(sNavActiveScene)) {
+        final boolean sameSig = renderSig.equals(sNavSession.lastRenderSig)
+                && sNavCardInjected && scene.equals(sNavActiveScene);
+        final long now = System.currentTimeMillis();
+        if (sameSig && (now - sNavLastPushMs) < SEEDLING_KEEPALIVE_MS) {
             return;
         }
         final boolean first = !sNavCardInjected || !scene.equals(sNavActiveScene);
@@ -1371,13 +1386,18 @@ final class BaiduTransitBridge {
             sLastWalkBody = body;
             sLastWalkSpec = spec;
             final boolean alertActive = sLastBusAlertMs > 0L
-                    && (System.currentTimeMillis() - sLastBusAlertMs) < BUS_ALERT_DISPLAY_MS;
+                    && (now - sLastBusAlertMs) < BUS_ALERT_DISPLAY_MS;
             if (sBusCardInjected && (first || !alertActive)) {
                 suspendBusCardForWalk();
             }
         }
-        final int bucket = FluidTemplateRouter.navDistanceBucket(meters);
-        final boolean shouldVibrate = evaluateNavVibration(first, angle, meters, bucket, offRoute);
+        final boolean shouldVibrate;
+        if (sameSig) {
+            shouldVibrate = false;
+        } else {
+            final int bucket = FluidTemplateRouter.navDistanceBucket(meters);
+            shouldVibrate = evaluateNavVibration(first, angle, meters, bucket, offRoute);
+        }
         final int notifyLevel = shouldVibrate ? 1 : 0;
 
         if (sTransport.postBaiduGuide(sContext, NAV_CARD_ID,
@@ -1385,8 +1405,11 @@ final class BaiduTransitBridge {
             sNavCardInjected = true;
             sNavActiveScene = scene;
             sNavSession.lastRenderSig = renderSig;
+            sNavLastPushMs = System.currentTimeMillis();
             cancelDeliveryRetry();
-            Log.i(TAG, "sent scene=" + spec.sceneName + " vibrate=" + shouldVibrate);
+            if (!sameSig) {
+                Log.i(TAG, "sent scene=" + spec.sceneName + " vibrate=" + shouldVibrate);
+            }
         } else {
             scheduleDeliveryRetry();
         }
@@ -1733,6 +1756,13 @@ final class BaiduTransitBridge {
                     session.rtRemainSec = -1;
                     session.rtRemainStations = -1;
                     session.rtArrivalStatus = 0;
+                } else if (isArrivedVehicleText(rtTextOnly)) {
+                    session.rtArrivalStatus = 2;
+                    session.rtRemainStations = 0;
+                    session.rtRemainSec = 0;
+                } else if (isArrivingSoonText(rtTextOnly)) {
+                    session.rtArrivalStatus = 1;
+                    session.rtRemainStations = 0;
                 } else {
                     final int parsedStops = parseRemainStopsFromText(rtTextOnly);
                     if (parsedStops >= 0) {
@@ -1741,9 +1771,6 @@ final class BaiduTransitBridge {
                     final int parsedSec = parseDurationSeconds(rtTextOnly);
                     if (parsedSec > 0) {
                         session.rtRemainSec = parsedSec;
-                    }
-                    if (isArrivingSoonText(rtTextOnly)) {
-                        session.rtArrivalStatus = 1;
                     }
                     if (session.rtRemainStations >= 2 || session.rtRemainSec > 90) {
                         session.rtArrivalStatus = 0;
@@ -1771,27 +1798,14 @@ final class BaiduTransitBridge {
                 item.optString("stationName", ""));
         final int stepIdx = item.optInt("step_index", -1);
         session.rtStepIndex = stepIdx >= 0 ? stepIdx : targetStepIdx;
-        if (hasVehicle && item.has("remain_station_num")) {
-            final int rawStops = item.optInt("remain_station_num", -1);
-            session.rtRemainStations = rawStops >= 0 ? (isOem ? (rawStops + 1) : rawStops) : -1;
-        }
         session.rtEtwText = firstNonEmpty(
                 item.optString("etw_text", ""),
                 item.optString("etwText", ""));
         final String remTimeRaw = item.optString("remain_time", "").trim();
-        if (hasVehicle && !isHeadwayOrStatusText(remTimeRaw)) {
-            int rtSec = parseDurationSeconds(item.opt("remain_time"));
-            if (rtSec <= 0 && !isHeadwayOrStatusText(session.rtEtwText)) {
-                rtSec = item.optInt("etw_time", -1);
-            }
-            if (rtSec > 0) {
-                session.rtRemainSec = rtSec;
-            }
-        }
         session.rtArriveClock = extractClockTime(firstNonEmpty(
                 item.optString("arrive_time", ""),
                 item.optString("arriveTime", "")));
-        session.rtArrivalStatus = item.optInt("arrival_status", 0);
+        final int rawArrivalStatus = item.optInt("arrival_status", 0);
         session.rtArriveSchedule = item.optString("arrive_schedule", "").trim();
         session.rtHeadway = item.optString("headway", "").trim();
         session.rtRealtimeText = firstNonEmpty(
@@ -1804,25 +1818,54 @@ final class BaiduTransitBridge {
             session.rtRemainStations = -1;
             session.rtArrivalStatus = 0;
         } else {
+            final boolean textArrived = isArrivedVehicleText(remTimeRaw)
+                    || isArrivedVehicleText(session.rtRealtimeText)
+                    || isArrivedVehicleText(session.rtEtwText);
+            final boolean textArrivingSoon = !textArrived && (isArrivingSoonText(remTimeRaw)
+                    || isArrivingSoonText(session.rtRealtimeText)
+                    || isArrivingSoonText(session.rtEtwText));
+            if (rawArrivalStatus == 2 || textArrived) {
+                session.rtArrivalStatus = 2;
+            } else if (rawArrivalStatus == 1 || textArrivingSoon) {
+                session.rtArrivalStatus = 1;
+            } else {
+                session.rtArrivalStatus = 0;
+            }
+            if (hasVehicle && !isHeadwayOrStatusText(remTimeRaw)) {
+                int rtSec = parseDurationSeconds(item.opt("remain_time"));
+                if (rtSec <= 0 && !isHeadwayOrStatusText(session.rtEtwText)) {
+                    rtSec = item.optInt("etw_time", -1);
+                }
+                if (rtSec > 0) {
+                    session.rtRemainSec = rtSec;
+                }
+            }
             if (hasVehicle && session.rtRemainSec <= 0 && !session.rtRealtimeText.isEmpty()) {
                 final int parsedSec = parseDurationSeconds(session.rtRealtimeText);
                 if (parsedSec > 0) {
                     session.rtRemainSec = parsedSec;
                 }
             }
-            if (hasVehicle && session.rtRemainStations < 0) {
-                final int parsedStops = parseRemainStopsFromText(
-                        !session.rtRealtimeText.isEmpty() ? session.rtRealtimeText : session.rtEtwText);
-                if (parsedStops >= 0) {
-                    session.rtRemainStations = parsedStops;
+            if (session.rtArrivalStatus >= 1) {
+                session.rtRemainStations = 0;
+                if (session.rtArrivalStatus == 2) {
+                    session.rtRemainSec = 0;
                 }
-            }
-            if (session.rtArrivalStatus != 1 && (isArrivingSoonText(remTimeRaw)
-                    || isArrivingSoonText(session.rtRealtimeText))) {
-                session.rtArrivalStatus = 1;
-            }
-            if (session.rtRemainStations >= 2 || session.rtRemainSec > 90) {
-                session.rtArrivalStatus = 0;
+            } else {
+                if (hasVehicle && item.has("remain_station_num")) {
+                    final int rawStops = item.optInt("remain_station_num", -1);
+                    session.rtRemainStations = rawStops >= 0 ? (isOem ? (rawStops + 1) : rawStops) : -1;
+                }
+                if (hasVehicle && session.rtRemainStations < 0) {
+                    final int parsedStops = parseRemainStopsFromText(
+                            !session.rtRealtimeText.isEmpty() ? session.rtRealtimeText : session.rtEtwText);
+                    if (parsedStops >= 0) {
+                        session.rtRemainStations = parsedStops;
+                    }
+                }
+                if (session.rtRemainStations >= 2 || session.rtRemainSec > 90) {
+                    session.rtArrivalStatus = 0;
+                }
             }
         }
         if (session.rtArriveClock.isEmpty() && !session.rtRealtimeText.isEmpty()) {
@@ -1837,6 +1880,18 @@ final class BaiduTransitBridge {
                 + " rtText=" + session.rtRealtimeText);
     }
 
+    private static boolean isArrivedVehicleText(String text) {
+        if (text == null) {
+            return false;
+        }
+        final String t = text.trim();
+        if (t.isEmpty()) {
+            return false;
+        }
+        return t.contains("已到站") || t.contains("已进站") || t.contains("已到达")
+                || "到站".equals(t) || "进站".equals(t);
+    }
+
     private static boolean isArrivingSoonText(String text) {
         if (text == null) {
             return false;
@@ -1845,9 +1900,9 @@ final class BaiduTransitBridge {
         if (t.isEmpty()) {
             return false;
         }
-        return t.contains("即将到站") || t.contains("即将进站") || t.contains("即将到达")
-                || "即将".equals(t) || "已到站".equals(t) || "已进站".equals(t)
-                || "到站".equals(t) || "进站".equals(t)
+        return isArrivedVehicleText(t)
+                || t.contains("即将到站") || t.contains("即将进站") || t.contains("即将到达")
+                || "即将".equals(t)
                 || "0分钟".equals(t) || "0分".equals(t)
                 || t.contains("小于1分钟") || t.contains("不足1分钟");
     }
@@ -1911,15 +1966,29 @@ final class BaiduTransitBridge {
                 score = stepMatch ? 1000 : 500;
             }
             if (cand.optBoolean("has_vehicle", false)) score += 200;
-            int stops = cand.optInt("remain_station_num", -1);
+            final int candArrivalStatus = cand.optInt("arrival_status", 0);
+            final String candRemTime = cand.optString("remain_time", "").trim();
             final String candRtText = firstNonEmpty(
                     cand.optString("realtimeText", ""),
                     cand.optString("etw_text", ""));
-            if (stops < 0 && !candRtText.isEmpty()) {
+            final boolean candArrived = candArrivalStatus == 2
+                    || isArrivedVehicleText(candRtText)
+                    || isArrivedVehicleText(candRemTime);
+            final boolean candArrivingSoon = !candArrived && (candArrivalStatus == 1
+                    || isArrivingSoonText(candRtText)
+                    || isArrivingSoonText(candRemTime));
+            int stops = cand.optInt("remain_station_num", -1);
+            if (candArrived) {
+                stops = 0;
+                score += 150;
+            } else if (candArrivingSoon) {
+                stops = 0;
+                score += 120;
+            } else if (stops < 0 && !candRtText.isEmpty()) {
                 stops = parseRemainStopsFromText(candRtText);
             }
             if (stops >= 0) score += 100 - Math.min(99, stops);
-            if (!cand.optString("remain_time", "").trim().isEmpty() || !candRtText.isEmpty()) score += 50;
+            if (!candRemTime.isEmpty() || !candRtText.isEmpty()) score += 50;
             if (score > bestScore) {
                 bestScore = score;
                 bestMatched = cand;
@@ -2541,7 +2610,9 @@ final class BaiduTransitBridge {
             String rtTime = "";
             if (isRealtimeMatchingNextStep(s, nextStep)) {
                 final boolean rtSubway = nextStep.isSubway || s.rtIsSubway;
-                if (s.rtArrivalStatus == 1 || (!rtSubway && s.rtRemainStations == 0)) {
+                if (s.rtArrivalStatus == 2) {
+                    rtStops = "车已到站";
+                } else if (s.rtArrivalStatus == 1 || (!rtSubway && s.rtRemainStations == 0)) {
                     rtStops = rtSubway ? "即将到站" : "即将进站";
                 } else if (!rtSubway && s.rtRemainStations > 0) {
                     rtStops = "剩" + s.rtRemainStations + "站";
@@ -2587,16 +2658,21 @@ final class BaiduTransitBridge {
                 spec.indicatorRightColor = isTransferWalk ? 0xFFFFD166 : 0xFF66E0A3;
             }
         }
+        final boolean nextArrived = nextStep != null
+                && s.rtArrivalStatus == 2
+                && isRealtimeMatchingNextStep(s, nextStep);
         final boolean nextArrivingSoon = nextStep != null
+                && !nextArrived
                 && (s.rtArrivalStatus == 1 || (!nextStep.isSubway && s.rtRemainStations == 0))
                 && isRealtimeMatchingNextStep(s, nextStep);
         final boolean nextOneStop = nextStep != null
                 && s.rtRemainStations == 1
                 && isRealtimeMatchingNextStep(s, nextStep);
         final int vibFp = (s.isFinalStep && s.isEndPoint && !isTransferArrival) ? 8200
+                : (nextArrived ? 8104
                 : (nextArrivingSoon ? 8103
                 : (nextOneStop ? 8101
-                : (isTransferWalk ? (8300 + Math.max(0, s.stepIndex)) : 8100)));
+                : (isTransferWalk ? (8300 + Math.max(0, s.stepIndex)) : 8100))));
         injectBusIfChanged(cl, s, line1, line2, spec, vibFp);
     }
 
@@ -2610,7 +2686,9 @@ final class BaiduTransitBridge {
         final int lineColor = isSubway ? 0xFF18C964 : 0xFF009DFF;
         final String routeLabel = !s.rtLineName.isEmpty() ? s.rtLineName : (isSubway ? "实时地铁" : "实时公交");
         final String etaLabel;
-        if (s.rtArrivalStatus == 1 || (!isSubway && s.rtRemainStations == 0)) {
+        if (s.rtArrivalStatus == 2) {
+            etaLabel = "车已到站";
+        } else if (s.rtArrivalStatus == 1 || (!isSubway && s.rtRemainStations == 0)) {
             etaLabel = isSubway ? "即将到站" : "即将进站";
         } else if (!isSubway && s.rtRemainStations > 0) {
             final int mins = s.rtRemainSec > 0 ? Math.max(1, (s.rtRemainSec + 30) / 60) : -1;
@@ -2650,8 +2728,10 @@ final class BaiduTransitBridge {
         final String rtCompactEta = !rtArrivalClock.isEmpty()
                 ? rtArrivalClock
                 : compactEtaLabel(s.rtEtwText);
-        final String rtStopsLabel = s.rtRemainStations == 0 ? "即将进站"
-                : (s.rtRemainStations > 0 ? ("剩" + s.rtRemainStations + "站") : "");
+        final String rtStopsLabel = s.rtArrivalStatus == 2 ? "已到站"
+                : (s.rtArrivalStatus == 1 ? (isSubway ? "即将到站" : "即将进站")
+                : (s.rtRemainStations == 0 ? (isSubway ? "即将到站" : "即将进站")
+                : (s.rtRemainStations > 0 ? ("剩" + s.rtRemainStations + "站") : "")));
         if (!rtStopsLabel.isEmpty()) {
             spec.indicatorText = rtStopsLabel;
             spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
@@ -2678,8 +2758,9 @@ final class BaiduTransitBridge {
         spec.legacyC1 = dirText;
         spec.defaultC = spec.legacyB1;
 
-        final int rtVibFp = (s.rtArrivalStatus == 1 || s.rtRemainStations == 0) ? 8103
-                : transitVibFp(s.rtRemainStations);
+        final int rtVibFp = s.rtArrivalStatus == 2 ? 8104
+                : ((s.rtArrivalStatus == 1 || s.rtRemainStations == 0) ? 8103
+                : transitVibFp(s.rtRemainStations));
         injectBusIfChanged(cl, s, spec.legacyB1, dirText, spec, rtVibFp);
     }
 
@@ -2715,9 +2796,11 @@ final class BaiduTransitBridge {
             if (alertTriggered) {
                 cancelReassertWalk();
                 if (sTransport.postBaiduGuide(sContext, BUS_CARD_ID, title, body, spec, 1)) {
+                    long alertNow = System.currentTimeMillis();
                     sBusCardInjected = true;
                     sBusSuspendedByWalk = false;
-                    sLastBusAlertMs = System.currentTimeMillis();
+                    sLastBusAlertMs = alertNow;
+                    sBusLastPushMs = alertNow;
                     s.lastVibFp = vibFp;
                     s.lastRenderSig = renderSig;
                     cancelDeliveryRetry();
@@ -2728,8 +2811,9 @@ final class BaiduTransitBridge {
                 }
                 return;
             }
+            final long busNow = System.currentTimeMillis();
             final boolean alertWindow = sLastBusAlertMs > 0L
-                    && (System.currentTimeMillis() - sLastBusAlertMs) < BUS_ALERT_DISPLAY_MS;
+                    && (busNow - sLastBusAlertMs) < BUS_ALERT_DISPLAY_MS;
             if (sBusSuspendedByWalk || !alertWindow) {
                 if (sBusCardInjected) {
                     suspendBusCardForWalk();
@@ -2738,35 +2822,43 @@ final class BaiduTransitBridge {
                 s.lastRenderSig = renderSig;
                 return;
             }
-            if (renderSig.equals(s.lastRenderSig) && sBusCardInjected) {
+            final boolean sameSilent = renderSig.equals(s.lastRenderSig) && sBusCardInjected;
+            if (sameSilent && (busNow - sBusLastPushMs) < SEEDLING_KEEPALIVE_MS) {
                 return;
             }
             if (sTransport.postBaiduGuide(sContext, BUS_CARD_ID, title, body, spec, 0)) {
                 sBusCardInjected = true;
                 s.lastVibFp = vibFp;
                 s.lastRenderSig = renderSig;
+                sBusLastPushMs = System.currentTimeMillis();
                 cancelDeliveryRetry();
-                Log.i(TAG, "sent bus silent during walk scene=" + spec.sceneName);
+                if (!sameSilent) {
+                    Log.i(TAG, "sent bus silent during walk scene=" + spec.sceneName);
+                }
             } else {
                 scheduleDeliveryRetry();
             }
             return;
         }
 
-        if (renderSig.equals(s.lastRenderSig) && sBusCardInjected) {
+        final boolean sameBus = renderSig.equals(s.lastRenderSig) && sBusCardInjected;
+        if (sameBus && (System.currentTimeMillis() - sBusLastPushMs) < SEEDLING_KEEPALIVE_MS) {
             return;
         }
         final boolean first = !sBusCardInjected;
         final boolean vibChanged = !first && vibFp != s.lastVibFp && vibFp != 8100;
-        final int notifyLevel = (first || vibChanged) ? 1 : 0;
+        final int notifyLevel = (!sameBus && (first || vibChanged)) ? 1 : 0;
 
         if (sTransport.postBaiduGuide(sContext, BUS_CARD_ID,
                 title, body, spec, notifyLevel)) {
             sBusCardInjected = true;
             s.lastVibFp = vibFp;
             s.lastRenderSig = renderSig;
+            sBusLastPushMs = System.currentTimeMillis();
             cancelDeliveryRetry();
-            Log.i(TAG, "sent bus scene=" + spec.sceneName + " vibrate=" + (notifyLevel == 1));
+            if (!sameBus) {
+                Log.i(TAG, "sent bus scene=" + spec.sceneName + " vibrate=" + (notifyLevel == 1));
+            }
         } else {
             scheduleDeliveryRetry();
         }
@@ -3318,7 +3410,7 @@ final class BaiduTransitBridge {
         return (nextIdx >= 0 && s.rtStepIndex == nextIdx)
                 || (s.stepIndex >= 0 && nextStep == s.currentStep() && s.rtStepIndex == s.stepIndex)
                 || sameLineName(s.rtLineName, nextStep.lineName)
-                || (s.rtLineName.isEmpty() && (s.rtArrivalStatus == 1
+                || (s.rtLineName.isEmpty() && (s.rtArrivalStatus >= 1
                 || s.rtRemainStations >= 0 || s.rtRemainSec > 0
                 || !s.rtRealtimeText.isEmpty() || !s.rtEtwText.isEmpty()));
     }
@@ -3356,6 +3448,9 @@ final class BaiduTransitBridge {
             return "";
         }
         final boolean isSubway = nextStep.isSubway || s.rtIsSubway;
+        if (s.rtArrivalStatus == 2) {
+            return "车已到站";
+        }
         if (s.rtArrivalStatus == 1 || (!isSubway && s.rtRemainStations == 0)) {
             return isSubway ? "即将到站" : "即将进站";
         }
