@@ -8,6 +8,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import dev.ohealth.bridge.CoreDexResolver;
 import dev.ohealth.bridge.Targets;
+import dev.ohealth.bridge.fluid.FluidMethods;
 import dev.ohealth.bridge.Xp;
 import io.github.libxposed.api.XposedInterface;
 
@@ -35,14 +36,38 @@ public final class NavigationTransport {
         else EXTRA_MODIFIERS.remove(serviceId);
     }
 
+    // 健康 6.13.2 中 u 已变为管道类，必须按完整方法签名验证候选。
+    private static Method resolveSend(ClassLoader cl) throws ReflectiveOperationException {
+        CoreDexResolver.Targets dex = Targets.coreDex();
+        if (dex != null && !dex.fluidSendClass.isEmpty()) {
+            try {
+                for (Method m : Class.forName(dex.fluidSendClass, false, cl).getDeclaredMethods()) {
+                    Class<?>[] p = m.getParameterTypes();
+                    if (m.getName().equals(dex.fluidSendMethod) && m.getReturnType() == boolean.class
+                            && p.length == 5 && p[0].getName().equals("pantanal.app.bean.CardViewInfo")
+                            && p[1].getName().equals("com.oplus.seedling.sdk.seedling.SeedlingUIData")
+                            && p[2] == boolean.class && p[3] == Integer.class) return m;
+                }
+            } catch (ClassNotFoundException | LinkageError ignored) {}
+        }
+        Class<?>[] args = {
+                Class.forName("pantanal.app.bean.CardViewInfo", false, cl),
+                Class.forName("com.oplus.seedling.sdk.seedling.SeedlingUIData", false, cl),
+                boolean.class, Integer.class, Class.forName(NOTIFICATION + "impl.fluid.n", false, cl)
+        };
+        for (String suffix : new String[]{"u", "t"}) {
+            try {
+                Method send = Class.forName(NOTIFICATION + "impl.fluid." + suffix, false, cl)
+                        .getDeclaredMethod("d", args);
+                if (send.getReturnType() == boolean.class) return send;
+            } catch (ClassNotFoundException | NoSuchMethodException ignored) {}
+        }
+        throw new NoSuchMethodException("fluid send");
+    }
+
     static void install(ClassLoader cl, XposedInterface xp) {
         try {
-            Class<?> manager = Class.forName(NOTIFICATION + "impl.fluid.u", false, cl);
-            Method send = manager.getDeclaredMethod("d",
-                    Class.forName("pantanal.app.bean.CardViewInfo", false, cl),
-                    Class.forName("com.oplus.seedling.sdk.seedling.SeedlingUIData", false, cl),
-                    boolean.class, Integer.class, Class.forName(NOTIFICATION + "impl.fluid.n", false, cl));
-            if (send.getReturnType() != boolean.class) return;
+            Method send = resolveSend(cl);
             CoreDexResolver.Targets dex = Targets.coreDex();
             boolean resolved = dex != null && !dex.fluidCompatClass.isEmpty() && !dex.fluidCompatMethod.isEmpty();
             Method compat = Class.forName(resolved ? dex.fluidCompatClass : "zs.f1", false, cl)
@@ -91,7 +116,7 @@ public final class NavigationTransport {
                             ? Boolean.FALSE : c.proceed();
                 }
             });
-            Xp.log(TAG, "navigation progress hook ready");
+            Xp.log(TAG, "navigation progress hook ready " + send.getDeclaringClass().getName());
             hookOutput(cl, xp);
             hookLegacyInjector(cl, xp);
             hookTrafficClassifier(cl, xp);
@@ -180,8 +205,22 @@ public final class NavigationTransport {
 
     private static void hookOutput(ClassLoader cl, XposedInterface xp) {
         try {
-            Method output = Class.forName(NOTIFICATION + "d0", false, cl).getDeclaredMethod("f",
-                    Class.forName(NOTIFICATION + "HealthNotificationBean", false, cl), Bundle.class);
+            CoreDexResolver.Targets dex = Targets.coreDex();
+            Class<?> bean = Class.forName(NOTIFICATION + "HealthNotificationBean", false, cl);
+            Method output = null;
+            for (String name : new String[]{dex == null ? "" : dex.fluidTransceiverClass, NOTIFICATION + "d0"}) {
+                if (name.isEmpty()) continue;
+                try {
+                    Class<?> owner = Class.forName(name, false, cl);
+                    try {
+                        output = owner.getDeclaredMethod("onNotificationFluid", bean, Bundle.class);
+                    } catch (NoSuchMethodException legacy) {
+                        output = owner.getDeclaredMethod("f", bean, Bundle.class);
+                    }
+                    break;
+                } catch (ClassNotFoundException | NoSuchMethodException ignored) {}
+            }
+            if (output == null) throw new NoSuchMethodException("notification fluid");
             xp.hook(output).intercept(new XposedInterface.Hooker() {
                 @Override public Object intercept(XposedInterface.Chain c) throws Throwable {
                     String extraSid = EXTRA_SERVICE_ID.get();
@@ -245,7 +284,10 @@ public final class NavigationTransport {
                     return c.proceed();
                 }
             });
-        } catch (Throwable ignored) {}
+            Xp.log(TAG, "navigation output hook ready " + output.getName());
+        } catch (Throwable e) {
+            Xp.log(TAG, "navigation output hook unavailable " + e.getClass().getSimpleName());
+        }
     }
 
     /**
@@ -254,8 +296,8 @@ public final class NavigationTransport {
      */
     private static void hookTrafficClassifier(ClassLoader cl, XposedInterface xp) {
         try {
-            Class<?> types = Class.forName(NOTIFICATION + "impl.fluid.j", false, cl);
-            Method classify = types.getDeclaredMethod("h", String.class, String.class);
+            Method classify = FluidMethods.resolve(cl, "traffic", NOTIFICATION + "impl.fluid.j",
+                    "h", boolean.class, String.class, String.class);
             if (classify.getReturnType() != boolean.class) return;
             xp.hook(classify).intercept(new XposedInterface.Hooker() {
                 @Override public Object intercept(XposedInterface.Chain c) throws Throwable {
@@ -284,16 +326,7 @@ public final class NavigationTransport {
     /** 转换器异步执行，沿用创建线程的 ThreadLocal 会在另一个线程丢掉原生类型。 */
     private static void hookConverterTransitFields(ClassLoader cl, XposedInterface xp) {
         try {
-            Class<?> converter = Class.forName("jg0.f", false, cl);
-            Method convert = null;
-            for (Method method : converter.getDeclaredMethods()) {
-                Class<?>[] parameters = method.getParameterTypes();
-                if (parameters.length == 3 && parameters[1] == Bundle.class
-                        && method.getReturnType().getName().endsWith(".MessageEvent")) {
-                    convert = method;
-                    break;
-                }
-            }
+            Method convert = dev.ohealth.bridge.fluid.OHealthCompat.resolveConvertFluidNew(cl);
             if (convert == null) throw new NoSuchMethodException("converter fields");
             convert.setAccessible(true);
             xp.hook(convert).intercept(new XposedInterface.Hooker() {
@@ -335,19 +368,10 @@ public final class NavigationTransport {
 
     /** 兼容卡注入器会把档位强制改成1；在进入最终发送前恢复业务给出的首帧/静默档位。 */
     private static void hookLegacyInjector(ClassLoader cl, XposedInterface xp) {
-        for (String name : new String[]{NOTIFICATION + "impl.fluid.external.a",
-                NOTIFICATION + "impl.fluid.external.ExternalFluidCloudInjector"}) {
-            try {
-                Class<?> type = Class.forName(name, false, cl);
-                Method inject = null;
-                for (Method method : type.getDeclaredMethods()) {
-                    if (method.getParameterCount() == 1 && method.getParameterTypes()[0] == Bundle.class
-                            && ("a".equals(method.getName()) || "doInject".equals(method.getName()))) {
-                        inject = method;
-                        break;
-                    }
-                }
-                if (inject == null) continue;
+        try {
+                Object[] target = dev.ohealth.bridge.fluid.OHealthCompat.resolveDoInject(cl);
+                if (target == null) throw new NoSuchMethodException("inject");
+                Method inject = (Method) target[1];
                 xp.hook(inject).intercept(new XposedInterface.Hooker() {
                     @Override public Object intercept(XposedInterface.Chain c) throws Throwable {
                         Object arg = c.getArg(0);
@@ -364,10 +388,9 @@ public final class NavigationTransport {
                         }
                     }
                 });
-                Xp.log(TAG, "feedback legacy hook=" + name);
+                Xp.log(TAG, "feedback legacy hook=" + inject.getDeclaringClass().getName());
                 return;
-            } catch (Throwable ignored) {}
-        }
+        } catch (Throwable ignored) {}
         Xp.log(TAG, "feedback legacy hook unavailable");
     }
 

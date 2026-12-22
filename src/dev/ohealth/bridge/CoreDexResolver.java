@@ -32,7 +32,7 @@ import io.github.libxposed.api.XposedModule;
 public final class CoreDexResolver {
 
     private static final String TAG = "OHealthBridge.DexKit";
-    private static final String SCHEMA_VERSION = "6";
+    private static final String SCHEMA_VERSION = "10";
     private static final String CACHE_FILE_NAME = "ohealth_bridge_core_dexkit.properties";
 
     private static final String DND_PROTO_CLS = "com.heytap.health.protocol.dnd.DNDProto$DoNotDisturb";
@@ -79,7 +79,10 @@ public final class CoreDexResolver {
         public String fluidSecondSupportMethod = "";
         public String fluidDeviceSupportClass = "";
         public String fluidDeviceSupportMethod = "";
+        public final java.util.Properties fluidHooks = new java.util.Properties();
+        public String fluidSendClass = "";
         public String fluidConvertClass = "";
+        public String fluidSendMethod = "";
         public String fluidConvertMethod = "";
         public String fluidCompatClass = "";
         public String fluidCompatMethod = "";
@@ -113,6 +116,14 @@ public final class CoreDexResolver {
         String apkStamp = apkFile.lastModified() + ":" + apkFile.length();
         File cacheFile = getCacheFile(appInfo);
 
+        // 内置插件与健康 APK 独立升级，二者都参与缓存失效。
+        if (module != null && module.getModuleApplicationInfo() != null) {
+            String path = module.getModuleApplicationInfo().sourceDir;
+            if (path != null) {
+                File moduleApk = new File(path);
+                apkStamp += ":" + moduleApk.lastModified() + ":" + moduleApk.length();
+            }
+        }
         Targets cached = readCache(cacheFile, apkStamp);
         if (cached != null) {
             Xp.log(TAG, "CoreDexKit cache hit stamp=" + apkStamp
@@ -491,6 +502,24 @@ public final class CoreDexResolver {
                 t.fluidTransceiverClass = transList.get(0).getName();
             }
 
+            scanFluidHooks(bridge, t);
+            scanPlugin(module, t);
+            // 末位回调类型也会被混淆，依赖稳定的前四个参数和返回值。
+            try {
+                MethodData send = bridge.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                        .returnType(boolean.class)
+                        .addParamType("pantanal.app.bean.CardViewInfo")
+                        .addParamType("com.oplus.seedling.sdk.seedling.SeedlingUIData")
+                        .addParamType(boolean.class).addParamType(Integer.class)
+                        .addParamType(ClassMatcher.create()))).singleOrNull();
+                if (send != null) {
+                    t.fluidSendClass = send.getClassName();
+                    t.fluidSendMethod = send.getMethodName();
+                }
+            } catch (RuntimeException ignored) {
+                // 不影响其余功能解析，发送入口仍可走已知版本。
+            }
+
             // 8. 流体云设置页 UI 数据类（FluidUiData / ui.a0 与 FluidInstalledItem / ui.w）
             ClassDataList itemClsList = bridge.findClass(FindClass.create()
                     .searchPackages("com.heytap.health.watch.notification.impl.ui")
@@ -626,6 +655,104 @@ public final class CoreDexResolver {
         return t;
     }
 
+    /** 内置 Lite、Standard 共享同一 SDK。只在版本缓存未命中时解析其嵌套 DEX。 */
+    private static void scanPlugin(XposedModule module, Targets t) {
+        if (module == null) return;
+        try (java.util.zip.ZipFile apk = new java.util.zip.ZipFile(module.getModuleApplicationInfo().sourceDir);
+             java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(apk.getInputStream(
+                     apk.getEntry("assets/seedlingsdk_plugin/standard/SeedlingSdk.apk")))) {
+            List<byte[]> dex = new ArrayList<>();
+            java.util.zip.ZipEntry entry;
+            byte[] buffer = new byte[32768];
+            while ((entry = zip.getNextEntry()) != null) {
+                if (!entry.getName().matches("classes[0-9]*[.]dex")) continue;
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                int count;
+                while ((count = zip.read(buffer)) != -1) out.write(buffer, 0, count);
+                dex.add(out.toByteArray());
+            }
+            if (dex.isEmpty()) return;
+            try (DexKitBridge sdk = DexKitBridge.create(dex.toArray(new byte[0][]))) {
+                fluidHook(sdk, t, "systemConfig", MethodMatcher.create()
+                        .paramTypes(android.content.Context.class).returnType(String.class)
+                        .usingStrings("SystemUtils", "-"));
+                fluidHook(sdk, t, "proxy", MethodMatcher.create().paramTypes(String.class)
+                        .returnType(void.class).usingStrings("EngineViewProxy", ",parseData error, lite is null, tag:"));
+                fluidHook(sdk, t, "update", MethodMatcher.create().paramCount(2)
+                        .returnType(void.class).addUsingString("panta:sdp:EngineViewProxy.updateData "));
+                fluidHook(sdk, t, "view", MethodMatcher.create().paramTypes(String.class, String.class)
+                        .returnType(void.class).usingStrings("ULEView", "update page data: "));
+                String proxy = t.fluidHooks.getProperty("hook.proxy", "");
+                if (proxy.contains("#")) {
+                    fluidHook(sdk, t, "callback", MethodMatcher.create()
+                            .declaredClass(proxy.substring(0, proxy.indexOf('#'))).paramCount(1)
+                            .returnType(void.class).addUsingString("callBack"));
+                }
+                ClassData engine = sdk.findClass(FindClass.create().matcher(ClassMatcher.create()
+                        .usingStrings("STANDARD", "LITE", "REMOTE_VIEWS"))).singleOrNull();
+                if (engine == null) return;
+                MethodDataList getters = sdk.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                        .paramCount(0).returnType(engine.getName())));
+                List<String> managers = new ArrayList<>();
+                for (MethodData m : getters) {
+                    if (java.lang.reflect.Modifier.isAbstract(m.getModifiers())
+                            || java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                    managers.add(m.getClassName());
+                    t.fluidHooks.setProperty("hook.getter." + m.getClassName(), m.getMethodName());
+                }
+                if (!managers.isEmpty()) {
+                    t.fluidHooks.setProperty("hook.managers", android.text.TextUtils.join(",", managers));
+                    t.fluidHooks.setProperty("hook.enum", engine.getName());
+                }
+                Xp.log(TAG, "Plugin DexKit targets=" + t.fluidHooks.stringPropertyNames());
+            }
+        } catch (Exception | LinkageError e) {
+            Xp.log(TAG, "Plugin scan unavailable " + e.getClass().getSimpleName());
+        }
+    }
+
+    private static void scanFluidHooks(DexKitBridge bridge, Targets t) {
+        fluidHook(bridge, t, "settingsLoad", MethodMatcher.create()
+                .declaredClass("com.heytap.health.watch.notification.impl.ui.FluidViewModel")
+                .paramTypes("androidx.lifecycle.SavedStateHandle", "kotlin.coroutines.Continuation")
+                .returnType(Object.class));
+        fluidHook(bridge, t, "secure", MethodMatcher.create()
+                .paramTypes(android.content.ContentResolver.class, String.class, int.class)
+                .returnType(int.class).usingStrings("AppSettings", "Secure getInt has Exception: "));
+        fluidHook(bridge, t, "traffic", MethodMatcher.create().paramTypes(String.class, String.class)
+                .returnType(boolean.class).usingStrings("com.autonavi.minimap", "536879317", "536879239"));
+        fluidHook(bridge, t, "channel", MethodMatcher.create().paramCount(6).returnType(void.class)
+                .usingStrings("CardManagerProxy", "cardViewInfo", " createUIDataChannel: callbackId = "));
+        fluidHook(bridge, t, "initial", MethodMatcher.create().paramCount(0)
+                .returnType("com.oplus.seedling.sdk.seedling.SeedlingIntent")
+                .usingStrings("systemInitData", "SeedCardEngine"));
+        fluidHook(bridge, t, "ack", MethodMatcher.create().paramCount(2).returnType(void.class)
+                .usingStrings("SeedlingCard", ", begin to receiveUIData tag = "));
+        fluidHook(bridge, t, "ability", MethodMatcher.create().paramCount(0)
+                .returnType(boolean.class).usingStrings("NTF_Ability", "isAboveOS14: "));
+        fluidHook(bridge, t, "os14", MethodMatcher.create().paramTypes(boolean.class)
+                .returnType(boolean.class).usingStrings("OSUtils", "checkIsAboveOSVersion14, above T, result="));
+        fluidHook(bridge, t, "os141", MethodMatcher.create().paramCount(0)
+                .returnType(boolean.class).usingStrings("OSUtils", "checkIsAboveOSVersion14.1, above T, result="));
+        fluidHook(bridge, t, "enqueue", MethodMatcher.create().paramTypes(Runnable.class)
+                .returnType(void.class).usingStrings("NTF_Module", "execute: "));
+        fluidHook(bridge, t, "inject", MethodMatcher.create().paramTypes(android.os.Bundle.class)
+                .returnType(void.class).usingStrings("NTF_FluidInjector", "inject: fluid_data missing"));
+        fluidHook(bridge, t, "remove", MethodMatcher.create().paramTypes(android.os.Bundle.class)
+                .returnType(void.class).usingStrings("NTF_FluidInjector", "remove: card id missing"));
+        Xp.log(TAG, "Fluid DexKit targets=" + t.fluidHooks.stringPropertyNames());
+    }
+
+    private static void fluidHook(DexKitBridge bridge, Targets t, String key, MethodMatcher matcher) {
+        try {
+            MethodData hit = bridge.findMethod(FindMethod.create().matcher(matcher)).singleOrNull();
+            if (hit != null) t.fluidHooks.setProperty("hook." + key,
+                    hit.getClassName() + "#" + hit.getMethodName());
+        } catch (RuntimeException ignored) {
+            // 单个入口无法定位时，其余入口继续扫描。
+        }
+    }
+
     private static MethodData findFirstMethod(DexKitBridge bridge, MethodMatcher matcher) {
         MethodDataList list = bridge.findMethod(FindMethod.create().matcher(matcher));
         return (list != null && !list.isEmpty()) ? list.get(0) : null;
@@ -689,7 +816,12 @@ public final class CoreDexResolver {
         t.fluidSecondSupportMethod = props.getProperty("fluidSecondSupportMethod", "");
         t.fluidDeviceSupportClass = props.getProperty("fluidDeviceSupportClass", "");
         t.fluidDeviceSupportMethod = props.getProperty("fluidDeviceSupportMethod", "");
+        for (String key : props.stringPropertyNames()) {
+            if (key.startsWith("hook.")) t.fluidHooks.setProperty(key, props.getProperty(key));
+        }
+        t.fluidSendClass = props.getProperty("fluidSendClass", "");
         t.fluidConvertClass = props.getProperty("fluidConvertClass", "");
+        t.fluidSendMethod = props.getProperty("fluidSendMethod", "");
         t.fluidConvertMethod = props.getProperty("fluidConvertMethod", "");
         t.fluidCompatClass = props.getProperty("fluidCompatClass", "");
         t.fluidCompatMethod = props.getProperty("fluidCompatMethod", "");
@@ -747,7 +879,10 @@ public final class CoreDexResolver {
             props.setProperty("fluidSecondSupportMethod", t.fluidSecondSupportMethod);
             props.setProperty("fluidDeviceSupportClass", t.fluidDeviceSupportClass);
             props.setProperty("fluidDeviceSupportMethod", t.fluidDeviceSupportMethod);
+            props.putAll(t.fluidHooks);
+            props.setProperty("fluidSendClass", t.fluidSendClass);
             props.setProperty("fluidConvertClass", t.fluidConvertClass);
+            props.setProperty("fluidSendMethod", t.fluidSendMethod);
             props.setProperty("fluidConvertMethod", t.fluidConvertMethod);
             props.setProperty("fluidCompatClass", t.fluidCompatClass);
             props.setProperty("fluidCompatMethod", t.fluidCompatMethod);

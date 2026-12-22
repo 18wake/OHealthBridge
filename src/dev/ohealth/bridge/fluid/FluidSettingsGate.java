@@ -56,8 +56,13 @@ final class FluidSettingsGate {
             final Class<?> handle = Class.forName("androidx.lifecycle.SavedStateHandle", false, cl);
             final Class<?> cont = Class.forName("kotlin.coroutines.Continuation", false, cl);
 
-            Method loadData = OHealthCompat.findFirstMethod(
-                    vm, new String[]{"loadData", "r", "s"}, handle, cont);
+            Method loadData;
+            try {
+                loadData = FluidMethods.resolve(cl, "settingsLoad", vm.getName(), "loadData",
+                        Object.class, handle, cont);
+            } catch (ReflectiveOperationException missing) {
+                loadData = OHealthCompat.findFirstMethod(vm, new String[]{"r", "s"}, handle, cont);
+            }
             if (loadData == null) {
                 for (Method m : vm.getDeclaredMethods()) {
                     Class<?>[] pts = m.getParameterTypes();
@@ -132,9 +137,8 @@ final class FluidSettingsGate {
         } catch (Throwable t) {
             Xp.log(TAG, "SKIP AppSettings$Secure: " + t.getClass().getSimpleName() + ", trying uh1.d");
             try {
-                final Class<?> obfSecure = Class.forName("uh1.d", false, cl);
-                final Method getInt = obfSecure.getDeclaredMethod(
-                        "a", ContentResolver.class, String.class, int.class);
+                final Method getInt = FluidMethods.resolve(cl, "secure", "uh1.d", "a", int.class,
+                        ContentResolver.class, String.class, int.class);
                 if (getInt.getReturnType() == int.class) {
                     getInt.setAccessible(true);
                     xp.hook(getInt).intercept(new XposedInterface.Hooker() {
@@ -142,16 +146,16 @@ final class FluidSettingsGate {
                         public Object intercept(XposedInterface.Chain chain) throws Throwable {
                             final Object key = chain.getArg(1);
                             if (key instanceof String && SWITCH_KEYS.contains(key)) {
-                                Xp.log(TAG, "[GATE] uh1.d.a(" + key + ") -> 1");
+                                Xp.log(TAG, "[GATE] Secure.getInt(" + key + ") -> 1");
                                 return 1;
                             }
                             return chain.proceed();
                         }
                     });
-                    Xp.log(TAG, "hooked switch get : uh1.d#a");
+                    Xp.log(TAG, "hooked switch get : Secure#getInt");
                 }
             } catch (Throwable t2) {
-                Xp.log(TAG, "SKIP uh1.d#a: " + t2.getClass().getSimpleName());
+                Xp.log(TAG, "SKIP Secure#getInt: " + t2.getClass().getSimpleName());
             }
         }
 

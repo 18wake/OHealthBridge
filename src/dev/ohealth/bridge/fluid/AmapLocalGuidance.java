@@ -132,7 +132,12 @@ final class AmapLocalGuidance {
                         protected Object before(XposedInterface.Chain chain) {
                             Object data = chain.getArg(1);
                             if (drivingPresenter != null && speech.isInstance(data)) {
-                                Object value = Xp.getObjectField(data, "l");
+                                Object value;
+                                try {
+                                    value = FluidMethods.uniqueField(speech, String.class, false).get(data);
+                                } catch (ReflectiveOperationException ignored) {
+                                    value = Xp.getObjectField(data, "l");
+                                }
                                 if (value instanceof String) {
                                     AmapSceneData trip = AmapSceneData.fromDrivingCue((String) value);
                                     if (trip != null && SystemClock.elapsedRealtime() - lastEngineEvent > 5000L) {
@@ -183,8 +188,10 @@ final class AmapLocalGuidance {
         try {
             Class<?> type = Xp.findClass("com.autonavi.minimap.ajx3.widget.property.ResLoadHelper$ResType");
             Class<?> helper = Xp.findClass("com.autonavi.minimap.ajx3.widget.property.ResLoadHelper");
-            return Xp.hookMethod(helper, "a", new Class<?>[]{type, boolean.class, String.class,
-                    String.class, Object.class, int.class, int.class}, new Xp.MethodHook() {
+            Method image = DexKitResolver.amapMethod(helper, "a", type, boolean.class, String.class,
+                    String.class, Object.class, int.class, int.class);
+            if (image == null) return false;
+            return Xp.hookMethod(image, new Xp.MethodHook() {
                 @Override
                 protected Object before(XposedInterface.Chain chain) {
                     if (!(chain.getArg(4) instanceof Bitmap)) return PROCEED;
@@ -193,7 +200,14 @@ final class AmapLocalGuidance {
                         String root = "path://amap_bundle_drive/ajx_modules/amap_bundle_lib_drivecommon/src/img/sou";
                         int start = path.indexOf(root);
                         if (start < 0) return PROCEED;
-                        Object context = Xp.getObjectField(chain.getThisObject(), "a");
+                        Object context;
+                        try {
+                            context = FluidMethods.uniqueField(helper, Xp.findClass(
+                                    "com.autonavi.minimap.ajx3.context.AjxContext"), false)
+                                    .get(chain.getThisObject());
+                        } catch (ReflectiveOperationException ignored) {
+                            context = Xp.getObjectField(chain.getThisObject(), "a");
+                        }
                         Object jsPath = context == null ? null : Xp.callMethod(context, "getJsPath");
                         if (!isDrivingPage(jsPath)) return PROCEED;
                         drivingPage = true;

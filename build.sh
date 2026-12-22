@@ -8,7 +8,7 @@ SDK="$(cygpath -u "${ANDROID_HOME:-$ROOT/../analysis/tools/android-sdk}")"
 BT="$SDK/build-tools/36.0.0"
 AJAR="$SDK/platforms/android-34/android.jar"
 BUILD="$ROOT/build"
-OUT_APK="$ROOT/OHealthBridge-v2.100.64.apk"
+OUT_APK="$ROOT/OHealthBridge-v2.102.2.apk"
 KOTLIN_LIB="${KOTLIN_LIB:-}"
 if [ -z "$KOTLIN_LIB" ]; then
     PROFILE_DIR="$(cygpath -u "$USERPROFILE" 2>/dev/null || echo "$USERPROFILE")"
@@ -144,9 +144,9 @@ mkdir -p "$BUILD/obj" "$BUILD/apistub" "$BUILD/dex" "$BUILD/unsigned" "$BUILD/me
 
 DEPS="$BUILD/music-deps"
 mkdir -p "$DEPS"
-curl -fsSL 'https://repo.maven.apache.org/maven2/org/luckypray/dexkit/2.0.2/dexkit-2.0.2.aar' -o "$DEPS/dexkit.aar"
+curl -fsSL 'https://repo.maven.apache.org/maven2/org/luckypray/dexkit/2.3.1/dexkit-2.3.1.aar' -o "$DEPS/dexkit.aar"
 curl -fsSL 'https://repo.maven.apache.org/maven2/com/google/flatbuffers/flatbuffers-java/23.5.26/flatbuffers-java-23.5.26.jar' -o "$DEPS/flatbuffers.jar"
-echo "430140012bd24a5747dc419485aae01e7e00fa9d18b37343058c0f643e762715  $DEPS/dexkit.aar" | sha256sum -c -
+echo "da4448017a2a66dd299da2a300db05987e253aa6e865ad7a7879a7a48906b373  $DEPS/dexkit.aar" | sha256sum -c -
 echo "8d10cac2ea9878896077ba437d76fdb1b9a07f55a863c560bb8a024b04103f8b  $DEPS/flatbuffers.jar" | sha256sum -c -
 (cd "$DEPS" && jar xf dexkit.aar)
 DEXKIT="$DEPS/classes.jar"

@@ -33,6 +33,7 @@ final class FocusFluidCards {
     private static final String PREFS = "ohealth_bridge_focus_cards";
 
     private final boolean enabled;
+    private final boolean nativeMode;
     private final Object postTarget;
     private final Method post;
     private final Object removeTarget;
@@ -42,8 +43,10 @@ final class FocusFluidCards {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile Set<String> trackedPackages;
 
-    FocusFluidCards(boolean enabled, Object postTarget, Method post, Object removeTarget, Method remove) {
+    FocusFluidCards(boolean enabled, boolean nativeMode,
+                    Object postTarget, Method post, Object removeTarget, Method remove) {
         this.enabled = enabled;
+        this.nativeMode = nativeMode;
         this.postTarget = postTarget;
         this.post = post;
         this.removeTarget = removeTarget;
@@ -55,7 +58,13 @@ final class FocusFluidCards {
             return false;
         }
         String pkg = sbn.getPackageName();
-        return !AmapRouteSource.AMAP_PACKAGE.equals(pkg)
+        return acceptsPackage(pkg, nativeMode);
+    }
+
+    static boolean acceptsPackage(String pkg, boolean nativeMode) {
+        return pkg != null
+                && !AmapRouteSource.AMAP_PACKAGE.equals(pkg)
+                && !(nativeMode && BaiduTransitHook.BAIDU_MAP_PKG.equals(pkg))
                 && !Config.TARGET_PKG.equals(pkg)
                 && !Config.MODULE_PKG.equals(pkg);
     }
@@ -180,6 +189,9 @@ final class FocusFluidCards {
                 previous == null ? null : previous.pickupAssets);
         if (spec == null) {
             withdraw(prefs, id);
+            return false;
+        }
+        if (nativeMode && !Config.get().fluidSync && !"travel".equals(spec.sceneName)) {
             return false;
         }
 

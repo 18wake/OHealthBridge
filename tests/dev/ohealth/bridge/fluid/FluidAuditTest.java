@@ -29,6 +29,15 @@ public final class FluidAuditTest {
     }
 
     public static void main(String[] args) {
+        for (boolean nativeMode : new boolean[]{false, true}) {
+            check(FocusFluidCards.acceptsPackage("com.MobileTicket", nativeMode));
+            check(FocusFluidCards.acceptsPackage("com.sankuai.meituan.takeoutnew", nativeMode));
+            check(FocusFluidCards.acceptsPackage("me.ele", nativeMode));
+            check(!FocusFluidCards.acceptsPackage("com.autonavi.minimap", nativeMode));
+            check(!FocusFluidCards.acceptsPackage("com.heytap.health", nativeMode));
+            check(!FocusFluidCards.acceptsPackage("dev.ohealth.bridge", nativeMode));
+            check(FocusFluidCards.acceptsPackage("com.baidu.BaiduMap", nativeMode) == !nativeMode);
+        }
         check("123456".equals(FluidTemplateRouter.extractPickupCode("取餐码：123456，请取餐")));
         check("A123456".equals(PickupCardHelper.findCodeInText("取餐码为 A123456")));
         check("1-234-5678".equals(FluidTemplateRouter.extractPickupCode("取件码 1-234-5678")));

@@ -49,8 +49,6 @@ public final class FluidGates {
         hookGates(cl, xp);
         InAppFluidDetailPage.installWatchSendGate(cl, xp);
         if (isMainProcess) {
-            FluidSettingsGate.install(cl, xp);
-            CrashGuard.install(cl, xp);
             scheduleOHealthHealthCheck(cl);
         }
         Diag.record("fluid_gates", "installed main=" + isMainProcess);
@@ -344,14 +342,10 @@ public final class FluidGates {
         xp.hook(m).intercept(new XposedInterface.Hooker() {
             @Override
             public Object intercept(XposedInterface.Chain chain) {
-                final StackTraceElement[] stack = Thread.currentThread().getStackTrace();
-                for (StackTraceElement frame : stack) {
-                    if (frame.getClassName().startsWith(
-                            "com.heytap.health.watch.notification.impl.ui.FluidViewModel")) {
-                        logOnce(className + "#" + methodName + "#FluidViewModel",
-                                "[GATE] SeedlingSdk#isSupportFluidCloud -> false (FluidViewModel skip pantanal sdk)");
-                        return Boolean.FALSE;
-                    }
+                if (FluidSettingsHooks.isSettingsQuery()) {
+                    logOnce(className + "#" + methodName + "#FluidViewModel",
+                            "[GATE] SeedlingSdk#isSupportFluidCloud -> false (FluidViewModel skip pantanal sdk)");
+                    return Boolean.FALSE;
                 }
                 String original;
                 try {

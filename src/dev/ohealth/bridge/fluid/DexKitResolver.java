@@ -124,6 +124,40 @@ final class DexKitResolver {
     // 百度地图动态解析（com.baidu.BaiduMap）
     // ------------------------------------------------------------------
 
+    /** 高德公开 AJX 方法优先沿用原名，混淆入口用所属类与完整参数列表定位。 */
+    static Method amapMethod(Class<?> owner, String fallback, Class<?>... args) {
+        Context ctx = OHealthCompat.appContext();
+        String pkg = "com.autonavi.minimap";
+        if (ctx != null && pkg.equals(ctx.getPackageName())) {
+            try {
+                String path = ctx.getApplicationInfo().sourceDir;
+                SharedPreferences prefs = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+                String key = pkg + "." + owner.getName() + "." + fallback + java.util.Arrays.toString(args);
+                String stamp = path + ":" + new java.io.File(path).lastModified() + "#";
+                String value = prefs.getString(key, "");
+                if (value.startsWith(stamp)) {
+                    return owner.getDeclaredMethod(value.substring(stamp.length()), args);
+                }
+                if (ensureLibLoaded()) {
+                    try (DexKitBridge bridge = DexKitBridge.create(path)) {
+                        TargetMethod hit = findMethod(bridge, MethodMatcher.create()
+                                .declaredClass(owner.getName()).paramTypes(args));
+                        if (hit != null) {
+                            Method method = owner.getDeclaredMethod(hit.methodName, args);
+                            prefs.edit().putString(key, stamp + hit.methodName).apply();
+                            return method;
+                        }
+                    }
+                }
+            } catch (Exception | LinkageError ignored) {}
+        }
+        try {
+            return owner.getDeclaredMethod(fallback, args);
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
+    }
+
     static Map<String, TargetMethod> resolveBaiduTargets(Context ctx) {
         final Map<String, TargetMethod> result = new HashMap<>();
         if (ctx == null) {

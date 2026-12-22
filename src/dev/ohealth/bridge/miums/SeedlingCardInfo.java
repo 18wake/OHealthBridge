@@ -17,6 +17,17 @@ final class SeedlingCardInfo {
     /** 内置 17.24.8 插件的 D0 是 x5.r 上的 protected 方法，不能用 getMethod 查找。 */
     static Method intentGetter(Class<?> type) throws NoSuchMethodException {
         for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+            Method hit = null;
+            for (Method candidate : current.getDeclaredMethods()) {
+                if (candidate.getParameterCount() != 0 || !candidate.getReturnType().getName()
+                        .equals("com.oplus.seedling.sdk.seedling.SeedlingIntent")) continue;
+                if (hit != null) throw new NoSuchMethodException("ambiguous SeedlingIntent");
+                hit = candidate;
+            }
+            if (hit != null) {
+                hit.setAccessible(true);
+                return hit;
+            }
             try {
                 Method getter = current.getDeclaredMethod("D0");
                 getter.setAccessible(true);

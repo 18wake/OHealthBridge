@@ -63,6 +63,8 @@ public final class AmapFluidBridge {
     private static final long NATIVE_TRANSIT_TIMEOUT_MS = 90_000L;
     private static final long NATIVE_DRIVE_PRIORITY_MS = 15_000L;
     private static final long FOCUS_FALLBACK_DELAY_MS = 1_200L;
+    private static final long TRIP_RECEIVER_RETRY_MS = 250L;
+    private static final int TRIP_RECEIVER_RETRY_MAX = 24;
     private static final int PROGRESS_COLOR = 0xff009dff;
 
     private final Method enqueue;
@@ -88,6 +90,8 @@ public final class AmapFluidBridge {
     private String lastConnectId;
     private boolean watchPending;
     private boolean tripReceiverRegistered;
+    private int tripReceiverRetryAttempt;
+    private boolean firstTransitFrame;
     private long lastFocusAt = -DRIVE_TIMEOUT_MS;
     private long lastNativeDriveAt;
     private int nativeDriveType;
@@ -106,10 +110,16 @@ public final class AmapFluidBridge {
             queueFocus(new Runnable() { @Override public void run() { retryNativePublish(); } });
         }
     };
+    private final Runnable tripReceiverRetryTask = new Runnable() {
+        @Override public void run() {
+            registerTripReceiverWhenReady();
+        }
+    };
     private AmapNavigationSession.Change nativePending;
     private long nativeRound;
     private long taxiAt = -1;
     private boolean compatFallback;
+    private boolean compatTransitFallback;
     private boolean nativeTransitPrepared;
     private final Map<Integer, TripCard> tripCards = new HashMap<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -126,7 +136,7 @@ public final class AmapFluidBridge {
         this.transceiver = transceiver;
         this.enabled = enabled;
         this.nativeMode = nativeMode;
-        this.focusCards = new FocusFluidCards(enabled,
+        this.focusCards = new FocusFluidCards(enabled, nativeMode,
                 postTarget, post, removeTarget, remove);
     }
 
@@ -150,8 +160,9 @@ public final class AmapFluidBridge {
             }
             Method enqueue = null;
             try {
-                Class<?> worker = Xp.findClass("com.heytap.health.watch.notification.impl.module.k");
-                enqueue = Xp.findMethodExact(worker, "b", Runnable.class);
+                Method worker = FluidMethods.resolve(cl, "enqueue",
+                        "com.heytap.health.watch.notification.impl.module.k", "b", void.class, Runnable.class);
+                if (java.lang.reflect.Modifier.isStatic(worker.getModifiers())) enqueue = worker;
             } catch (Throwable ignored) {
             }
             Class<?> transceiver = null;
@@ -168,6 +179,9 @@ public final class AmapFluidBridge {
                     injectRes == null ? null : injectRes[0], injectRes == null ? null : (Method) injectRes[1],
                     removeRes == null ? null : removeRes[0], removeRes == null ? null : (Method) removeRes[1],
                     transceiver, enabled, nativeMode);
+            if (enabled) {
+                bridge.registerTripReceiverWhenReady();
+            }
             Class<?> listener = Xp.findClass(
                     "com.heytap.health.watch.commonnotification.HeytapNotificationListenerService");
             boolean posted = enabled && Xp.hookMethod(listener, "onNotificationPosted",
@@ -211,10 +225,10 @@ public final class AmapFluidBridge {
                             NotificationListenerService service =
                                     (NotificationListenerService) chain.getThisObject();
                             int generation = ++bridge.listenerGeneration;
-                            bridge.replayActiveNavigation(service, generation, 0);
                             if (bridge.enabled) {
                                 bridge.registerTripReceiver(service.getApplicationContext());
                             }
+                            bridge.replayActiveNavigation(service, generation, 0);
                             if (bridge.enabled) {
                                 BaiduTransitBridge.install(service, bridge);
                             }
@@ -280,6 +294,27 @@ public final class AmapFluidBridge {
         }
     }
 
+    private synchronized void registerTripReceiverWhenReady() {
+        if (!enabled || tripReceiverRegistered || Build.VERSION.SDK_INT < 34) {
+            return;
+        }
+        Context context = Targets.appContext();
+        if (context != null) {
+            registerTripReceiver(context);
+            if (tripReceiverRegistered) {
+                tripReceiverRetryAttempt = 0;
+                return;
+            }
+        }
+        if (tripReceiverRetryAttempt >= TRIP_RECEIVER_RETRY_MAX) {
+            record("trip_receiver_unavailable");
+            return;
+        }
+        tripReceiverRetryAttempt++;
+        mainHandler.removeCallbacks(tripReceiverRetryTask);
+        mainHandler.postDelayed(tripReceiverRetryTask, TRIP_RECEIVER_RETRY_MS);
+    }
+
     private synchronized void registerTripReceiver(Context context) {
         if (tripReceiverRegistered || context == null || Build.VERSION.SDK_INT < 34) {
             return;
@@ -314,6 +349,7 @@ public final class AmapFluidBridge {
                             intent.getIntExtra("meters", -1), intent.getIntExtra("seconds", -1),
                             intent.getIntExtra("percent", -1), intent.getByteArrayExtra("arrow"),
                             intent.getStringExtra("transit_nodes"), intent.getIntExtra("transit_index", -1), details);
+                    noteFirstTransitFrame(event);
                     if (event.end) {
                         record("amap_trip_end type=" + type);
                     }
@@ -327,10 +363,19 @@ public final class AmapFluidBridge {
                 }
             }, new IntentFilter(AmapSceneSource.ACTION), Context.RECEIVER_EXPORTED);
             tripReceiverRegistered = true;
+            mainHandler.removeCallbacks(tripReceiverRetryTask);
             record("trip_receiver_ready");
         } catch (RuntimeException e) {
             recordFocusFailure(e);
         }
+    }
+
+    private synchronized void noteFirstTransitFrame(AmapSceneData event) {
+        if (firstTransitFrame || event.type != AmapSceneSource.TRANSIT) {
+            return;
+        }
+        firstTransitFrame = true;
+        record("amap_transit_first type=" + event.type + " end=" + event.end);
     }
 
     private synchronized void directNative(AmapSceneData event, long sent) {
@@ -414,8 +459,10 @@ public final class AmapFluidBridge {
                 cancelNativeRetry();
                 if (t != null) nativeTransitPrepared = false;
                 if (compatFallback && activeKey != null) withdrawNavigation(activeKey);
+                if (compatTransitFallback) withdrawTrip(TRANSIT_CARD_ID, true);
                 if (nativeRound != 0 && !compatFallback) NavigationDelegate.clear();
                 compatFallback = false;
+                compatTransitFallback = false;
                 nativeRound = t == null ? 0L : change.round;
                 if (t == null) return;
             }
@@ -431,25 +478,37 @@ public final class AmapFluidBridge {
                     if (recovered) Xp.log(TAG, "native_start_recovered");
                     return;
                 }
-                if (t.end || post == null || remove == null) return;
                 // Provider 被冻结时 Binder 会返回 BR_FROZEN_REPLY；保留原生会话并投递最新帧。
+                // 结束/撤销帧只负责收尾，绝不进入启动重试。
                 boolean firstFailure = nativePending == null;
-                nativePending = change;
-                if (nativeRetry.arm(now)) {
-                    if (firstFailure) Xp.log(TAG, "native_start_retry");
-                    mainHandler.removeCallbacks(nativeRetryTask);
-                    long delay = nativeRetry.nextDelay(now);
-                    if (delay >= 0L) mainHandler.postDelayed(nativeRetryTask, delay);
-                    return;
+                if (!t.end) {
+                    nativePending = change;
+                    if (nativeRetry.arm(now)) {
+                        if (firstFailure) Xp.log(TAG, "native_start_retry");
+                        mainHandler.removeCallbacks(nativeRetryTask);
+                        long delay = nativeRetry.nextDelay(now);
+                        if (delay >= 0L) mainHandler.postDelayed(nativeRetryTask, delay);
+                        return;
+                    }
                 }
                 cancelNativeRetry();
+                // 没有兼容通道时只结束本轮重试；不清原生卡、不锁死后续新帧。
+                if (post == null || remove == null) return;
+                String compatReason = "native_unavailable_compat " + (t.end ? "end" : "after_retry");
+                record(compatReason);
+                Xp.log(TAG, compatReason);
                 NavigationDelegate.clear();
                 compatFallback = true;
-                record("native_unavailable_compat after_retry");
-                Xp.log(TAG, "native_unavailable_compat after_retry");
+                compatTransitFallback = t.type == AmapSceneSource.TRANSIT && !t.end;
             }
             if (t.end) {
-                if (activeKey != null) withdrawNavigation(activeKey);
+                if (t.type == AmapSceneSource.TRANSIT) {
+                    withdrawTrip(TRANSIT_CARD_ID, true);
+                    compatTransitFallback = false;
+                } else if (activeKey != null) withdrawNavigation(activeKey);
+            } else if (t.type == AmapSceneSource.TRANSIT) {
+                // 公交/地铁回退只走专用公交模板，不占驾驶卡，也不 reset nativeSession。
+                applyTripCard(t, null);
             } else {
                 applyNavigation(NATIVE_DRIVE_KEY, nav, t.meters, t.seconds, t.percent,
                         t.arrow != null ? t.arrow : FluidTemplateRouter.turnArrowPng(t.title));
@@ -1311,9 +1370,7 @@ public final class AmapFluidBridge {
             return (String) id;
         }
         // 6.11.10 的流体云发送器在设备能力初始化前会静默跳过卡片。
-        Object converter = Xp.getStaticObjectField(transceiver, "c");
-        return converter != null && Xp.getObjectField(converter, "a") != null
-                ? (String) id : null;
+        return FluidMethods.converterReady(transceiver) ? (String) id : null;
     }
 
     public static String formatRemaining(int meters, int seconds) {

@@ -183,7 +183,7 @@ final class FluidUiFactory {
     @SuppressWarnings("unchecked")
     private static List<Object> resolveListField(ClassLoader cl, String getter) {
         try {
-            final Class<?> cc = Class.forName(FLUID_CONFIG_CENTER, false, cl);
+            final Class<?> cc = OHealthCompat.resolveConfigCenterClass(cl);
             final Object self = cc.getField("INSTANCE").get(null);
             final Method m = cc.getDeclaredMethod(getter);
             m.setAccessible(true);
