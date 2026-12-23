@@ -91,7 +91,8 @@ final class AmapSceneSource {
                             break;
                     }
                     if (trip != null && type == TRANSIT) {
-                        sendTransit(trip, Xp.callMethod(chain.getThisObject(), "getContext"));
+                        sendTransit(trip, Xp.callMethod(chain.getThisObject(), "getContext"),
+                                "bizBeginWithData".equals(method));
                     } else if (trip != null) {
                         send(trip);
                     }
@@ -163,22 +164,18 @@ final class AmapSceneSource {
         }
     }
 
-    private static synchronized void sendTransit(AmapSceneData trip, Object page)
+    private static synchronized void sendTransit(AmapSceneData trip, Object page, boolean businessStart)
             throws ReflectiveOperationException {
         boolean destroyed = page != null && Boolean.TRUE.equals(Xp.callMethod(page, "hasDestroy"));
-        send(trip, page, destroyed);
+        AmapSceneData event = transit.transit(trip, page, destroyed, businessStart);
+        if (event != null) sendRaw(event);
     }
 
     static synchronized void send(AmapSceneData trip) throws ReflectiveOperationException {
-        send(trip, null, false);
-    }
-
-    private static void send(AmapSceneData trip, Object page, boolean pageDestroyed)
-            throws ReflectiveOperationException {
         if (trip == null) return;
         AmapSceneData event;
         if (trip.type == TRANSIT) {
-            event = transit.transit(trip, page, pageDestroyed);
+            event = transit.transit(trip, null, false);
         } else if (trip.type == WALK) {
             event = transit.walk(trip);
         } else {

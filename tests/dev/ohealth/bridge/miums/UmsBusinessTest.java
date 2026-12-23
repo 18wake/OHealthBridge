@@ -31,7 +31,7 @@ public final class UmsBusinessTest {
         check("nav-".equals(NAV.instancePrefix()));
         check("navigation".equals(NAV.domain()));
         check("pantanal.intent.prompt.NAVIGATION_PROMPT_V6".equals(NAV.action()));
-        check(SeedlingBusinesses.all().size() == 4);
+        check(SeedlingBusinesses.all().size() == 5);
         check(SeedlingBusinesses.forService(SID) == NAV);
         check(SeedlingBusinesses.forService("536879239") == BaiduBusiness.INSTANCE);
         check(SeedlingBusinesses.forCard("536879239", 0) == BaiduBusiness.INSTANCE);
@@ -42,6 +42,19 @@ public final class UmsBusinessTest {
         check(TrainBusiness.INSTANCE.upk("pages/index").lite);
         check(SeedlingBusinesses.forService("536872751") == FlightBusiness.INSTANCE);
         check(FlightBusiness.INSTANCE.upk("pages/index").lite);
+        check(SeedlingBusinesses.forService("536899035") == TaobaoBusiness.INSTANCE);
+        check(SeedlingBusinesses.slot("536899035", 0).business == TaobaoBusiness.INSTANCE);
+        UmsBusiness.Upk taobaoUpk = TaobaoBusiness.INSTANCE.upk("pages/index");
+        check(!taobaoUpk.lite && taobaoUpk.version == 1000001L
+                && "536899035_taobao.upk".equals(taobaoUpk.file));
+        UmsBusiness.Frame taobaoEnded = TaobaoBusiness.INSTANCE.accept(
+                "{\"options\":{\"pageId\":\"pages/index\",\"dataSourcePkgName\":\"com.taobao.taobao\"},"
+                + "\"ui_data\":{\"title\":\"已送达\",\"primaryInfo\":\"已结束\","
+                + "\"secondaryInfo\":\"订单已结束\",\"ended\":true}}");
+        check(taobaoEnded.terminal && taobaoEnded.ttlMs == 3000L);
+        check(!UmsBusiness.canRenew(true, true));
+        check(UmsBusiness.canRenew(true, false));
+        check(!UmsBusiness.canRenew(false, false));
         check(SeedlingBusinesses.forService("other") == null);
         check(SeedlingBusinesses.optionalServiceId(null).equals(SID));
         check(SeedlingBusinesses.optionalServiceId(" \t").equals(SID));
@@ -246,7 +259,7 @@ public final class UmsBusinessTest {
                             .put("pageId", "pages/walkAndBike")
                             .put("dataSourcePkgName", "com.baidu.BaiduMap"))
                     .toString());
-            check(bf.ttlMs == 120000L && "pages/walkAndBike".equals(bf.variant));
+            check(bf.ttlMs == 1800000L && "pages/walkAndBike".equals(bf.variant));
         } catch (Exception e) {
             throw new AssertionError("baidu frame rejected", e);
         }

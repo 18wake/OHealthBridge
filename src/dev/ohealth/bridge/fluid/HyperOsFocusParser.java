@@ -144,16 +144,31 @@ final class HyperOsFocusParser {
         if (sbn == null || sbn.getNotification() == null) {
             return null;
         }
-        final Bundle extras = sbn.getNotification().extras;
+        return parse(sbn.getNotification(), ctx, sbn.getPackageName(), sbn);
+    }
+
+    static FocusData parse(Notification notification, Context ctx,
+                           String packageName, StatusBarNotification sbn) {
+        if (notification == null) {
+            return null;
+        }
+        final Bundle extras = notification.extras;
         if (extras == null) {
             return null;
         }
         final String rawJson = firstNonEmpty(
                 extras.getString(KEY_FOCUS_PARAM),
                 extras.getString(KEY_FOCUS_PARAM_CUSTOM));
-        final String tickerExtra = extras.getString(KEY_FOCUS_TICKER);
-        final Bundle pics = extras.getBundle(KEY_FOCUS_PICS);
-        final boolean hasFocusRv = hasAnyFocusRv(extras);
+        return parsePayload(rawJson, packageName, notification, sbn, ctx);
+    }
+
+    /** 同一解析入口也能处理只有 miui.focus.param 的快照。 */
+    static FocusData parsePayload(String rawJson, String packageName, Notification notification,
+                                  StatusBarNotification sbn, Context ctx) {
+        final Bundle extras = notification == null ? null : notification.extras;
+        final String tickerExtra = extras == null ? null : extras.getString(KEY_FOCUS_TICKER);
+        final Bundle pics = extras == null ? null : extras.getBundle(KEY_FOCUS_PICS);
+        final boolean hasFocusRv = extras != null && hasAnyFocusRv(extras);
         if (rawJson.isEmpty() && (tickerExtra == null || tickerExtra.trim().isEmpty()) && !hasFocusRv) {
             return null;
         }
@@ -268,7 +283,11 @@ final class HyperOsFocusParser {
 
                 // 5) param_island（HyperOS 2/3 超级岛）与 ticker / aodTitle
                 String islandPicKey = "";
-                final JSONObject island = src.optJSONObject("param_island");
+                JSONObject island = src.optJSONObject("param_island");
+                if (island == null && v2 != null && data.isFoodDelivery()
+                        && TaobaoSeedlingData.PACKAGE_NAME.equals(packageName)) {
+                    island = root.optJSONObject("param_island");
+                }
                 if (island != null) {
                     data.islandTimeoutSec = island.optInt("islandTimeout", 0);
                     if (data.progressColor == 0) {
@@ -367,8 +386,8 @@ final class HyperOsFocusParser {
 
                 // 6) 主图标 key：导航类应用优先取手机超级岛左侧的实时转向箭头（islandPicKey），
                 //    其次再取 picInfo / highlightInfo.picFunction / tickerPic。
-                final boolean isMapPkg = "com.baidu.BaiduMap".equals(sbn.getPackageName())
-                        || "com.autonavi.minimap".equals(sbn.getPackageName());
+                final boolean isMapPkg = "com.baidu.BaiduMap".equals(packageName)
+                        || "com.autonavi.minimap".equals(packageName);
                 if (isMapPkg && !islandPicKey.isEmpty()) {
                     mainPicKey = islandPicKey;
                 }
@@ -398,7 +417,7 @@ final class HyperOsFocusParser {
             }
 
             // 7) 标准 Notification.EXTRA_PROGRESS 兜底
-            if (data.progress < 0 && extras.containsKey(Notification.EXTRA_PROGRESS)
+            if (data.progress < 0 && extras != null && extras.containsKey(Notification.EXTRA_PROGRESS)
                     && extras.containsKey(Notification.EXTRA_PROGRESS_MAX)) {
                 final int max = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0);
                 final int cur = extras.getInt(Notification.EXTRA_PROGRESS, -1);
@@ -416,29 +435,32 @@ final class HyperOsFocusParser {
                         mainPicKey = "miui.focus.pic_ado_pic";
                     }
                 }
-                data.mainIconPng = extractPicPng(pics, mainPicKey, ctx, sbn.getPackageName());
+                data.mainIconPng = extractPicPng(pics, mainPicKey, ctx, packageName);
                 if (data.mainIconPng == null) {
-                    data.mainIconPng = findFallbackFocusPic(pics, progressPicKey, ctx, sbn.getPackageName());
+                    data.mainIconPng = findFallbackFocusPic(pics, progressPicKey, ctx, packageName);
                 }
-                data.progressIconPng = extractPicPng(pics, progressPicKey, ctx, sbn.getPackageName());
+                data.progressIconPng = extractPicPng(pics, progressPicKey, ctx, packageName);
             }
 
             // 8b) 从超级岛 RemoteViews 提取大尺寸商品实拍图（原始分辨率 PNG，供 D19 WebP 分片）
-            if (!data.isFoodDelivery()) {
-                data.productRawPng = PickupCardHelper.extractIslandProductRawPng(extras, sbn.getNotification());
+            if (!data.isFoodDelivery() && notification != null) {
+                data.productRawPng = PickupCardHelper.extractIslandProductRawPng(extras, notification);
             }
 
             // 9) 只要存在自定义焦点 RemoteViews（miui.focus.rv / rv.island.expand / rvBar），
             //    就必须展开提取全部可见 TextView / ProgressBar / ImageView：
             //    12306、百度地图等在 miui.focus.param 里往往只放了 "购票成功通知" 等占位标题，
             //    真正的车次/站点/时间/座位/检票口全在 miui.focus.rv 里。
-            if (hasFocusRv) {
+            if (hasFocusRv && sbn != null) {
                 FluidNotificationContent.enrichFromFocusRemoteViews(sbn, data, ctx);
             }
-
-            return (data.hasText() || data.hasProgress() || data.mainIconPng != null) ? data : null;
+            boolean flashText = TaobaoSeedlingData.PACKAGE_NAME.equals(packageName)
+                    && data.isFoodDelivery() && (!data.islandLeftText.isEmpty()
+                    || !data.islandRightText.isEmpty() || !data.islandText.isEmpty()
+                    || !data.subTitle.isEmpty() || !data.subContent.isEmpty() || !data.desc1.isEmpty());
+            return (data.hasText() || flashText || data.hasProgress() || data.mainIconPng != null) ? data : null;
         } catch (Throwable t) {
-            Log.w(TAG, "[FOCUS] parse failed for " + sbn.getPackageName() + ": " + t.getClass().getSimpleName());
+            Log.w(TAG, "[FOCUS] parse failed for " + packageName + ": " + t.getClass().getSimpleName());
             return null;
         }
     }

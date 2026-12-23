@@ -36,7 +36,7 @@ final class TrainBusiness implements UmsBusiness {
                 throw new IllegalArgumentException("invalid train frame");
             }
             boolean ended = ui.optBoolean("ended", false);
-            return new Frame(ended ? 3000L : 1800000L, pageId);
+            return new Frame(ended ? 3000L : 1800000L, pageId, ended);
         } catch (JSONException e) {
             throw new IllegalArgumentException("invalid train UIData", e);
         }

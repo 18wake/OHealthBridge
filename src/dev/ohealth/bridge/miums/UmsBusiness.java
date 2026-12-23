@@ -2,6 +2,11 @@ package dev.ohealth.bridge.miums;
 
 /** 业务的静态元数据和逐帧策略。实现无状态，模块与健康进程使用同一份定义。 */
 interface UmsBusiness {
+    /** A terminal frame keeps its short TTL; reconciliation must never renew it. */
+    static boolean canRenew(boolean renew, boolean terminal) {
+        return renew && !terminal;
+    }
+
     String serviceId();
     String instancePrefix();
     String domain();
@@ -20,10 +25,16 @@ interface UmsBusiness {
     final class Frame {
         final long ttlMs;
         final String variant;
+        final boolean terminal;
 
         Frame(long ttlMs, String variant) {
+            this(ttlMs, variant, false);
+        }
+
+        Frame(long ttlMs, String variant, boolean terminal) {
             this.ttlMs = ttlMs;
             this.variant = variant;
+            this.terminal = terminal;
         }
     }
 
