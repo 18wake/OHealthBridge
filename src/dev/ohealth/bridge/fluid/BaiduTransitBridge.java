@@ -24,8 +24,10 @@ import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -63,6 +65,7 @@ final class BaiduTransitBridge {
     private static final long RIDING_PRIORITY_MS = 20_000L;
     private static final long CAR_TRAFFIC_TTL_MS = 15_000L;
     private static final long SEEDLING_KEEPALIVE_MS = 10L * 60L * 1000L;
+    private static final long TRANSIT_VIB_COOLDOWN_MS = 15_000L;
 
     private static final Pattern CLOCK_TIME_PATTERN = Pattern.compile(
             "(?:^|\\D)([01]?\\d|2[0-3]):([0-5]\\d)(?:\\D|$)");
@@ -84,6 +87,7 @@ final class BaiduTransitBridge {
     private static int sDeliveryRetryAttempt = 0;
 
     private static final Object LOCK = new Object();
+    private static long sSessionGen = 0L;
     private static final TransitSession sBusSession = new TransitSession();
     private static final NavSession sNavSession = new NavSession();
     private static final CruiseSession sCruiseSession = new CruiseSession();
@@ -178,6 +182,7 @@ final class BaiduTransitBridge {
         long rtOemUpdatedMs = 0L;
 
         int lastVibFp = 0;
+        final Map<String, Long> vibAlertTimes = new HashMap<String, Long>();
         String lastRenderSig = "";
         int walkInitialMeters = -1;
         int walkProgressStepIndex = -1;
@@ -220,6 +225,7 @@ final class BaiduTransitBridge {
             transferBwalkFlag = 0;
             clearRealtime();
             lastVibFp = 0;
+            vibAlertTimes.clear();
             lastRenderSig = "";
             walkInitialMeters = -1;
             walkProgressStepIndex = -1;
@@ -453,6 +459,29 @@ final class BaiduTransitBridge {
         return vibFp == 8104 || vibFp == 8103 || vibFp == 8101 || vibFp == 8200;
     }
 
+    private static String vibCooldownKey(TransitSession s, int vibFp) {
+        String lineKey = s.rtLineName;
+        if (lineKey == null || lineKey.isEmpty()) {
+            StepInfo cur = s.currentStep();
+            if (cur != null && !cur.lineName.isEmpty()) {
+                lineKey = cur.lineName;
+            } else {
+                StepInfo next = s.nextTransitStep();
+                lineKey = (next != null && next.lineName != null) ? next.lineName : "";
+            }
+        }
+        return s.stepIndex + "|" + lineKey + "|" + vibFp;
+    }
+
+    private static boolean isVibCoolingDown(TransitSession s, int vibFp, long now) {
+        Long last = s.vibAlertTimes.get(vibCooldownKey(s, vibFp));
+        return last != null && (now - last.longValue()) < TRANSIT_VIB_COOLDOWN_MS;
+    }
+
+    private static void markVibFired(TransitSession s, int vibFp, long now) {
+        s.vibAlertTimes.put(vibCooldownKey(s, vibFp), Long.valueOf(now));
+    }
+
     /**
      * 当系统通知栏移除百度地图的常驻/前台导航通知时调用（典型场景：用户在后台划掉或强停百度地图）。
      * 等待短暂宽限期（1.5s），若期间未再收到任何百度地图新广播，则立即撤掉手表流体云卡片，避免残留僵尸卡。
@@ -466,6 +495,7 @@ final class BaiduTransitBridge {
             if (sRemovalGraceTask != null) {
                 MAIN_HANDLER.removeCallbacks(sRemovalGraceTask);
             }
+            final long gen = sSessionGen;
             final ClassLoader targetCl = cl != null ? cl : sClassLoader;
             sRemovalGraceTask = new Runnable() {
                 @Override
@@ -475,6 +505,9 @@ final class BaiduTransitBridge {
                         public void run() {
                             synchronized (LOCK) {
                                 sRemovalGraceTask = null;
+                                if (gen != sSessionGen) {
+                                    return;
+                                }
                                 if ((sBusCardInjected || sBusSuspendedByWalk)
                                         && sBusLastActiveMs <= removedAt) {
                                     sBusSession.reset();
@@ -549,6 +582,7 @@ final class BaiduTransitBridge {
     // ==================================================================
 
     private static void handleSceneEnd(ClassLoader cl, String subscribeValue) {
+        sSessionGen++;
         cancelDeliveryRetry();
         if (BaiduTransitHook.END_ALL.equals(subscribeValue)) {
             sBusSession.reset();
@@ -595,6 +629,7 @@ final class BaiduTransitBridge {
 
     private static void scheduleReassertWalk(final ClassLoader cl) {
         cancelReassertWalk();
+        final long gen = sSessionGen;
         sReassertWalkTask = new Runnable() {
             @Override
             public void run() {
@@ -603,7 +638,7 @@ final class BaiduTransitBridge {
                     public void run() {
                         synchronized (LOCK) {
                             sReassertWalkTask = null;
-                            if (!isWalkNavActive()) {
+                            if (gen != sSessionGen || !isWalkNavActive()) {
                                 return;
                             }
                             suspendBusCardForWalk();
@@ -646,13 +681,19 @@ final class BaiduTransitBridge {
         }
         final int attempt = sDeliveryRetryAttempt++;
         final long delayMs = 1500L << Math.min(attempt, 3);
+        final long gen = sSessionGen;
         sDeliveryRetryTask = new Runnable() {
             @Override
             public void run() {
                 sTransport.queueFocus(new Runnable() {
                     @Override
                     public void run() {
-                        sDeliveryRetryTask = null;
+                        synchronized (LOCK) {
+                            sDeliveryRetryTask = null;
+                            if (gen != sSessionGen) {
+                                return;
+                            }
+                        }
                         replayActiveIfNeeded();
                     }
                 });
@@ -697,6 +738,7 @@ final class BaiduTransitBridge {
     }
 
     private static void removeBusCard(ClassLoader cl, String reason) {
+        sSessionGen++;
         cancelDeliveryRetry();
         cancelRemovalGrace();
         cancelReassertWalk();
@@ -719,7 +761,7 @@ final class BaiduTransitBridge {
         if (!sBusCardInjected) {
             return;
         }
-        sTransport.removeBaiduGuide(sContext, BUS_CARD_ID);
+        sTransport.removeBaiduExternalGuide(sContext, BUS_CARD_ID);
         sBusCardInjected = false;
         sBusSuspendedByWalk = true;
         Log.i(TAG, "suspended bus card for walk priority");
@@ -742,6 +784,7 @@ final class BaiduTransitBridge {
     }
 
     private static void removeNavCard(ClassLoader cl, String reason) {
+        sSessionGen++;
         cancelDeliveryRetry();
         cancelRemovalGrace();
         cancelReassertWalk();
@@ -782,6 +825,7 @@ final class BaiduTransitBridge {
 
         switch (type) {
             case 1: // NAV_START
+                sSessionGen++;
                 sBusSession.reset();
                 sBusSession.navStarted = true;
                 if (sTransport != null && sContext != null) {
@@ -1950,7 +1994,7 @@ final class BaiduTransitBridge {
                 break;
             }
         }
-        final boolean mixedBusCandidates = !hasAnyStepIndex && targetStep != null && !targetStep.isSubway;
+        final boolean targetIsSubway = targetStep != null && targetStep.isSubway;
         JSONObject bestMatched = null;
         int bestScore = Integer.MIN_VALUE;
         for (int i = 0; i < list.length(); i++) {
@@ -1963,37 +2007,48 @@ final class BaiduTransitBridge {
             final boolean stepMatch = targetStepIdx >= 0 && candStep == targetStepIdx;
             final boolean lineMatch = targetStep != null && !targetStep.lineName.isEmpty()
                     && sameLineName(candLine, targetStep.lineName);
-            if (!mixedBusCandidates && !stepMatch && !lineMatch) continue;
-            int score;
-            if (mixedBusCandidates) {
-                score = Math.max(0, 20 - i) + (lineMatch ? 5 : 0);
+            if (hasAnyStepIndex) {
+                if (targetStepIdx >= 0 && candStep >= 0 && candStep != targetStepIdx) continue;
+                if (targetIsSubway && !stepMatch && !lineMatch) continue;
             } else {
-                score = stepMatch ? 1000 : 500;
+                if (targetIsSubway && !lineMatch) continue;
             }
-            if (cand.optBoolean("has_vehicle", false)) score += 200;
+            final boolean candHasVehicle = cand.optBoolean("has_vehicle", true);
             final int candArrivalStatus = cand.optInt("arrival_status", 0);
             final String candRemTime = cand.optString("remain_time", "").trim();
             final String candRtText = firstNonEmpty(
                     cand.optString("realtimeText", ""),
                     cand.optString("etw_text", ""));
-            final boolean candArrived = candArrivalStatus == 2
+            final boolean headwayOrStatus = isHeadwayOrStatusText(candRemTime)
+                    || isHeadwayOrStatusText(candRtText);
+            final boolean candArrived = !headwayOrStatus && (candArrivalStatus == 2
                     || isArrivedVehicleText(candRtText)
-                    || isArrivedVehicleText(candRemTime);
-            final boolean candArrivingSoon = !candArrived && (candArrivalStatus == 1
+                    || isArrivedVehicleText(candRemTime));
+            final boolean candArrivingSoon = !headwayOrStatus && !candArrived && (candArrivalStatus == 1
                     || isArrivingSoonText(candRtText)
                     || isArrivingSoonText(candRemTime));
-            int stops = cand.optInt("remain_station_num", -1);
-            if (candArrived) {
-                stops = 0;
-                score += 150;
-            } else if (candArrivingSoon) {
-                stops = 0;
-                score += 120;
-            } else if (stops < 0 && !candRtText.isEmpty()) {
-                stops = parseRemainStopsFromText(candRtText);
+            int score = 0;
+            if (candHasVehicle && !headwayOrStatus) {
+                score += 200000;
             }
-            if (stops >= 0) score += 100 - Math.min(99, stops);
-            if (!candRemTime.isEmpty() || !candRtText.isEmpty()) score += 50;
+            if (candArrived) {
+                score += 100000;
+            } else if (candArrivingSoon) {
+                score += 80000;
+            } else if (!headwayOrStatus) {
+                int etaSec = parseDurationSeconds(cand.opt("remain_time"));
+                if (etaSec <= 0) {
+                    etaSec = cand.optInt("etw_time", -1);
+                }
+                if (etaSec <= 0 && !candRtText.isEmpty()) {
+                    etaSec = parseDurationSeconds(candRtText);
+                }
+                if (etaSec > 0) {
+                    score += 60000 - Math.min(59999, etaSec);
+                } else if (!candRemTime.isEmpty() || !candRtText.isEmpty()) {
+                    score += 50;
+                }
+            }
             if (score > bestScore) {
                 bestScore = score;
                 bestMatched = cand;
@@ -2670,13 +2725,15 @@ final class BaiduTransitBridge {
                 && !nextArrived
                 && (s.rtArrivalStatus == 1 || (!nextStep.isSubway && s.rtRemainStations == 0))
                 && isRealtimeMatchingNextStep(s, nextStep);
-        final boolean nextOneStop = nextStep != null
-                && s.rtRemainStations == 1
+        final boolean nextTwoMin = nextStep != null
+                && !nextArrived
+                && !nextArrivingSoon
+                && s.rtRemainSec > 0 && s.rtRemainSec <= 120
                 && isRealtimeMatchingNextStep(s, nextStep);
         final int vibFp = (s.isFinalStep && s.isEndPoint && !isTransferArrival) ? 8200
                 : (nextArrived ? 8104
                 : (nextArrivingSoon ? 8103
-                : (nextOneStop ? 8101
+                : (nextTwoMin ? 8101
                 : (isTransferWalk ? (8300 + Math.max(0, s.stepIndex)) : 8100))));
         injectBusIfChanged(cl, s, line1, line2, spec, vibFp);
     }
@@ -2764,8 +2821,8 @@ final class BaiduTransitBridge {
         spec.defaultC = spec.legacyB1;
 
         final int rtVibFp = s.rtArrivalStatus == 2 ? 8104
-                : ((s.rtArrivalStatus == 1 || s.rtRemainStations == 0) ? 8103
-                : transitVibFp(s.rtRemainStations));
+                : ((s.rtArrivalStatus == 1 || (!isSubway && s.rtRemainStations == 0)) ? 8103
+                : ((s.rtRemainSec > 0 && s.rtRemainSec <= 120) ? 8101 : 8100));
         injectBusIfChanged(cl, s, spec.legacyB1, dirText, spec, rtVibFp);
     }
 
@@ -2779,9 +2836,11 @@ final class BaiduTransitBridge {
                 + "|" + spec.indicatorRightText + "|" + s.remainStations + "|" + s.rtRemainStations
                 + "|" + s.rtRemainSec + "|" + s.rtArriveClock + "|" + s.rtArrivalStatus
                 + "|" + s.rtRealtimeText + "|" + s.rtEtwText + "|" + s.stepIndex;
+        final long nowMs = System.currentTimeMillis();
         final boolean walkActive = isWalkNavActive();
         final boolean isAlert = isTransitAlertFp(vibFp);
-        final boolean alertTriggered = isAlert && vibFp != s.lastVibFp;
+        final boolean alertCoolingDown = isAlert && isVibCoolingDown(s, vibFp, nowMs);
+        final boolean alertTriggered = isAlert && vibFp != s.lastVibFp && !alertCoolingDown;
 
         if (walkActive) {
             if (sNavSession.lastWalkRoot != null) {
@@ -2791,6 +2850,7 @@ final class BaiduTransitBridge {
                 }
                 if (alertTriggered) {
                     s.lastVibFp = vibFp;
+                    markVibFired(s, vibFp, nowMs);
                 }
                 if (!renderSig.equals(s.lastRenderSig) || alertTriggered) {
                     s.lastRenderSig = renderSig;
@@ -2807,6 +2867,7 @@ final class BaiduTransitBridge {
                     sLastBusAlertMs = alertNow;
                     sBusLastPushMs = alertNow;
                     s.lastVibFp = vibFp;
+                    markVibFired(s, vibFp, alertNow);
                     s.lastRenderSig = renderSig;
                     cancelDeliveryRetry();
                     scheduleReassertWalk(cl);
@@ -2851,15 +2912,19 @@ final class BaiduTransitBridge {
             return;
         }
         final boolean first = !sBusCardInjected;
-        final boolean vibChanged = !first && vibFp != s.lastVibFp && vibFp != 8100;
+        final boolean vibChanged = !first && vibFp != s.lastVibFp && vibFp != 8100 && !alertCoolingDown;
         final int notifyLevel = (!sameBus && (first || vibChanged)) ? 1 : 0;
 
         if (sTransport.postBaiduGuide(sContext, BUS_CARD_ID,
                 title, body, spec, notifyLevel)) {
+            long sentNow = System.currentTimeMillis();
             sBusCardInjected = true;
             s.lastVibFp = vibFp;
+            if (notifyLevel == 1 && isAlert) {
+                markVibFired(s, vibFp, sentNow);
+            }
             s.lastRenderSig = renderSig;
-            sBusLastPushMs = System.currentTimeMillis();
+            sBusLastPushMs = sentNow;
             cancelDeliveryRetry();
             if (!sameBus) {
                 Log.i(TAG, "sent bus scene=" + spec.sceneName + " vibrate=" + (notifyLevel == 1));
