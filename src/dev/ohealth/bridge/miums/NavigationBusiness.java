@@ -45,7 +45,8 @@ final class NavigationBusiness implements UmsBusiness {
                     || !isNavigationSource(options)) {
                 throw new IllegalArgumentException("invalid navigation frame");
             }
-            return new Frame(ttlMs(ui.optBoolean("ended")), isTransit(ui) ? "transit" : defaultVariant());
+            boolean ended = ui.optBoolean("ended");
+            return new Frame(ttlMs(ended), isTransit(ui) ? "transit" : defaultVariant(), ended);
         } catch (JSONException e) {
             throw new IllegalArgumentException("invalid navigation UIData", e);
         }

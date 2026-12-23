@@ -24,6 +24,7 @@ final class AmapTransitOwnership {
     private boolean navigationEnded;
     private boolean pageSeen;
     private WeakReference<Object> framePage = new WeakReference<>(null);
+    private WeakReference<Object> resumeFrame = new WeakReference<>(null);
     private WeakReference<Object> navigationPage = new WeakReference<>(null);
     private final ArrayDeque<WeakReference<Object>> retired = new ArrayDeque<>();
 
@@ -60,6 +61,7 @@ final class AmapTransitOwnership {
 
     /** 旧页面销毁只有在它仍是当前页面的身份时才结束当前会话。 */
     synchronized AmapSceneData pageDestroyed(Object page, boolean transitPage) {
+        if (same(resumeFrame, page)) resumeFrame.clear();
         if (page == null || !active || ended) return null;
         boolean matched = same(navigationPage, page) || same(framePage, page)
                 || (navigationPage.get() == null && framePage.get() == null && transitPage);
@@ -81,9 +83,21 @@ final class AmapTransitOwnership {
     }
 
     synchronized AmapSceneData transit(AmapSceneData trip, Object page, boolean pageDestroyed) {
+        return transit(trip, page, pageDestroyed, false);
+    }
+
+    synchronized AmapSceneData transit(AmapSceneData trip, Object page, boolean pageDestroyed,
+                                       boolean businessStart) {
         if (trip == null || trip.type != AmapSceneSource.TRANSIT) return trip;
         if (!trip.end) {
             if (pageDestroyed) return null;
+            // bizBeginWithData 可早于界面的“结束导航”标签。只接受明确启动且有内容的首帧，
+            // 沿用已知页面对，稍后的同页标签只会被识别为重绘。
+            if (businessStart && ended && !takenByWalk && !trip.title.isEmpty()
+                    && (same(framePage, page) || same(navigationPage, page))) {
+                if (same(navigationPage, page)) begin(null, page);
+                else begin(page, navigationPage.get());
+            }
             return transitFrame(trip, page);
         }
         if (!active || ended) return null;
@@ -133,11 +147,15 @@ final class AmapTransitOwnership {
             if (!active || ended || takenByWalk || navigationEnded) return null;
             return decorate(trip, session, 0L);
         }
-        if (retired(page)) return null;
+        // 只有同一导航页明确重开后，才允许上次的独立帧页凭首帧重新绑定。
+        boolean canResume = active && !ended && !takenByWalk && !navigationEnded
+                && framePage.get() == null && same(resumeFrame, page);
+        if (!canResume && retired(page)) return null;
         if (active && !ended) {
             if (takenByWalk) return beginFrame(trip, page);
             if (framePage.get() == null && !navigationEnded) {
                 framePage = new WeakReference<>(page);
+                resumeFrame.clear();
                 pageSeen = true;
                 return decorate(trip, session, 0L);
             }
@@ -154,6 +172,12 @@ final class AmapTransitOwnership {
     }
 
     private void begin(Object frame, Object navigation) {
+        // 高德可能复用也可能重建 103 页面。首帧前只保留候选，防止旧页迟到的结束事件撤掉新卡。
+        if (!same(navigationPage, navigation)) {
+            resumeFrame.clear();
+        } else if (framePage.get() != null && !same(framePage, navigation)) {
+            resumeFrame = new WeakReference<>(framePage.get());
+        }
         retire(framePage.get());
         retire(navigationPage.get());
         framePage = new WeakReference<>(frame);

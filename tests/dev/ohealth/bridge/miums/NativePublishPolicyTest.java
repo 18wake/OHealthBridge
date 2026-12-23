@@ -13,7 +13,39 @@ public final class NativePublishPolicyTest {
         localChannelChecks();
         acceptedChecks();
         faultScenarioChecks();
+        transitRestartRefresh();
         System.out.println("NativePublishPolicyTest checks=" + checks);
+    }
+
+    private static void transitRestartRefresh() {
+        NativePublishPolicy.TransitRefresh refresh = new NativePublishPolicy.TransitRefresh();
+        UmsBusiness.Frame live = new UmsBusiness.Frame(120000L, "transit", false);
+        UmsBusiness.Frame end = new UmsBusiness.Frame(3000L, "transit", true);
+        long none = Long.MAX_VALUE;
+        refresh.published(1, live, 1000);
+        check(refresh.poll(1, false, 1100) == none);
+        refresh.published(1, end, 1200);
+        refresh.cancel();
+        refresh.published(2, live, 1300);
+        check(refresh.poll(2, false, 1300) == 500L);
+        refresh.published(2, live, 1550);
+        check(refresh.poll(2, false, 1550) == 250L);
+        check(refresh.poll(1, true, 1600) == none);
+        check(refresh.poll(2, false, 1800) == 0L);
+        check(refresh.poll(2, false, 1801) == none);
+        refresh.published(3, live, 1900);
+        check(refresh.poll(3, true, 2050) == none);
+        check(refresh.poll(3, false, 2400) == none);
+        refresh.published(4, live, 2500);
+        refresh.published(4, end, 2600);
+        check(refresh.poll(4, false, 3000) == none);
+        refresh.published(5, live, 3100);
+        refresh.cancel();
+        check(refresh.poll(5, false, 3600) == none);
+        refresh.published(6, live, 3700);
+        check(refresh.poll(6, false, 8700) == none);
+        refresh.published(7, new UmsBusiness.Frame(120000L, "standard"), 8800);
+        check(refresh.poll(7, false, 9300) == none);
     }
 
     private static void localChannelChecks() {

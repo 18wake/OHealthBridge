@@ -113,7 +113,8 @@ public final class VirtualUmsProvider extends ContentProvider {
             return false;
         }
         HostDeathLink link = HOST_LINKS.get(state.slot);
-        if (link != null && link.binder.isBinderAlive() && state.lastTtlMs > 10000L) {
+        if (link != null && link.binder.isBinderAlive() && !state.terminal
+                && state.lastTtlMs > 10000L) {
             long newDeadline = now + state.business.maxTtlMs();
             state.deadline = newDeadline;
             persistState(sContext, state, false);
@@ -528,7 +529,7 @@ public final class VirtualUmsProvider extends ContentProvider {
                     resetState(getContext(), state);
                     clearedSlots.add(state.slot.storageId);
                     changed = true;
-                } else if (renew) {
+                } else if (UmsBusiness.canRenew(renew, state.terminal)) {
                     long newDeadline = now + state.business.maxTtlMs();
                     if (newDeadline > state.deadline) {
                         state.deadline = newDeadline;

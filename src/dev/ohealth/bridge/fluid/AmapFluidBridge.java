@@ -27,9 +27,13 @@ import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -50,6 +54,7 @@ public final class AmapFluidBridge {
 
     private static final String TAG = "OHealthBridge.Amap";
     private static final String AMAP = "com.autonavi.minimap";
+    private static final String TAOBAO = "com.taobao.taobao";
     private static final String ROUTE_CHANNEL = "ROUTE_CHANNEL_ID";
     private static final String FOCUS_PARAM = "miui.focus.param";
     private static final String FOCUS_PICTURES = "miui.focus.pics";
@@ -150,6 +155,8 @@ public final class AmapFluidBridge {
     private boolean compatTransitFallback;
     private boolean nativeTransitPrepared;
     private final Map<Integer, TripCard> tripCards = new HashMap<>();
+    private Runnable taobaoSeedlingRetryTask;
+    private long taobaoSeedlingRetryVersion;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile int listenerGeneration;
 
@@ -222,6 +229,16 @@ public final class AmapFluidBridge {
                             StatusBarNotification sbn = (StatusBarNotification) chain.getArg(0);
                             if (sbn == null) {
                                 return PROCEED;
+                            }
+                            if (bridge.nativeMode && TAOBAO.equals(sbn.getPackageName())) {
+                                try {
+                                    if (TaobaoSeedlingChannel.handle(service, sbn)) {
+                                        bridge.scheduleTaobaoSeedlingRetry();
+                                        return null;
+                                    }
+                                } catch (Throwable t) {
+                                    recordTaobaoFailure(t);
+                                }
                             }
                             if (AMAP.equals(sbn.getPackageName())) {
                                 bridge.updated(sbn, false);
@@ -308,17 +325,26 @@ public final class AmapFluidBridge {
         }
         if (AMAP.equals(sbn.getPackageName())) {
             updated(sbn, true);
-        } else if (focusCards.accepts(sbn)) {
-            queueFocus(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        focusCards.handleRemoved(service, sbn);
-                    } catch (ReflectiveOperationException | RuntimeException e) {
-                        recordFocusFailure(e);
-                    }
+        } else {
+            if (nativeMode && TAOBAO.equals(sbn.getPackageName())) {
+                try {
+                    TaobaoSeedlingChannel.remove(service, sbn.getKey());
+                } catch (Throwable t) {
+                    recordTaobaoFailure(t);
                 }
-            });
+            }
+            if (focusCards.accepts(sbn)) {
+                queueFocus(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            focusCards.handleRemoved(service, sbn);
+                        } catch (ReflectiveOperationException | RuntimeException e) {
+                            recordFocusFailure(e);
+                        }
+                    }
+                });
+            }
         }
     }
 
@@ -416,7 +442,15 @@ public final class AmapFluidBridge {
             catch (ReflectiveOperationException | RuntimeException e) { recordFocusFailure(e); }
             return;
         }
-        publishNative(nativeSession.receive(event, sent, now));
+        AmapNavigationSession.Change change = nativeSession.receive(event, sent, now);
+        boolean startingTransit = event.type == AmapSceneSource.TRANSIT && !event.end
+                && change != null && change.round != nativeRound;
+        publishNative(change);
+        if (startingTransit) {
+            record("amap_transit_start queue_ms=" + (now - sent)
+                    + " publish_ms=" + (SystemClock.elapsedRealtime() - now)
+                    + " retry=" + (nativePending != null));
+        }
     }
 
     private synchronized void tickNative() {
@@ -774,15 +808,44 @@ public final class AmapFluidBridge {
                             return;
                         }
                         try {
+                            StatusBarNotification[] active = null;
+                            Set<String> taobaoHandled = Collections.emptySet();
+                            long taobaoEpochAfter = 0L;
+                            if (nativeMode) {
+                                long taobaoEpoch = TaobaoSeedlingChannel.eventEpoch();
+                                active = service.getActiveNotifications();
+                                if (active == null) {
+                                    if (attempt < 14) {
+                                        replayFocusCards(service, generation, attempt + 1);
+                                    }
+                                    return;
+                                }
+                                TaobaoSeedlingChannel.ReplayResult replay =
+                                        replayTaobaoSeedlings(service, active, taobaoEpoch);
+                                if (replay == null) {
+                                    // A real notification arrived after the epoch was
+                                    // captured: this snapshot is stale.  Drop the whole
+                                    // pass instead of replaying old keys over newer state.
+                                    if (attempt < 14) {
+                                        replayFocusCards(service, generation, attempt + 1);
+                                    }
+                                    return;
+                                }
+                                taobaoHandled = replay.handled;
+                                taobaoEpochAfter = replay.epoch;
+                            }
                             String connection = readyConnectId();
-                            if (connection == null) {
+                            if (connection == null && !nativeMode) {
                                 if (attempt < 14) {
                                     replayFocusCards(service, generation, attempt + 1);
                                 }
                                 return;
                             }
-                            StatusBarNotification[] active = service.getActiveNotifications();
-                            if (hasBaiduGuide(service) && !BaiduTransitBridge.isActive()) {
+                            if (active == null) {
+                                active = service.getActiveNotifications();
+                            }
+                            if (connection != null
+                                    && hasBaiduGuide(service) && !BaiduTransitBridge.isActive()) {
                                 if (nativeMode && BaiduSeedlingChannel.isReady()) {
                                     if (active != null && hasActiveBaiduNavNotification(active)) {
                                         Xp.log(TAG, "baidu nav notification still active on restart, keep seedling state");
@@ -793,13 +856,50 @@ public final class AmapFluidBridge {
                                 } else {
                                     removeAllBaiduGuides(service);
                                 }
-                            } else if (BaiduTransitBridge.isActive()) {
+                            } else if (connection != null && BaiduTransitBridge.isActive()) {
                                 BaiduTransitBridge.replayActiveIfNeeded();
                             }
                             if (active != null) {
-                                focusCards.replay(service, active, connection);
-                                reconcileSeedlingNotifications(active, true);
+                                if (connection != null) {
+                                    focusCards.replay(service,
+                                            excludeTaobaoSeedlings(service, nativeMode,
+                                                    active, taobaoHandled), connection);
+                                }
+                                if (nativeMode) {
+                                    final StatusBarNotification[] reconcileSnapshot = active;
+                                    final long reconcileEpoch = taobaoEpochAfter;
+                                    if (!TaobaoSeedlingChannel.runIfEpochCurrent(reconcileEpoch,
+                                            new Runnable() {
+                                                @Override
+                                                public void run() {
+                                                    reconcileSeedlingNotifications(
+                                                            reconcileSnapshot, true);
+                                                }
+                                            })) {
+                                        if (attempt < 14) {
+                                            replayFocusCards(service, generation, attempt + 1);
+                                        }
+                                        return;
+                                    }
+                                } else {
+                                    reconcileSeedlingNotifications(active, true);
+                                }
+                            }
+                            if (active != null || nativeMode) {
+                                // Native renewal must not depend on a compatibility
+                                // connection.  This is the only scheduling point for
+                                // this pass, so it cannot install duplicate tasks.
                                 scheduleNotificationKeepalive(service, generation);
+                            }
+                            if (shouldRetryCompatibilityReplay(
+                                    nativeMode, connection, attempt)) {
+                                // Native replay above already ran and the single
+                                // keepalive was scheduled.  Retry only the other
+                                // businesses' compatibility replay when the watch
+                                // connection becomes ready; never republish or
+                                // reschedule the native seedlings in this chain.
+                                retryCompatibilityReplay(service, generation,
+                                        attempt + 1, taobaoHandled);
                             }
                         } catch (ReflectiveOperationException | RuntimeException e) {
                             recordFocusFailure(e);
@@ -826,6 +926,64 @@ public final class AmapFluidBridge {
         NativeSeedlingClient.reconcileActiveNotifications(keys, renew);
     }
 
+    static boolean shouldRetryCompatibilityReplay(boolean nativeMode,
+                                                  String connection, int attempt) {
+        return nativeMode && connection == null && attempt < 14;
+    }
+
+    static boolean runKeepaliveReconcile(long capturedEpoch, boolean nativeMode,
+                                         Runnable reconcile) {
+        if (!nativeMode) {
+            reconcile.run();
+            return true;
+        }
+        return TaobaoSeedlingChannel.runIfEpochCurrent(capturedEpoch, reconcile);
+    }
+
+    private void retryCompatibilityReplay(final NotificationListenerService service,
+                                          final int generation, final int attempt,
+                                          final Set<String> taobaoHandled) {
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (generation != listenerGeneration) {
+                    return;
+                }
+                queueFocus(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (generation != listenerGeneration) {
+                            return;
+                        }
+                        try {
+                            String connection = readyConnectId();
+                            if (connection == null) {
+                                if (shouldRetryCompatibilityReplay(
+                                        nativeMode, connection, attempt)) {
+                                    retryCompatibilityReplay(service, generation,
+                                            attempt + 1, taobaoHandled);
+                                }
+                                return;
+                            }
+                            StatusBarNotification[] active = service.getActiveNotifications();
+                            if (active != null) {
+                                focusCards.replay(service,
+                                        excludeTaobaoSeedlings(service, nativeMode,
+                                                active, taobaoHandled),
+                                        connection);
+                            } else if (attempt < 14) {
+                                retryCompatibilityReplay(service, generation,
+                                        attempt + 1, taobaoHandled);
+                            }
+                        } catch (ReflectiveOperationException | RuntimeException e) {
+                            recordFocusFailure(e);
+                        }
+                    }
+                });
+            }
+        }, 1500L);
+    }
+
     private void scheduleNotificationKeepalive(final NotificationListenerService service, final int generation) {
         if (notificationKeepaliveTask != null) {
             mainHandler.removeCallbacks(notificationKeepaliveTask);
@@ -843,13 +1001,24 @@ public final class AmapFluidBridge {
                             return;
                         }
                         try {
+                            final long capturedEpoch = nativeMode
+                                    ? TaobaoSeedlingChannel.eventEpoch() : 0L;
                             StatusBarNotification[] active = service.getActiveNotifications();
                             if (active != null) {
-                                reconcileSeedlingNotifications(active, true);
-                                if (nativeMode && BaiduSeedlingChannel.isReady()
-                                        && !BaiduTransitBridge.isActive()
-                                        && !hasActiveBaiduNavNotification(active)) {
-                                    BaiduSeedlingChannel.clearIfNotPage(BaiduSeedlingData.PAGE_TAXI_PROGRESS);
+                                final StatusBarNotification[] reconcileActive = active;
+                                if (runKeepaliveReconcile(capturedEpoch, nativeMode,
+                                        new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                reconcileSeedlingNotifications(
+                                                        reconcileActive, true);
+                                            }
+                                        })) {
+                                    if (nativeMode && BaiduSeedlingChannel.isReady()
+                                            && !BaiduTransitBridge.isActive()
+                                            && !hasActiveBaiduNavNotification(active)) {
+                                        BaiduSeedlingChannel.clearIfNotPage(BaiduSeedlingData.PAGE_TAXI_PROGRESS);
+                                    }
                                 }
                             }
                         } catch (RuntimeException ignored) {
@@ -1123,6 +1292,104 @@ public final class AmapFluidBridge {
     private static void recordFocusFailure(Exception error) {
         Xp.log("OHealthBridge.Fluid", "card_failed " + error.getClass().getSimpleName());
         Diag.record("focus_fluid", "card_failed " + error.getClass().getSimpleName());
+    }
+
+    /**
+     * Schedule a bounded retry only while the channel still owns a pending
+     * frame.  Its version changes on every newer snapshot, order switch,
+     * cancellation or removal, so stale timers become harmless no-ops.
+     */
+    private synchronized void scheduleTaobaoSeedlingRetry() {
+        scheduleTaobaoSeedlingRetry(false);
+    }
+
+    private synchronized void scheduleTaobaoSeedlingRetry(boolean afterAttempt) {
+        final long version = TaobaoSeedlingChannel.pendingVersion();
+        if (version == 0L) {
+            return;
+        }
+        if (!afterAttempt && taobaoSeedlingRetryTask != null
+                && taobaoSeedlingRetryVersion == version) {
+            return;
+        }
+        if (taobaoSeedlingRetryTask != null) {
+            mainHandler.removeCallbacks(taobaoSeedlingRetryTask);
+        }
+        final Runnable task = new Runnable() {
+            @Override public void run() {
+                queueFocus(new Runnable() {
+                    @Override public void run() {
+                        if (!nativeMode) {
+                            return;
+                        }
+                        if (TaobaoSeedlingChannel.retryPending(version)) {
+                            scheduleTaobaoSeedlingRetry(true);
+                        }
+                    }
+                });
+            }
+        };
+        taobaoSeedlingRetryTask = task;
+        taobaoSeedlingRetryVersion = version;
+        mainHandler.postDelayed(task, TaobaoSeedlingChannel.RETRY_DELAY_MS);
+    }
+
+    /**
+     * 重放淘宝闪购通知，不依赖兼容连接；返回需要从 focusCards.replay 排除的 key。
+     * 每次重连都把当前有效通知交给通道按最新指纹重新判定，不能仅凭历史 key 缓存跳过。
+     */
+    private TaobaoSeedlingChannel.ReplayResult replayTaobaoSeedlings(
+            NotificationListenerService service, StatusBarNotification[] active,
+            long capturedEpoch) {
+        if (!nativeMode || active == null) {
+            return null;
+        }
+        TaobaoSeedlingChannel.ReplayResult result =
+                TaobaoSeedlingChannel.replaySnapshot(service, active, capturedEpoch);
+        if (result == null) {
+            // The active list was captured before a concurrent real event.
+            // Returning null tells the caller to abandon this entire snapshot.
+            return null;
+        }
+        if (result.failure != null) {
+            recordTaobaoFailure(result.failure);
+        }
+        scheduleTaobaoSeedlingRetry();
+        return result;
+    }
+
+    static boolean excludeFromCompatibilityReplay(boolean nativeMode,
+                                                  boolean previouslyHandled,
+                                                  boolean currentNotificationFlash) {
+        return nativeMode && (previouslyHandled || currentNotificationFlash);
+    }
+
+    private static StatusBarNotification[] excludeTaobaoSeedlings(
+            Context context, boolean nativeMode, StatusBarNotification[] active,
+            Set<String> handled) {
+        if (!nativeMode && (handled == null || handled.isEmpty())) {
+            return active;
+        }
+        ArrayList<StatusBarNotification> remaining = new ArrayList<>(active.length);
+        for (StatusBarNotification sbn : active) {
+            boolean previouslyHandled = sbn != null && handled != null
+                    && handled.contains(sbn.getKey());
+            boolean currentNotificationFlash = nativeMode && sbn != null
+                    && TaobaoSeedlingChannel.isConfirmedFlash(context, sbn);
+            if (excludeFromCompatibilityReplay(nativeMode, previouslyHandled,
+                    currentNotificationFlash)) {
+                continue;
+            }
+            remaining.add(sbn);
+        }
+        return remaining.toArray(new StatusBarNotification[0]);
+    }
+
+    private static void recordTaobaoFailure(Throwable error) {
+        try {
+            record("taobao_seedling_failed " + error.getClass().getSimpleName());
+        } catch (Throwable ignored) {
+        }
     }
 
     private void replayActiveNavigation(NotificationListenerService service, int generation,

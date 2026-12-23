@@ -36,7 +36,7 @@ final class BaiduBusiness implements UmsBusiness {
                 throw new IllegalArgumentException("invalid baidu frame");
             }
             boolean ended = ui.optBoolean("ended", false);
-            return new Frame(ended ? 3000L : ACTIVE_TTL_MS, pageId);
+            return new Frame(ended ? 3000L : ACTIVE_TTL_MS, pageId, ended);
         } catch (JSONException e) {
             throw new IllegalArgumentException("invalid baidu UIData", e);
         }

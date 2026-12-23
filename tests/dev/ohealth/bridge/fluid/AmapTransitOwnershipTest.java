@@ -169,6 +169,85 @@ public final class AmapTransitOwnershipTest {
         check(session(reopened) > oldDestroySession && takeover(reopened) == 0L);
     }
 
+    private static void sameRouteImmediateRestartKeepsFramePage() {
+        AmapTransitOwnership ownership = new AmapTransitOwnership();
+        AmapNavigationSession health = new AmapNavigationSession();
+        Object labelPage = new Object();
+        Object framePage = new Object();
+        // 实机顺序：导航标签先建立会话，随后 103 从另一个 AjxContext 到达首帧。
+        check(ownership.navigationStarted(labelPage));
+        AmapSceneData old = ownership.transit(transit("旧路线"), framePage, false);
+        long oldSession = session(old);
+        check(old != null && oldSession > 0L);
+        check(health.direct(old, 1000, 1000).trip.type == TRANSIT);
+
+        // 结束帧与首帧来自同一帧页面，旧卡正常撤销。
+        AmapSceneData stop = ownership.transit(AmapSceneData.end(TRANSIT), framePage, false);
+        check(stop != null && stop.end && session(stop) == oldSession);
+        check(health.direct(stop, 1100, 1100).trip.end);
+        // 结束后、明确重开前的旧 103 仍不能复活旧卡。
+        check(ownership.transit(transit("结束后的旧帧"), framePage, false) == null);
+
+        // 导航页立即重开，新会话的首帧仍由原帧页面发出。
+        check(ownership.navigationStarted(labelPage));
+        AmapSceneData reopened = ownership.transit(transit("同路线立即重开"), framePage, false);
+        long newSession = session(reopened);
+        check(reopened != null && newSession > oldSession && takeover(reopened) == 0L);
+        // 撤卡后 3 秒内，新代际首帧也必须越过 finishedUntil 立即恢复。
+        AmapNavigationSession.Change resumed = health.direct(reopened, 1200, 1200);
+        check(resumed != null && "同路线立即重开".equals(resumed.trip.title));
+        // 传输延迟的旧结束即使带旧代际晚到，也不能撤掉新卡。
+        check(health.direct(taggedEnd(TRANSIT, oldSession), 1300, 1300) == null);
+        check(session(ownership.transit(transit("新路线刷新"), framePage, false)) == newSession);
+
+        // 第二次在新会话尚未收到首帧时点击“开始导航”，再立即重开。
+        AmapSceneData newEnd = ownership.navigationStopped(labelPage);
+        check(newEnd != null && newEnd.end && session(newEnd) == newSession);
+        check(ownership.transit(transit("新会话结束后旧帧"), framePage, false) == null);
+        check(ownership.navigationStarted(labelPage));
+        AmapSceneData reopenedAgain = ownership.transit(
+                transit("同路线再次立即重开"), framePage, false);
+        long newestSession = session(reopenedAgain);
+        check(reopenedAgain != null && newestSession > newSession && takeover(reopenedAgain) == 0L);
+        // 与实机一致：新会话已经建立后，上一会话的结束广播才延迟到达健康端。
+        AmapNavigationSession.Change delayedEnd = health.direct(newEnd, 1400, 1450);
+        check(delayedEnd != null && delayedEnd.trip.end);
+        AmapNavigationSession.Change resumedAgain = health.direct(reopenedAgain, 1500, 1500);
+        check(resumedAgain != null && "同路线再次立即重开".equals(resumedAgain.trip.title));
+        AmapSceneData finalStop = ownership.navigationStopped(labelPage);
+        check(finalStop != null && finalStop.end && session(finalStop) == newestSession);
+        check(ownership.transit(transit("最终结束后旧帧"), framePage, false) == null);
+    }
+
+    private static void restartCanReplaceFramePage() {
+        AmapTransitOwnership ownership = new AmapTransitOwnership();
+        Object label = new Object();
+        Object previous = new Object();
+        Object replacement = new Object();
+        check(ownership.navigationStarted(label));
+        long first = session(ownership.transit(transit("首次导航"), previous, false));
+        check(first > 0 && ownership.navigationStopped(label) != null);
+        check(ownership.navigationStarted(label));
+        // 重开后的首帧可能改用新页面。旧页迟到的结束和销毁不能关闭新会话。
+        check(ownership.transit(AmapSceneData.end(TRANSIT), previous, false) == null);
+        check(ownership.pageDestroyed(previous, true) == null);
+        long current = session(ownership.transit(transit("重建帧页面"), replacement, false));
+        check(current > first);
+        check(ownership.transit(transit("旧页面迟到刷新"), previous, false) == null);
+        check(session(ownership.transit(transit("新页面刷新"), replacement, false)) == current);
+        check(ownership.navigationStopped(label) != null);
+        // 旧页尚未销毁时也能接收新页面的首帧，之后不再让旧页重新绑定。
+        Object next = new Object();
+        check(ownership.navigationStarted(label));
+        long replaced = session(ownership.transit(transit("再次更换页面"), next, false));
+        check(replaced > current);
+        check(ownership.transit(AmapSceneData.end(TRANSIT), replacement, false) == null);
+        check(ownership.transit(transit("上个页面迟到刷新"), replacement, false) == null);
+        check(session(ownership.navigationStopped(label)) == replaced);
+        check(ownership.navigationStarted(new Object()));
+        check(ownership.transit(transit("换导航页后旧帧"), next, false) == null);
+    }
+
     private static void pagelessColdStartAndRestart() {
         AmapTransitOwnership ownership = new AmapTransitOwnership();
         AmapSceneData cold = ownership.transit(transit("无页面冷启动"), null, false);
@@ -315,6 +394,65 @@ public final class AmapTransitOwnershipTest {
         check(session.tick(7200) == null);
     }
 
+    private static void explicitBeginBeforeLabel() {
+        AmapTransitOwnership owner = new AmapTransitOwnership();
+        Object label = new Object();
+        Object frame = new Object();
+        check(owner.navigationStarted(label));
+        long first = session(owner.transit(transit("旧行程"), frame, false));
+        check(session(owner.navigationStopped(label)) == first);
+        check(owner.transit(transit("普通迟到帧"), frame, false) == null);
+        check(owner.transit(transit("已销毁"), frame, true, true) == null);
+        check(owner.transit(transit(""), frame, false, true) == null);
+        check(owner.transit(transit("无页"), null, false, true) == null);
+        check(owner.transit(AmapSceneData.end(TRANSIT), frame, false, true) == null);
+        long second = session(owner.transit(transit("新行程"), frame, false, true));
+        check(second > first);
+        check(!owner.navigationStarted(label));
+        check(session(owner.transit(transit("重复启动"), frame, false, true)) == second);
+        check(owner.endForSession(first) == null);
+        check(session(owner.navigationStopped(label)) == second);
+        long third = session(owner.transit(transit("标签页启动"), label, false, true));
+        check(third > second);
+        check(session(owner.transit(transit("补绑帧页"), frame, false)) == third);
+        check(takeover(owner.walk(walk("步行"))) == third);
+        check(owner.transit(transit("旧页重放"), frame, false, true) == null);
+    }
+
+    private static void restartPublishesFirstRouteNotice() {
+        AmapTransitOwnership owner = new AmapTransitOwnership();
+        AmapNavigationSession health = new AmapNavigationSession();
+        Object label = new Object();
+        Object frame = new Object();
+        check(owner.navigationStarted(label));
+        AmapSceneData first = owner.transit(transit("同一路线"), frame, false);
+        AmapNavigationSession.Change old = health.direct(first, 1000, 1000);
+        check(old != null);
+        AmapSceneData stop = owner.navigationStopped(label);
+        check(health.receive(stop, 1100, 1100).trip.end);
+        check(owner.navigationStarted(label));
+        // 路线通知可能是重开后唯一的首帧，不能等下一次位置更新。
+        AmapSceneData notice = owner.transit(transit("同一路线")
+                .withDetails(new JSONObject().put("source", "engine")), null, false);
+        check(session(notice) > session(first));
+        AmapNavigationSession.Change start = health.receive(notice, 1120, 1121);
+        check(start != null && start.round > old.round && !start.trip.end);
+        check(health.receive(stop, 1122, 1122) == null);
+        check(health.receive(first, 1123, 1123) == null);
+        check(health.tick(1221) == null);
+        AmapSceneData update = owner.transit(transit("同一程刷新"), frame, false);
+        check(health.receive(update, 1300, 1300) == null);
+        check(health.tick(1400).round == start.round);
+        check(health.tick(2600) == null);
+        check(health.receive(owner.navigationStopped(label), 2700, 2700).trip.end);
+        check(health.receive(transit("无代际旧通知").withDetails(
+                new JSONObject().put("source", "engine")), 2710, 2710) == null);
+        check(owner.navigationStarted(label));
+        AmapSceneData third = owner.transit(transit("第三次首帧"), frame, false);
+        AmapNavigationSession.Change immediate = health.receive(third, 2720, 2720);
+        check(immediate != null && immediate.round > start.round);
+    }
+
     private static void independentAndDrivingUnaffected() {
         AmapNavigationSession session = new AmapNavigationSession();
         AmapNavigationSession.Change walk = session.direct(walk("纯步行"), 1000, 1000);
@@ -335,9 +473,13 @@ public final class AmapTransitOwnershipTest {
         walkingAndNewMetro();
         explicitRestartOnOldPage();
         takeoverRecordsRealStopAndDestroyOnly();
+        sameRouteImmediateRestartKeepsFramePage();
+        restartCanReplaceFramePage();
         pagelessColdStartAndRestart();
         invalidWalkAndStaleTail();
         sessionSequence();
+        explicitBeginBeforeLabel();
+        restartPublishesFirstRouteNotice();
         independentAndDrivingUnaffected();
         System.out.println("AmapTransitOwnershipTest checks=" + checks);
     }

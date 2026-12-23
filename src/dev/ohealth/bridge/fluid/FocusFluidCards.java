@@ -84,6 +84,15 @@ final class FocusFluidCards {
         if (!accepts(sbn) || context == null) {
             return false;
         }
+        if (nativeMode && TaobaoSeedlingData.PACKAGE_NAME.equals(sbn.getPackageName())
+                && TaobaoSeedlingChannel.isConfirmedFlash(context, sbn)) {
+            // Native Taobao flash owns this notification even when it arrived
+            // after the replay's first snapshot or the same key changed from
+            // ordinary logistics.  Withdraw any legacy compatibility card for
+            // this key and never route the original/private payload through it.
+            withdraw(prefs(context), cardId(sbn.getKey()));
+            return true;
+        }
         ClassLoader cl = context.getClassLoader();
         if (cl == null) {
             cl = FocusFluidCards.class.getClassLoader();

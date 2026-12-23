@@ -54,8 +54,15 @@ final class AmapNavigationSession {
     // 窗口从首帧开始，后续消息不可推迟截止时间，结束和清除仍立即下发。
     Change receive(AmapSceneData next, long sent, long now) {
         long due = publishAt;
+        long previousRound = round;
         Change update = direct(next, sent, now);
         if (update == null || update.trip.end) return update;
+        // 明确重开的首帧立即发布。相同会话的后续刷新仍走 100ms 合并窗口。
+        if (round != previousRound && next.type == TRANSIT && transitClosedToken > 0L
+                && transitToken > transitClosedToken && next.details != null
+                && next.details.optLong(AmapTransitOwnership.DETAIL_SESSION, 0L) == transitToken) {
+            return update;
+        }
         publishAt = due == NO_TIMER ? now + 100L : due;
         return now >= publishAt ? changed() : null;
     }
@@ -123,7 +130,8 @@ final class AmapNavigationSession {
             return changed();
         }
         boolean engine = next.details != null && "engine".equals(next.details.optString("source"));
-        if (active != null && active.end && engine && sent < clearAt) return null;
+        // 路线通知也标记为 engine。新一程的通知不能被上一程结束画面的等待窗口吞掉。
+        if (active != null && active.end && engine && sent < clearAt && !newerTransit) return null;
         if (same && !active.end && !fallback) {
             if (engine) engineAt = now;
             if (!engine && drive(next.type) && engineAt >= 0 && now - engineAt < 5_000L) {

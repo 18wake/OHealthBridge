@@ -95,6 +95,7 @@ public final class NativeSeedlingClient {
     private volatile boolean rebindEndpointsToActive;
     private int pendingStaleCleanupCardId = -1;
     private long lastRefresh;
+    private final NativePublishPolicy.TransitRefresh transitRefresh = new NativePublishPolicy.TransitRefresh();
     private android.os.IBinder hostToken;
     private String notificationKey;
 
@@ -311,6 +312,11 @@ public final class NativeSeedlingClient {
 
     public static boolean isReady() {
         return channelHook;
+    }
+
+    /** True while this slot still has a local write queued for the native pump. */
+    public synchronized boolean hasPendingWrite() {
+        return pendingWrite;
     }
 
     public boolean hasActiveEndpoint() {
@@ -860,6 +866,9 @@ public final class NativeSeedlingClient {
             } else {
                 pendingWrite = false;
                 providerDown = false;
+                if (slot.business == NavigationBusiness.INSTANCE) {
+                    transitRefresh.published(state.instance, frame, SystemClock.elapsedRealtime());
+                }
                 if (recovering) umsReconnectNeeded = true;
             }
             remember(state);
@@ -876,6 +885,7 @@ public final class NativeSeedlingClient {
     }
 
     public synchronized void clear() {
+        transitRefresh.cancel();
         pendingWrite = false;
         fingerprint = null;
         hostToken = null;
@@ -1425,9 +1435,15 @@ public final class NativeSeedlingClient {
             resetLocalFallback(endpoints);
             log("watch reconnect redelivery count=" + changed);
         }
-        if (online && !anyRegisteredEndpoint(endpoints) && elapsed - lastRefresh >= 15000L
-                && System.currentTimeMillis() - state.instance > 5000L) {
-            lastRefresh = elapsed;
+        boolean subscribed = anyRegisteredEndpoint(endpoints);
+        long retryDecision = online && slot.business == NavigationBusiness.INSTANCE
+                ? transitRefresh.poll(state.instance, subscribed, elapsed) : Long.MAX_VALUE;
+        if (retryDecision > 0L && retryDecision != Long.MAX_VALUE) schedule(retryDecision);
+        boolean normalRefresh = online && !subscribed && elapsed - lastRefresh >= 15000L
+                && System.currentTimeMillis() - state.instance > 5000L;
+        if (retryDecision == 0L || normalRefresh) {
+            if (normalRefresh) lastRefresh = elapsed;
+            if (retryDecision == 0L) log("transit_restart_refresh no_subscription");
             Bundle refreshed = stateCall("miumsRefresh");
             if (refreshed == null) {
                 providerDown = true;

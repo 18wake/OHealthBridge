@@ -592,6 +592,7 @@ public final class VirtualUmsBootstrap {
                 return;
             }
             boolean navigation = NavigationBusiness.isNavigationSource(root.optJSONObject("options"));
+            boolean taobaoFlash = TaobaoStandardTree.isFlashFrame(root);
             final String des = navigation && secondary.isEmpty() ? "高德导航中" : secondary;
             Object pantanal = null;
             for (Field field : targetCallback.getClass().getDeclaredFields()) {
@@ -615,7 +616,16 @@ public final class VirtualUmsBootstrap {
                 log("standard watch data: copy failed");
                 return;
             }
-            if (navigation) attachNavigationTree(updated, title, des, ui);
+            if (navigation) {
+                attachNavigationTree(updated, title, des, ui);
+            } else if (taobaoFlash) {
+                // Taobao flash-buy uses an independent Standard tree: real
+                // whitelisted Taobao fields plus its rider image, never
+                // navigation wording/icons or the legacy Lite channel.
+                byte[] rider = moduleAsset(TaobaoStandardTree.RIDER_ASSET);
+                log("standard taobao tree=" + TaobaoStandardTree.attach(updated, ui, rider)
+                        + " rider=" + (rider != null));
+            }
             Runnable task = new Runnable() {
                 @Override
                 public void run() {
@@ -667,6 +677,34 @@ public final class VirtualUmsBootstrap {
     }
 
     private static final Map<String, byte[]> NAV_ASSETS = new HashMap<>();
+    private static final Map<String, byte[]> MODULE_ASSETS = new HashMap<>();
+
+    /** 从模块 APK 读取独立资源，供淘宝 D12 等非导航树使用。 */
+    private static synchronized byte[] moduleAsset(String path) {
+        if (path == null || !path.matches("assets/images/[a-z0-9_]{1,56}\\.png")) return null;
+        if (MODULE_ASSETS.containsKey(path)) return MODULE_ASSETS.get(path);
+        try {
+            Context context = currentApplication();
+            if (context == null) return null;
+            String apk = moduleApkPath(context);
+            if (apk == null) return null;
+            try (java.util.zip.ZipFile module = new java.util.zip.ZipFile(apk)) {
+                java.util.zip.ZipEntry entry = module.getEntry(path);
+                if (entry == null) return null;
+                try (java.io.InputStream in = module.getInputStream(entry)) {
+                    java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    byte[] data = out.toByteArray();
+                    MODULE_ASSETS.put(path, data);
+                    return data;
+                }
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
 
     /** 健康的图片读取器以 props.src 为键查找 EngineRawData，不接受只有文件名的图片节点。 */
     private static synchronized byte[] navigationAsset(String path) throws Exception {
