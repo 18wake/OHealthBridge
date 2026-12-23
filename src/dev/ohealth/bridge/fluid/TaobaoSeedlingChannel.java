@@ -2,14 +2,21 @@ package dev.ohealth.bridge.fluid;
 
 import android.app.Notification;
 import android.content.Context;
+import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
 
+import java.lang.reflect.Method;
 import java.util.HashSet;
 import java.util.Set;
 
+import dev.ohealth.bridge.Xp;
 import dev.ohealth.bridge.fluid.HyperOsFocusParser.FocusData;
 import dev.ohealth.bridge.fluid.TaobaoSeedlingData.Result;
 import dev.ohealth.bridge.miums.NativeSeedlingClient;
+import dev.ohealth.bridge.miums.NavigationTransport;
+import dev.ohealth.bridge.miums.SeedlingOutputModifier;
+import dev.ohealth.bridge.miums.TaobaoStandardTree;
+import io.github.libxposed.api.XposedInterface;
 
 /**
  * Android adapter for the direct Taobao flash-buy seedling channel.
@@ -18,11 +25,14 @@ import dev.ohealth.bridge.miums.NativeSeedlingClient;
  * including while the native publisher is pending.  It never means the
  * provider already accepted the card.</p>
  */
-final class TaobaoSeedlingChannel {
+public final class TaobaoSeedlingChannel {
+    private static final String TAG = "OHealthBridge.TaobaoSeedling";
     static final int MAX_PENDING_ATTEMPTS =
             TaobaoSeedlingPolicy.MAX_PENDING_ATTEMPTS;
     static final long RETRY_DELAY_MS = TaobaoSeedlingPolicy.RETRY_DELAY_MS;
     private static final String PUBLISH_LABEL = "taobao food-delivery";
+    private static volatile boolean sRegistered;
+    private static volatile boolean sConverterHooked;
     private static long eventEpoch;
 
     private static final TaobaoSeedlingPolicy<Result> POLICY =
@@ -275,6 +285,83 @@ final class TaobaoSeedlingChannel {
             }
             return new ReplayResult(handled, failure, eventEpoch);
         }
+    }
+
+    public static synchronized void install(ClassLoader cl, XposedInterface xp) {
+        if (!sRegistered) {
+            sRegistered = true;
+            NavigationTransport.registerModifier(
+                    TaobaoSeedlingData.SERVICE_ID,
+                    TaobaoSeedlingData.PACKAGE_NAME,
+                    new SeedlingOutputModifier() {
+                        @Override public void onWatchOutput(Bundle data, boolean isTransit) {
+                            applyWatchGradient(data, true);
+                        }
+                    });
+        }
+        if (sConverterHooked || cl == null || xp == null) {
+            return;
+        }
+        try {
+            final Method convM = OHealthCompat.resolveConvertFluidNew(cl);
+            if (convM == null) {
+                Xp.log(TAG, "taobao converter hook unavailable");
+                return;
+            }
+            convM.setAccessible(true);
+            xp.hook(convM).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    final Object arg1 = chain.getArg(1);
+                    if (arg1 instanceof Bundle) {
+                        final Bundle b = (Bundle) arg1;
+                        if (isTaobaoSeedlingBundle(chain.getArg(0), b)) {
+                            applyWatchGradient(b, false);
+                        }
+                    }
+                    return chain.proceed();
+                }
+            });
+            sConverterHooked = true;
+            Xp.log(TAG, "taobao converter hook ready: "
+                    + convM.getDeclaringClass().getName() + "#" + convM.getName());
+        } catch (Throwable t) {
+            Xp.log(TAG, "taobao converter hook failed " + t.getClass().getSimpleName());
+        }
+    }
+
+    static boolean shouldApplyWatchGradient(String serviceId, String pkg, String types,
+                                            boolean hasProgressKeys,
+                                            boolean hasCompatNotifyLevel) {
+        if (hasCompatNotifyLevel) return false;
+        if (TaobaoSeedlingData.SERVICE_ID.equals(serviceId)) return true;
+        if (!TaobaoSeedlingData.PACKAGE_NAME.equals(pkg)) return false;
+        String safeTypes = types == null ? "" : types;
+        return safeTypes.contains("center:common") || hasProgressKeys;
+    }
+
+    private static boolean isTaobaoSeedlingBundle(Object bean, Bundle b) {
+        if (b == null) return false;
+        String serviceId = b.getString("KEY_SERVICE_ID", "");
+        String pkg = b.getString("KEY_DATA_SOURCE_PKG", "");
+        if ((pkg == null || pkg.isEmpty()) && bean != null) {
+            try {
+                final Object pkgObj = bean.getClass().getMethod("getPackageName").invoke(bean);
+                if (pkgObj != null) pkg = String.valueOf(pkgObj);
+            } catch (Throwable ignored) {
+            }
+        }
+        String types = b.getString("KEY_TYPES", "");
+        boolean hasProgressKeys = b.containsKey("KEY_D13_NODES") || b.containsKey("PERCENT");
+        boolean hasCompatNotifyLevel = b.containsKey(FluidCardPayload.NOTIFY_LEVEL_KEY);
+        return shouldApplyWatchGradient(serviceId, pkg, types, hasProgressKeys, hasCompatNotifyLevel);
+    }
+
+    private static void applyWatchGradient(Bundle data, boolean fromTransport) {
+        if (data == null || data.containsKey(FluidCardPayload.NOTIFY_LEVEL_KEY)) return;
+        data.putInt("F1_COLOR", TaobaoStandardTree.BG_COLOR_START);
+        data.putInt("F1_COLOR_START", TaobaoStandardTree.BG_COLOR_START);
+        data.putInt("F1_COLOR_END", TaobaoStandardTree.BG_COLOR_END);
     }
 
     private static NativeSeedlingClient clientForSlot() {

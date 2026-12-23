@@ -1,5 +1,13 @@
 # 变更记录
 
+## 2.103.7（237，淘宝闪购深橙渐变背景色与送达留存）
+
+- 淘宝闪购原生 Standard 手表树新增 `expanded` / `F1` 背景色节点（`bgColor` / `bg-color` 设为 `#FF451E05`）。
+- 新增 `TaobaoSeedlingChannel.install()` 并在 `HookEntry` 原生 transport 分支接入，注册 `NavigationTransport` 修饰器并复用 DexKit 的 `OHealthCompat.resolveConvertFluidNew` 转换器 Hook，向原生淘宝闪购手表输出注入深橙渐变背景（`F1_COLOR` / `F1_COLOR_START=#FF451E05`、`F1_COLOR_END=#FF1A0B03`）；跳过含兼容卡标记的普通淘宝通知，Hook 不可用时降级保留节点树 `F1` 背景色。
+- 区分「已送达 / 进度 100%」与「订单取消 / 全额退款」：已送达卡片不再触发 3 秒自动过期撤卡，而是保留「已送达」与 100% 进度，跟随手机通知生命周期（划掉或超级岛超时消失时经 `onNotificationRemoved` / `reconcileNotifications` 撤卡，最长 30 分钟保底）；真正取消或全额退款仍维持 3 秒自动撤卡。
+- 紧裁淘宝闪购骑手图 `assets/images/taobao_progress_rider.png`（`180×141` → 正方形 `116×116`，去除左右多余透明留白），显著放大手表 `D12` 固定槽位内的可见骑手尺寸。
+- 手表端深橙渐变背景、送达留存与放大骑手图效果待真机验证。
+
 ## 2.103.6（236，淘宝闪购大标题与正文排版）
 
 - 淘宝闪购手表大卡大标题（`B1`）优先显示完整焦点通知标题（如「骑士正在店内取货，请耐心等待」），仅在标题为空或为通用兜底名「淘宝闪购」且有明确状态时回退到状态短文；桌面指示窗（`B`/`B0`）仍保留简短状态与到达时间。
