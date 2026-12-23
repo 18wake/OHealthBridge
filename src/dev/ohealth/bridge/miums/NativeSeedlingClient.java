@@ -88,6 +88,7 @@ public final class NativeSeedlingClient {
     private String fingerprint;
     private volatile Snapshot local;
     private long lastSave;
+    private long lastPrefsSave;
     private volatile boolean pendingWrite, pendingClear;
     // 同一 Provider 的某个请求失败，不代表其他卡位也丢失了确认或需要重投。
     private volatile boolean providerDown;
@@ -871,6 +872,20 @@ public final class NativeSeedlingClient {
                 }
                 if (recovering) umsReconnectNeeded = true;
             }
+            boolean sameInstance = continuing && local != null && state != null
+                    && local.instance == state.instance;
+            boolean fastPath = providerAccepted && sameInstance && !pendingClear
+                    && !providerDown && !rebindEndpointsToActive
+                    && !umsReconnectNeeded && !recovering;
+            if (fastPath) {
+                remember(state, false);
+                cancelNativeCleanupForOpenEndpoints();
+                lastSave = now;
+                fingerprint = frameFingerprint;
+                if (tryFastInject(state)) {
+                    return true;
+                }
+            }
             remember(state);
             cancelNativeCleanupForOpenEndpoints();
             lastSave = now;
@@ -987,10 +1002,72 @@ public final class NativeSeedlingClient {
         }
     }
 
+    private boolean tryFastInject(final Snapshot state) {
+        final String targetInstanceId = state.instanceId();
+        final List<Endpoint> targets = new ArrayList<Endpoint>();
+        for (Endpoint endpoint : endpoints()) {
+            synchronized (endpoint) {
+                if (!endpoint.closed && endpoint.wasRegistered
+                        && targetInstanceId.equals(endpoint.targetInstanceId)) {
+                    targets.add(endpoint);
+                }
+            }
+        }
+        if (targets.isEmpty()) {
+            return false;
+        }
+        WORKER.execute(new Runnable() {
+            @Override
+            public void run() {
+                if (local != state || pendingClear || providerDown) {
+                    return;
+                }
+                Context context = currentApplication();
+                if (context == null) {
+                    return;
+                }
+                boolean fallback = false;
+                for (Endpoint endpoint : targets) {
+                    String callbackId;
+                    synchronized (endpoint) {
+                        if (endpoint.closed || !targetInstanceId.equals(endpoint.targetInstanceId)) {
+                            continue;
+                        }
+                        endpoint.grantGeneration = state.generation;
+                        endpoint.grantDigest = state.digest;
+                        endpoint.grantSource = LOCAL;
+                        callbackId = endpoint.callbackId;
+                    }
+                    try {
+                        int result = inject(context, callbackId, state.uiData);
+                        if (result != 0) {
+                            fallback = true;
+                        }
+                    } catch (Throwable ignored) {
+                        fallback = true;
+                    }
+                }
+                if (fallback) {
+                    schedule(0);
+                }
+            }
+        });
+        return true;
+    }
+
     private void remember(Snapshot state) {
+        remember(state, true);
+    }
+
+    private void remember(Snapshot state, boolean forcePrefs) {
         local = state;
+        long elapsed = SystemClock.elapsedRealtime();
+        if (!forcePrefs && state != null && (elapsed - lastPrefsSave) < 10_000L) {
+            return;
+        }
         Context context = currentApplication();
         if (context == null) return;
+        lastPrefsSave = elapsed;
         SharedPreferences.Editor e = context.getSharedPreferences(slot.localPrefs(), 0).edit().clear();
         if (state != null) e.putString("uiData", state.uiData).putLong("generation", state.generation)
                 .putLong("instance", state.instance).putLong("deadline", state.deadline)

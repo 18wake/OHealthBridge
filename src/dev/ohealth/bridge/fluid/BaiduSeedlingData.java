@@ -294,6 +294,9 @@ public final class BaiduSeedlingData {
         return cp1;
     }
 
+    private static volatile byte[] sLastTurnPngBytes;
+    private static volatile String sLastTurnPngB64 = "";
+
     private static void buildWalkAndBikeUi(
             JSONObject ui, String title, String detail, String sceneName,
             boolean hasProcess, int percent, String[] d13Nodes,
@@ -312,7 +315,15 @@ public final class BaiduSeedlingData {
         if (override != null && override.d1PngBytes != null
                 && override.d1PngBytes.length > 8 && override.d1PngBytes.length <= 65536
                 && isPng(override.d1PngBytes)) {
-            ui.put("turnPng", Base64.encodeToString(override.d1PngBytes, Base64.NO_WRAP));
+            String b64;
+            if (override.d1PngBytes == sLastTurnPngBytes && !sLastTurnPngB64.isEmpty()) {
+                b64 = sLastTurnPngB64;
+            } else {
+                b64 = Base64.encodeToString(override.d1PngBytes, Base64.NO_WRAP);
+                sLastTurnPngBytes = override.d1PngBytes;
+                sLastTurnPngB64 = b64;
+            }
+            ui.put("turnPng", b64);
         }
 
         ui.put("primaryInfo", title);
