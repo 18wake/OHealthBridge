@@ -37,6 +37,9 @@ public final class BaiduSeedlingChannel {
         UNAVAILABLE
     }
 
+    private static final Object CHANNEL_LOCK = new Object();
+    private static final long TAXI_PRIORITY_MS = 15_000L;
+    private static volatile long sTaxiLastPublishMs = 0L;
     private static volatile BaiduSeedlingData.IndicatorOverride sOverride;
     private static final java.util.concurrent.atomic.AtomicBoolean sPendingVibrate =
             new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -217,63 +220,87 @@ public final class BaiduSeedlingChannel {
                 && NativeSeedlingClient.forSlot(SERVICE_ID, 0) != null;
     }
 
+    static boolean isTaxiPriorityActive() {
+        if (BaiduSeedlingData.PAGE_TAXI_PROGRESS.equals(sPublishedPage)) {
+            return true;
+        }
+        long last = sTaxiLastPublishMs;
+        return last > 0L && (android.os.SystemClock.elapsedRealtime() - last) < TAXI_PRIORITY_MS;
+    }
+
     static void bindHostToken(android.os.IBinder token) {
-        NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
-        if (client != null) {
-            client.bindHostToken(token);
+        synchronized (CHANNEL_LOCK) {
+            NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
+            if (client != null) {
+                client.bindHostToken(token);
+            }
         }
     }
 
     static void setNotificationKey(String key) {
-        NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
-        if (client != null) {
-            client.setNotificationKey(key);
+        synchronized (CHANNEL_LOCK) {
+            NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
+            if (client != null) {
+                client.setNotificationKey(key);
+            }
         }
     }
 
     static PublishResult tryPublish(String title, String body, FluidTemplateSpec spec, int level) {
-        NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
-        if (!NativeSeedlingClient.isReady() || client == null) {
-            return PublishResult.UNAVAILABLE;
-        }
-        install();
-        try {
-            BaiduSeedlingData.Result res = BaiduSeedlingAdapter.build(
-                    title, body, spec, level, System.currentTimeMillis());
-            sOverride = res.override;
-            if (level == 1) {
-                sPendingVibrate.set(true);
+        synchronized (CHANNEL_LOCK) {
+            NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
+            if (!NativeSeedlingClient.isReady() || client == null) {
+                return PublishResult.UNAVAILABLE;
             }
-            sPublishedPage = res.pageId;
-            boolean published = client.publish(res.json, res.fingerprint,
-                    "baidu snapshot page=" + res.pageId);
-            return published ? PublishResult.DELIVERED : PublishResult.UNAVAILABLE;
-        } catch (Throwable t) {
-            Xp.log(TAG, "seedling publish fallback " + t.getClass().getSimpleName());
-            return PublishResult.UNAVAILABLE;
+            install();
+            try {
+                BaiduSeedlingData.Result res = BaiduSeedlingAdapter.build(
+                        title, body, spec, level, System.currentTimeMillis());
+                sOverride = res.override;
+                if (level == 1) {
+                    sPendingVibrate.set(true);
+                }
+                sPublishedPage = res.pageId;
+                boolean published = client.publish(res.json, res.fingerprint,
+                        "baidu snapshot page=" + res.pageId);
+                if (published && BaiduSeedlingData.PAGE_TAXI_PROGRESS.equals(res.pageId)) {
+                    sTaxiLastPublishMs = android.os.SystemClock.elapsedRealtime();
+                }
+                return published ? PublishResult.DELIVERED : PublishResult.UNAVAILABLE;
+            } catch (Throwable t) {
+                Xp.log(TAG, "seedling publish fallback " + t.getClass().getSimpleName());
+                return PublishResult.UNAVAILABLE;
+            }
         }
     }
 
     static void clearIfPage(String pageId) {
-        if (pageId != null && pageId.equals(sPublishedPage)) {
-            clear();
+        synchronized (CHANNEL_LOCK) {
+            if (pageId != null && pageId.equals(sPublishedPage)) {
+                clear();
+            }
         }
     }
 
     static void clearIfNotPage(String excludedPageId) {
-        if (excludedPageId == null || !excludedPageId.equals(sPublishedPage)) {
-            clear();
+        synchronized (CHANNEL_LOCK) {
+            if (excludedPageId == null || !excludedPageId.equals(sPublishedPage)) {
+                clear();
+            }
         }
     }
 
     static void clear() {
-        sOverride = null;
-        sPendingVibrate.set(false);
-        sPublishedPage = "";
-        sConfirmedPage = "";
-        NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
-        if (client != null) {
-            client.clear();
+        synchronized (CHANNEL_LOCK) {
+            sOverride = null;
+            sPendingVibrate.set(false);
+            sPublishedPage = "";
+            sConfirmedPage = "";
+            sTaxiLastPublishMs = 0L;
+            NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
+            if (client != null) {
+                client.clear();
+            }
         }
     }
 

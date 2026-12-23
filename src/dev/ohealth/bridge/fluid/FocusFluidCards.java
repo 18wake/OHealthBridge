@@ -236,10 +236,11 @@ final class FocusFluidCards {
         final int seedlingKind;
         final int seedlingSlot;
         final String sentTag;
-        if (isBaiduTaxi && BaiduSeedlingChannel.isReady()) {
+        final boolean baiduTaxiCanUseSeedling = isBaiduTaxi && BaiduSeedlingChannel.isReady();
+        if (baiduTaxiCanUseSeedling) {
             BaiduSeedlingChannel.setNotificationKey(sbn.getKey());
         }
-        if (isBaiduTaxi && BaiduSeedlingChannel.isReady()
+        if (baiduTaxiCanUseSeedling
                 && BaiduSeedlingChannel.tryPublish(title, text, spec, alert)
                 == BaiduSeedlingChannel.PublishResult.DELIVERED) {
             if (stored != null && remove != null) {
