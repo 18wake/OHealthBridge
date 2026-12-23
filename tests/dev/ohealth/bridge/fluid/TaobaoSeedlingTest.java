@@ -57,9 +57,9 @@ public final class TaobaoSeedlingTest {
         EngineTreeNodeData tree = render(result.json);
         check("骑士到店".equals(child(tree, "B").props.get("text")));
         check("12:21".equals(child(tree, "B0").props.get("text")));
-        check("骑士到店".equals(child(tree, "B1").props.get("text")));
-        check("预计5分钟后可送出 · 测试品牌".equals(child(tree, "C1").props.get("text")));
-        check("预计5分钟后可送出 · 测试品牌".equals(child(tree, "C2").props.get("text")));
+        check("预计5分钟后可送出".equals(child(tree, "B1").props.get("text")));
+        check("骑士已到店 · 请留意电话 · 测试品牌".equals(child(tree, "C1").props.get("text")));
+        check("骑士已到店 · 请留意电话 · 测试品牌".equals(child(tree, "C2").props.get("text")));
         check("2".equals(child(tree, "D13").props.get("current-step")));
         check("0".equals(child(tree, "D13").props.get("percent")));
         check(child(tree, "D12") != null && "image".equals(child(tree, "D12").type));
@@ -91,6 +91,9 @@ public final class TaobaoSeedlingTest {
         tree = render(TaobaoSeedlingData.buildPrivate(parse(payload), null, "key", 5L).json);
         check("骑士到店".equals(child(tree, "B").props.get("text")));
         check("12:21".equals(child(tree, "B0").props.get("text")));
+        check("骑士到店".equals(child(tree, "B1").props.get("text")));
+        check("12:21送达".equals(child(tree, "C1").props.get("text")));
+        check("12:21送达".equals(child(tree, "C2").props.get("text")));
         check(child(tree, "D13") == null);
         big.remove("imageTextInfoRight");
         tree = render(TaobaoSeedlingData.buildPrivate(parse(payload), null, "key", 6L).json);
@@ -120,11 +123,30 @@ public final class TaobaoSeedlingTest {
         check("小巷食堂".equals(ui.getString("brandName")));
         check("骑士已接单 · 小巷食堂(示例店)".equals(ui.getString("subtitle")));
         EngineTreeNodeData tree = render(result.json);
-        check("骑士接单".equals(child(tree, "B1").props.get("text")));
+        check("骑士接单".equals(child(tree, "B").props.get("text")));
+        check("预计12:36送达".equals(child(tree, "B1").props.get("text")));
         check("12:36".equals(child(tree, "B0").props.get("text")));
-        check("预计12:36送达 · 小巷食堂".equals(child(tree, "C1").props.get("text")));
-        check("预计12:36送达 · 小巷食堂".equals(child(tree, "C2").props.get("text")));
+        check("骑士已接单 · 小巷食堂(示例店)".equals(child(tree, "C1").props.get("text")));
+        check("骑士已接单 · 小巷食堂(示例店)".equals(child(tree, "C2").props.get("text")));
         check(child(tree, "D12") != null && "70".equals(child(tree, "D13").props.get("percent")));
+        // Full-title delivery card (sanitized)
+        base.put("title", "骑士正在店内取货，请耐心等待")
+                .put("content", "骑士已到店")
+                .put("subContent", "青禾茶饮(示例店)");
+        big.getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").put("title", "骑士到店");
+        v2.getJSONObject("progressInfo").put("progress", 50);
+        EngineTreeNodeData fullTree = render(TaobaoSeedlingData.buildPrivate(parse(payload), null, "test", 9L).json);
+        check("骑士到店".equals(child(fullTree, "B").props.get("text")));
+        check("骑士正在店内取货，请耐心等待".equals(child(fullTree, "B1").props.get("text")));
+        check("骑士已到店 · 青禾茶饮(示例店)".equals(child(fullTree, "C1").props.get("text")));
+        check("骑士已到店 · 青禾茶饮(示例店)".equals(child(fullTree, "C2").props.get("text")));
+        check(child(fullTree, "D12") != null
+                && "2".equals(child(fullTree, "D13").props.get("current-step"))
+                && "0".equals(child(fullTree, "D13").props.get("percent")));
+        base.put("title", "预计<font color='#0FAD50'>12:36</font>送达")
+                .put("content", "骑士已接单");
+        big.getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").put("title", "骑士接单");
+        v2.getJSONObject("progressInfo").put("progress", 35);
         base.put("subContent", "青禾茶饮（中心店）");
         check("青禾茶饮".equals(parse(payload).brandName));
         base.put("subContent", "橙子面馆");
@@ -184,7 +206,9 @@ public final class TaobaoSeedlingTest {
         check(!unknownUi.getString("detail").contains("-1"));
         check("".equals(unknownUi.getString("brandName")));
         EngineTreeNodeData unknownTree = render(unknownResult.json);
-        check("".equals(child(unknownTree, "C2").props.get("text")));
+        check("骑士已到店".equals(child(unknownTree, "B1").props.get("text")));
+        check("12:21送达".equals(child(unknownTree, "C1").props.get("text")));
+        check("12:21送达".equals(child(unknownTree, "C2").props.get("text")));
         check(child(unknownTree, "D12") == null && child(unknownTree, "D13") == null);
 
         FocusData delivered = new FocusData();

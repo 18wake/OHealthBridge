@@ -32,12 +32,18 @@ public final class TaobaoStandardTreeTest {
 
     private static JSONObject root(int progress, String eta, String etaText,
                                    String status, String title, String brandName) throws Exception {
+        return root(progress, eta, etaText, status, title, "", brandName);
+    }
+
+    private static JSONObject root(int progress, String eta, String etaText,
+                                   String status, String title, String subtitle,
+                                   String brandName) throws Exception {
         JSONObject options = new JSONObject();
         options.put("dataSourcePkgName", "com.taobao.taobao");
         options.put("pageId", "pages/index");
         JSONObject ui = new JSONObject();
         ui.put("title", title);
-        ui.put("subtitle", "合成副标题");
+        ui.put("subtitle", subtitle);
         if (brandName != null) ui.put("brandName", brandName);
         ui.put("status", status);
         ui.put("eta", eta);
@@ -80,7 +86,7 @@ public final class TaobaoStandardTreeTest {
 
     public static void main(String[] args) throws Exception {
         JSONObject flash = root(50, "12:21", "12:21送达",
-                "骑士到店", "预计5分钟后可送出", "测试品牌");
+                "骑士到店", "预计5分钟后可送出", "骑士已到店 · 测试品牌", "测试品牌");
         check(TaobaoStandardTree.isFlashFrame(flash));
         JSONObject ordinary = new JSONObject(flash.toString());
         ordinary.getJSONObject("options").put("dataSourcePkgName", "com.taobao.taobao");
@@ -97,9 +103,40 @@ public final class TaobaoStandardTreeTest {
         check(seedling.root != null && "stack".equals(seedling.root.type));
         check("骑士到店".equals(child(seedling.root, "B").props.get("text")));
         check("12:21".equals(child(seedling.root, "B0").props.get("text")));
-        check("骑士到店".equals(child(seedling.root, "B1").props.get("text")));
-        check("预计5分钟后可送出 · 测试品牌".equals(child(seedling.root, "C1").props.get("text")));
-        check("预计5分钟后可送出 · 测试品牌".equals(child(seedling.root, "C2").props.get("text")));
+        check("预计5分钟后可送出".equals(child(seedling.root, "B1").props.get("text")));
+        check("骑士已到店 · 测试品牌".equals(child(seedling.root, "C1").props.get("text")));
+        check("骑士已到店 · 测试品牌".equals(child(seedling.root, "C2").props.get("text")));
+        // Empty subtitle falls back to etaText + shop
+        JSONObject emptySubFlash = root(50, "12:21", "12:21送达",
+                "骑士到店", "预计5分钟后可送出", "", "测试品牌");
+        FakeSeedling emptySub = new FakeSeedling();
+        check(TaobaoStandardTree.attach(emptySub, emptySubFlash.getJSONObject("ui_data"), rider));
+        check("12:21送达 · 测试品牌".equals(child(emptySub.root, "C1").props.get("text")));
+        check("12:21送达 · 测试品牌".equals(child(emptySub.root, "C2").props.get("text")));
+        // Reference full-title card layout
+        JSONObject refCard = root(50, "12:21", "12:21送达",
+                "骑士到店", "骑士正在店内取货，请耐心等待",
+                "骑士已到店 · CoCo都可·现制茶饮(示例店)", "CoCo都可·现制茶饮");
+        FakeSeedling ref = new FakeSeedling();
+        check(TaobaoStandardTree.attach(ref, refCard.getJSONObject("ui_data"), rider));
+        check("骑士到店".equals(child(ref.root, "B").props.get("text")));
+        check("骑士正在店内取货，请耐心等待".equals(child(ref.root, "B1").props.get("text")));
+        check("骑士已到店 · CoCo都可·现制茶饮(示例店)".equals(child(ref.root, "C1").props.get("text")));
+        check("骑士已到店 · CoCo都可·现制茶饮(示例店)".equals(child(ref.root, "C2").props.get("text")));
+        EngineTreeNodeData refProgress = child(ref.root, "D13");
+        check(refProgress != null && "2".equals(refProgress.props.get("step"))
+                && "2".equals(refProgress.props.get("current-step"))
+                && "0".equals(refProgress.props.get("percent")));
+        check(child(ref.root, "D12") != null && "image".equals(child(ref.root, "D12").type));
+        // Generic title falls back to status for B1
+        JSONObject genericFrame = root(50, "12:21", "12:21送达",
+                "骑士到店", "淘宝闪购", "", "");
+        FakeSeedling generic = new FakeSeedling();
+        check(TaobaoStandardTree.attach(generic, genericFrame.getJSONObject("ui_data"), rider));
+        check("骑士到店".equals(child(generic.root, "B").props.get("text")));
+        check("骑士到店".equals(child(generic.root, "B1").props.get("text")));
+        check("12:21送达".equals(child(generic.root, "C1").props.get("text")));
+        check("12:21送达".equals(child(generic.root, "C2").props.get("text")));
         EngineTreeNodeData progress = child(seedling.root, "D13");
         check(progress != null && "progress".equals(progress.type));
         check("2".equals(progress.props.get("step")));
@@ -146,7 +183,7 @@ public final class TaobaoStandardTreeTest {
         check("".equals(child(unknown.root, "B0").props.get("text")));
         check("待确认".equals(child(unknown.root, "B").props.get("text")));
         check("待确认".equals(child(unknown.root, "B1").props.get("text")));
-        check("待确认".equals(child(unknown.root, "C1").props.get("text")));
+        check("".equals(child(unknown.root, "C1").props.get("text")));
         check("".equals(child(unknown.root, "C2").props.get("text")));
 
         JSONObject noBrandFrame = root(50, "12:21", "12:21送达",
@@ -154,8 +191,10 @@ public final class TaobaoStandardTreeTest {
         check(TaobaoStandardTree.isFlashFrame(noBrandFrame));
         FakeSeedling noBrand = new FakeSeedling();
         check(TaobaoStandardTree.attach(noBrand, noBrandFrame.getJSONObject("ui_data")));
+        check("预计5分钟后可送出".equals(child(noBrand.root, "B1").props.get("text")));
+        check("12:21送达".equals(child(noBrand.root, "C1").props.get("text")));
         String emptyBrand = String.valueOf(child(noBrand.root, "C2").props.get("text"));
-        check("预计5分钟后可送出".equals(emptyBrand));
+        check("12:21送达".equals(emptyBrand));
         check(!emptyBrand.contains("不应展示的大卡详情")
                 && !emptyBrand.contains("50%") && !emptyBrand.contains("淘宝闪购"));
 
