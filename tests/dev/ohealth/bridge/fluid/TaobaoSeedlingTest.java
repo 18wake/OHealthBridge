@@ -163,7 +163,35 @@ public final class TaobaoSeedlingTest {
                 "com.example.delivery", null, null, null).brandName));
     }
 
+    private static void testWatchGradientGuardAndWiring() throws Exception {
+        check(TaobaoSeedlingChannel.shouldApplyWatchGradient(
+                "536899035", "com.taobao.taobao", "", false, false));
+        check(TaobaoSeedlingChannel.shouldApplyWatchGradient(
+                "", "com.taobao.taobao", "center:common", false, false));
+        check(TaobaoSeedlingChannel.shouldApplyWatchGradient(
+                "", "com.taobao.taobao", "", true, false));
+        check(!TaobaoSeedlingChannel.shouldApplyWatchGradient(
+                "536899035", "com.taobao.taobao", "center:common", true, true));
+        check(!TaobaoSeedlingChannel.shouldApplyWatchGradient(
+                "", "com.taobao.taobao", "center:logistics", false, false));
+        check(!TaobaoSeedlingChannel.shouldApplyWatchGradient(
+                "", "com.autonavi.minimap", "center:common", true, false));
+
+        String hookEntry = new String(Files.readAllBytes(Paths.get(
+                "src/dev/ohealth/bridge/HookEntry.java")), StandardCharsets.UTF_8);
+        check(hookEntry.contains("dev.ohealth.bridge.fluid.TaobaoSeedlingChannel.install(cl, this);"));
+
+        String channel = new String(Files.readAllBytes(Paths.get(
+                "src/dev/ohealth/bridge/fluid/TaobaoSeedlingChannel.java")), StandardCharsets.UTF_8);
+        check(channel.contains("NavigationTransport.registerModifier("));
+        check(channel.contains("OHealthCompat.resolveConvertFluidNew(cl)"));
+        check(channel.contains("data.putInt(\"F1_COLOR\", TaobaoStandardTree.BG_COLOR_START);"));
+        check(channel.contains("data.putInt(\"F1_COLOR_START\", TaobaoStandardTree.BG_COLOR_START);"));
+        check(channel.contains("data.putInt(\"F1_COLOR_END\", TaobaoStandardTree.BG_COLOR_END);"));
+    }
+
     public static void main(String[] args) throws Exception {
+        testWatchGradientGuardAndWiring();
         testDeliveryShopAndProgressText();
         JSONObject sample = testIslandPayload();
         FocusData focus = new FocusData();
@@ -217,7 +245,13 @@ public final class TaobaoSeedlingTest {
         delivered.islandRightText = "12:21送达";
         delivered.progress = 100;
         delivered.scene = "foodDelivery";
-        check(TaobaoSeedlingData.build(delivered, "key-C", 300L).ended);
+        TaobaoSeedlingData.Result deliveredResult =
+                TaobaoSeedlingData.build(delivered, "key-C", 300L);
+        check(deliveredResult != null && !deliveredResult.ended);
+        check(TaobaoSeedlingData.isDelivered(delivered, 100));
+        JSONObject deliveredUi = new JSONObject(deliveredResult.json).getJSONObject("ui_data");
+        check(!deliveredUi.getBoolean("ended") && deliveredUi.getInt("progress") == 100);
+        check("已送达".equals(deliveredUi.getString("detail")));
         FocusData cancelled = new FocusData();
         cancelled.cancelled = true;
         cancelled.scene = "foodDelivery";
@@ -455,32 +489,61 @@ public final class TaobaoSeedlingTest {
         partialRefund.title = "部分退款成功，骑士正在配送";
         partialRefund.progress = 100;
         partialRefund.scene = "foodDelivery";
-        check(!TaobaoSeedlingData.isEnded(partialRefund, 100));
+        check(!TaobaoSeedlingData.isEnded(partialRefund, 100)
+                && !TaobaoSeedlingData.isDelivered(partialRefund, 100));
         FocusData cancelPending = new FocusData();
         cancelPending.title = "订单取消申请中";
         cancelPending.progress = 100;
-        check(!TaobaoSeedlingData.isEnded(cancelPending, 100));
+        check(!TaobaoSeedlingData.isEnded(cancelPending, 100)
+                && !TaobaoSeedlingData.isDelivered(cancelPending, 100));
         FocusData refundCancelled = new FocusData();
         refundCancelled.title = "已取消退款申请";
         refundCancelled.progress = 100;
-        check(!TaobaoSeedlingData.isEnded(refundCancelled, 100));
-        // An explicit delivery terminal state overrides ancillary after-sales
-        // wording; it must retract the card instead of staying live forever.
+        check(!TaobaoSeedlingData.isEnded(refundCancelled, 100)
+                && !TaobaoSeedlingData.isDelivered(refundCancelled, 100));
+        // An explicit delivered state overrides ancillary after-sales wording,
+        // stays visible on the watch (ended=false), and snaps progress to 100%.
         FocusData deliveredRefund = new FocusData();
         deliveredRefund.title = "已送达";
         deliveredRefund.subTitle = "申请退款";
         deliveredRefund.progress = 50;
-        check(TaobaoSeedlingData.isEnded(deliveredRefund, 50));
+        deliveredRefund.scene = "foodDelivery";
+        check(!TaobaoSeedlingData.isEnded(deliveredRefund, 50)
+                && TaobaoSeedlingData.isDelivered(deliveredRefund, 50));
+        TaobaoSeedlingData.Result deliveredRefundRes =
+                TaobaoSeedlingData.build(deliveredRefund, "key-del-refund", 500L);
+        JSONObject deliveredRefundUi = new JSONObject(deliveredRefundRes.json).getJSONObject("ui_data");
+        check(!deliveredRefundRes.ended && deliveredRefundUi.getInt("progress") == 100);
         FocusData completedPartialRefund = new FocusData();
         completedPartialRefund.title = "订单已完成";
         completedPartialRefund.subTitle = "部分退款成功";
         completedPartialRefund.progress = 100;
-        check(TaobaoSeedlingData.isEnded(completedPartialRefund, 100));
+        check(!TaobaoSeedlingData.isEnded(completedPartialRefund, 100)
+                && TaobaoSeedlingData.isDelivered(completedPartialRefund, 100));
         FocusData signedRefundCancelled = new FocusData();
         signedRefundCancelled.title = "已签收";
         signedRefundCancelled.subContent = "已取消退款申请";
         signedRefundCancelled.progress = 30;
-        check(TaobaoSeedlingData.isEnded(signedRefundCancelled, 30));
+        check(!TaobaoSeedlingData.isEnded(signedRefundCancelled, 30)
+                && TaobaoSeedlingData.isDelivered(signedRefundCancelled, 30));
+        // Delivered without progress must not fabricate a progress bar.
+        FocusData deliveredNoProg = new FocusData();
+        deliveredNoProg.title = "已送达";
+        deliveredNoProg.progress = -1;
+        deliveredNoProg.scene = "foodDelivery";
+        check(new JSONObject(TaobaoSeedlingData.build(deliveredNoProg, "key-del-noprog", 501L).json)
+                .getJSONObject("ui_data").getInt("progress") == -1);
+        // True cancellations and full refunds keep 3-second short terminal TTL.
+        FocusData cancelText = new FocusData();
+        cancelText.title = "订单已取消";
+        cancelText.scene = "foodDelivery";
+        check(TaobaoSeedlingData.isEnded(cancelText, 20)
+                && TaobaoSeedlingData.build(cancelText, "key-cancel-txt", 502L).ended);
+        FocusData fullRefund = new FocusData();
+        fullRefund.title = "全额退款成功";
+        fullRefund.scene = "foodDelivery";
+        check(TaobaoSeedlingData.isEnded(fullRefund, 100)
+                && TaobaoSeedlingData.build(fullRefund, "key-full-refund", 503L).ended);
         // Refund prose is not delivery evidence, even at 100%.
         check(!TaobaoSeedlingData.isTerminalText("部分退款已完成，骑士仍在配送"));
         check(!TaobaoSeedlingData.isTerminalText("订单完成后可申请退款"));
@@ -490,12 +553,14 @@ public final class TaobaoSeedlingTest {
         refundProse.title = "部分退款已完成，骑士仍在配送";
         refundProse.progress = 100;
         refundProse.scene = "foodDelivery";
-        check(!TaobaoSeedlingData.isEnded(refundProse, 100));
+        check(!TaobaoSeedlingData.isEnded(refundProse, 100)
+                && !TaobaoSeedlingData.isDelivered(refundProse, 100));
         FocusData conditionalRefund = new FocusData();
         conditionalRefund.title = "订单完成后可申请退款";
         conditionalRefund.progress = 100;
         conditionalRefund.scene = "foodDelivery";
-        check(!TaobaoSeedlingData.isEnded(conditionalRefund, 100));
+        check(!TaobaoSeedlingData.isEnded(conditionalRefund, 100)
+                && !TaobaoSeedlingData.isDelivered(conditionalRefund, 100));
 
         // PRIVATE shows the same original focus details as a visible flash
         // notification; no publicVersion is required.  The fixtures are
@@ -603,16 +668,17 @@ public final class TaobaoSeedlingTest {
         privateEnded.scene = "foodDelivery";
         TaobaoSeedlingData.Result privateEndedResult = TaobaoSeedlingData.buildPrivate(
                 privateEnded, null, "taobao|private", 703L);
-        check(privateEndedResult != null && privateEndedResult.ended);
+        check(privateEndedResult != null && !privateEndedResult.ended);
         JSONObject privateEndedUi = new JSONObject(privateEndedResult.json)
                 .getJSONObject("ui_data");
         check("已送达".equals(privateEndedUi.getString("title")));
         check("已送达".equals(privateEndedUi.getString("detail")));
-        // A stale public live frame never overrides a private terminal/cancel.
+        check(privateEndedUi.getInt("progress") == 100);
+        // A stale public live frame never overrides a private delivered/cancel state.
         TaobaoSeedlingData.Result terminalOverPublic =
                 TaobaoSeedlingData.buildPrivate(privateEnded, stalePublic,
                         "taobao|private", 704L);
-        check(terminalOverPublic != null && terminalOverPublic.ended);
+        check(terminalOverPublic != null && !terminalOverPublic.ended);
         JSONObject terminalOverUi = new JSONObject(terminalOverPublic.json)
                 .getJSONObject("ui_data");
         check("已送达".equals(terminalOverUi.getString("title"))

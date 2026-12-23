@@ -54,7 +54,11 @@ final class TaobaoSeedlingData {
     private static Result buildFrame(FocusData source, FocusData fallback, String key, long now) {
         int progress = clampProgress(source.progress);
         boolean ended = isEnded(source, progress);
-        if (ended || (fallback != null && isEnded(fallback, fallback.progress))) fallback = null;
+        boolean delivered = !ended && isDelivered(source, progress);
+        if (ended || delivered || (fallback != null
+                && (isEnded(fallback, fallback.progress) || isDelivered(fallback, fallback.progress)))) {
+            fallback = null;
+        }
 
         String title = firstNonEmpty(source.title, source.content, source.subTitle);
         if (title.isEmpty() && fallback != null) {
@@ -65,7 +69,7 @@ final class TaobaoSeedlingData {
         if (subtitle.isEmpty() && fallback != null) subtitle = details(fallback, title);
 
         String status = islandStatus(source);
-        Eta eta = ended ? Eta.EMPTY : arrivalTime(source);
+        Eta eta = (ended || delivered) ? Eta.EMPTY : arrivalTime(source);
         String brandName = firstNonEmpty(source.brandName,
                 fallback != null ? fallback.brandName : "");
         if (fallback != null) {
@@ -73,13 +77,18 @@ final class TaobaoSeedlingData {
             if (eta == Eta.EMPTY) eta = arrivalTime(fallback);
             if (progress < 0) progress = clampProgress(fallback.progress);
         }
-        if (ended && !isTerminalText(status)) {
-            status = source.cancelled ? "已取消" : isDeliveryTerminalText(title) ? title : "已结束";
+        if (delivered && progress >= 0 && progress < 100) {
+            progress = 100;
         }
-        final String detail = ended ? status
+        if (ended && !isTerminalText(status)) {
+            status = source.cancelled ? "已取消" : isCancelTerminalText(title) ? title : "已结束";
+        } else if (delivered && !isDeliveredText(status)) {
+            status = isDeliveredText(title) ? title : "已送达";
+        }
+        final String detail = (ended || delivered) ? status
                 : joinDetails("", status, eta.fullText, progress < 0 ? "" : progress + "%");
         final String secondary = secondaryInfo(eta.fullText, progress,
-                firstNonEmpty(subtitle, status, "淘宝闪购"), ended);
+                firstNonEmpty(subtitle, status, "淘宝闪购"), ended || delivered);
         return result(key, now, title, subtitle, status, eta.shortText, eta.fullText,
                 brandName, progress, ended, detail, title, secondary);
     }
@@ -102,6 +111,15 @@ final class TaobaoSeedlingData {
                 || (publicFocus != null && publicFocus.isFoodDelivery());
     }
 
+    private static String allText(FocusData focus) {
+        return safe(focus.title) + "|" + safe(focus.subTitle) + "|"
+                + safe(focus.content) + "|" + safe(focus.subContent) + "|"
+                + safe(focus.desc1) + "|" + safe(focus.highlightTitle) + "|"
+                + safe(focus.highlightContent) + "|" + safe(focus.islandText) + "|"
+                + safe(focus.islandLeftText) + "|" + safe(focus.islandRightText);
+    }
+
+    /** 仅取消、关闭或全额退款才触发 3 秒短终态自动撤卡；已送达跟随手机通知生命周期。 */
     static boolean isEnded(FocusData focus, int progress) {
         if (focus == null) {
             return false;
@@ -109,22 +127,29 @@ final class TaobaoSeedlingData {
         if (focus.cancelled) {
             return true;
         }
-        final String text = safe(focus.title) + "|" + safe(focus.subTitle) + "|"
-                + safe(focus.content) + "|" + safe(focus.subContent) + "|"
-                + safe(focus.desc1) + "|" + safe(focus.highlightTitle) + "|"
-                + safe(focus.highlightContent) + "|" + safe(focus.islandText) + "|"
-                + safe(focus.islandLeftText) + "|" + safe(focus.islandRightText);
-        // A trusted delivery terminal state wins over an ancillary after-sales
-        // hint ("已送达，申请退款" is still delivered).  Refund prose and
-        // capability hints ("部分退款已完成，骑士仍在配送", "订单完成后可申请退款")
-        // are not delivery terminal evidence.
-        if (isDeliveryTerminalText(text)) {
+        final String text = allText(focus);
+        if (isCancelTerminalText(text)) {
             return true;
         }
         if (isProtectedLiveText(text)) {
             return false;
         }
-        return progress >= 100 || isRefundTerminalText(text);
+        return isRefundTerminalText(text);
+    }
+
+    /** 已送达/已完成保留在手表上显示，直到手机超级岛通知消失或划掉（保底 30 分钟）。 */
+    static boolean isDelivered(FocusData focus, int progress) {
+        if (focus == null || focus.cancelled) {
+            return false;
+        }
+        final String text = allText(focus);
+        if (isDeliveredText(text)) {
+            return true;
+        }
+        if (isProtectedLiveText(text)) {
+            return false;
+        }
+        return progress >= 100;
     }
 
     /**
@@ -143,13 +168,13 @@ final class TaobaoSeedlingData {
      */
     static boolean isTerminalText(String text) {
         final String value = safe(text);
-        if (isDeliveryTerminalText(value)) {
+        if (isCancelTerminalText(value) || isDeliveredText(value)) {
             return true;
         }
         return !isProtectedLiveText(value) && isRefundTerminalText(value);
     }
 
-    private static boolean isDeliveryTerminalText(String text) {
+    private static boolean isDeliveredText(String text) {
         final String value = safe(text);
         final boolean conditionalCompletion = value.contains("完成后可")
                 || value.contains("完成后才能");
@@ -157,8 +182,12 @@ final class TaobaoSeedlingData {
                 || (!conditionalCompletion
                 && (value.contains("订单已完成") || value.contains("配送已完成")
                 || value.contains("已完成配送") || value.contains("已完成送达")
-                || value.contains("配送完成")))
-                || value.contains("已结束")
+                || value.contains("配送完成")));
+    }
+
+    private static boolean isCancelTerminalText(String text) {
+        final String value = safe(text);
+        return value.contains("已结束")
                 || value.contains("订单已取消")
                 || value.contains("取消成功") || value.contains("已关闭");
     }

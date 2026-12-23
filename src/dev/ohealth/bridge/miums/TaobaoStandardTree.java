@@ -15,10 +15,13 @@ import java.util.Map;
  * boundary matches the host SDK's
  * EngineTreeNodeData constructor and the existing SeedlingUIData callback.
  */
-final class TaobaoStandardTree {
+public final class TaobaoStandardTree {
     private static final String SDK_NODE = "com.oplus.seedling.sdk.seedling.EngineTreeNodeData";
     private static final String SDK_RAW = "com.oplus.seedling.sdk.seedling.EngineRawData";
     private static final String PACKAGE = "com.taobao.taobao";
+    public static final int BG_COLOR_START = 0xFF451E05;
+    public static final int BG_COLOR_END = 0xFF1A0B03;
+    static final String BG_COLOR_HEX = "#FF451E05";
     static final String RIDER_ASSET = "assets/images/taobao_progress_rider.png";
 
     private TaobaoStandardTree() {
@@ -79,6 +82,8 @@ final class TaobaoStandardTree {
             if (!shop.isEmpty() && !line.contains(shop) && !cardTitle.contains(shop)) {
                 line = line.isEmpty() ? shop : line + " · " + shop;
             }
+            children.add(node(ctor, "expanded", "F1",
+                    "bgColor", BG_COLOR_HEX, "bg-color", BG_COLOR_HEX));
             children.add(node(ctor, "center", "", "category", "common"));
             children.add(node(ctor, "text", "B",
                     "text", indicatorTitle, "color", "#FFFFFF"));

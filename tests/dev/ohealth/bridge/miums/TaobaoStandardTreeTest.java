@@ -101,6 +101,10 @@ public final class TaobaoStandardTreeTest {
         FakeSeedling seedling = new FakeSeedling();
         check(TaobaoStandardTree.attach(seedling, flash.getJSONObject("ui_data"), rider));
         check(seedling.root != null && "stack".equals(seedling.root.type));
+        EngineTreeNodeData f1 = child(seedling.root, "F1");
+        check(f1 != null && "expanded".equals(f1.type));
+        check("#FF451E05".equals(f1.props.get("bgColor")));
+        check("#FF451E05".equals(f1.props.get("bg-color")));
         check("骑士到店".equals(child(seedling.root, "B").props.get("text")));
         check("12:21".equals(child(seedling.root, "B0").props.get("text")));
         check("预计5分钟后可送出".equals(child(seedling.root, "B1").props.get("text")));
@@ -179,6 +183,10 @@ public final class TaobaoStandardTreeTest {
         FakeSeedling unknown = new FakeSeedling();
         check(TaobaoStandardTree.attach(unknown, unknownFrame.getJSONObject("ui_data"), rider));
         check(unknown.root != null && child(unknown.root, "D13") == null);
+        EngineTreeNodeData unknownF1 = child(unknown.root, "F1");
+        check(unknownF1 != null && "expanded".equals(unknownF1.type)
+                && "#FF451E05".equals(unknownF1.props.get("bgColor"))
+                && "#FF451E05".equals(unknownF1.props.get("bg-color")));
         check(child(unknown.root, "D12") == null && unknown.rawData == null);
         check("".equals(child(unknown.root, "B0").props.get("text")));
         check("待确认".equals(child(unknown.root, "B").props.get("text")));
