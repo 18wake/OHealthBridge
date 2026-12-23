@@ -55,22 +55,42 @@ final class TaobaoStandardTree {
             Constructor<?> ctor = nodeType.getConstructor(
                     String.class, String.class, Map.class, List.class);
             List<Object> children = new ArrayList<>();
-            String status = ui.optString("status", "");
-            String title = ui.optString("title", "");
-            String headline = status.trim().isEmpty() ? title : status;
+            String status = ui.optString("status", "").trim();
+            String title = ui.optString("title", "").trim();
+            String subtitle = ui.optString("subtitle", "").trim();
+            int progress = ui.optInt("progress", -1);
+            boolean hasProgress = progress >= 0 && progress <= 100;
+            String shop = ui.optString("brandName", "").trim();
+            String eta = ui.optString("etaText", "").trim();
+            // 桌面指示窗 B 保持简短状态；手表大卡大标题 B1 优先展示完整焦点标题（如「骑士正在店内取货，请耐心等待」），
+            // 仅在标题为空或为通用兜底名「淘宝闪购」且有明确 status 时回退到 status。
+            boolean genericTitle = title.isEmpty() || "淘宝闪购".equals(title);
+            String cardTitle = (!genericTitle || status.isEmpty()) ? title : status;
+            String indicatorTitle = status.isEmpty() ? cardTitle : status;
+            // 正文 C1/C2 优先展示焦点副标题（如「骑士已到店 · CoCo都可·现...」）；
+            // 无副标题时依次回退 etaText / status，并在不重复时补入已识别的店名。
+            String line = subtitle.equals(cardTitle) ? "" : subtitle;
+            if (line.isEmpty() && !eta.isEmpty() && !cardTitle.contains(eta)) {
+                line = eta;
+            }
+            if (line.isEmpty() && !status.isEmpty() && !cardTitle.contains(status)) {
+                line = status;
+            }
+            if (!shop.isEmpty() && !line.contains(shop) && !cardTitle.contains(shop)) {
+                line = line.isEmpty() ? shop : line + " · " + shop;
+            }
             children.add(node(ctor, "center", "", "category", "common"));
             children.add(node(ctor, "text", "B",
-                    "text", headline, "color", "#FFFFFF"));
+                    "text", indicatorTitle, "color", "#FFFFFF"));
             children.add(node(ctor, "text", "B0",
                     "text", ui.optString("eta", ""), "color", "#FFD166"));
             children.add(node(ctor, "text", "B1",
-                    "text", headline, "color", "#FFFFFF"));
+                    "text", cardTitle, "color", "#FFFFFF"));
             children.add(node(ctor, "text", "C1",
-                    "text", title, "color", "#CCFFFFFF"));
+                    "text", line, "color", "#CCFFFFFF"));
             children.add(node(ctor, "text", "C2",
-                    "text", ui.optString("brandName", ""), "color", "#66C7FF"));
-            int progress = ui.optInt("progress", -1);
-            if (progress >= 0 && progress <= 100) {
+                    "text", line, "color", "#CCFFFFFF"));
+            if (hasProgress) {
                 // 三个节点之间只有两段。D13 需要段内百分比，超级岛给的是总百分比。
                 boolean second = progress >= 50;
                 int percent = (second ? progress - 50 : progress) * 2;

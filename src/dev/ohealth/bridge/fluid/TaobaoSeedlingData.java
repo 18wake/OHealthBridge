@@ -22,6 +22,18 @@ final class TaobaoSeedlingData {
     private TaobaoSeedlingData() {
     }
 
+    /** 仅用于淘宝外卖双行模板。提示语、地址和取餐信息留在详情中。 */
+    static String shopFromSubContent(String value, FocusData focus) {
+        if (value.isEmpty() || value.equals(focus.title) || value.equals(focus.content)
+                || value.equals(focus.islandLeftText) || value.equals(focus.islandRightText)
+                || isTerminalText(value) || CLOCK.matcher(value).find()
+                || value.matches("(?s).*(?:请|电话|地址|备注|门口|放在|联系|订单|尾号|取[餐货件]码|验证码|"
+                + "骑士|骑手|配送中|已接单|已取货|送达|预计|分钟|剩余|距离|\\d{5,}|[\\r\\n]|://).*")) {
+            return "";
+        }
+        return value;
+    }
+
     static Result build(FocusData focus, String notificationKey) {
         return build(focus, notificationKey, System.currentTimeMillis());
     }
