@@ -411,7 +411,20 @@ final class HyperOsFocusParser {
                     mainPicKey = firstNonEmpty(islandPicKey, src.optString("tickerPic"),
                             src.optString("pic"), root.optString("pic"));
                 }
-                data.brandName = PickupCardHelper.extractBrandNameFromPics(pics, rawJson);
+                // 淘宝外卖将店名放在 baseInfo.subContent，整段 JSON 中的链接、标识符
+                // 不能拿来匹配通用快递缩写。保留完整 subContent 给展开详情。
+                if (TaobaoSeedlingData.PACKAGE_NAME.equals(packageName) && data.isFoodDelivery()) {
+                    String explicit = firstNonEmpty(shopName(baseInfo), shopName(src), shopName(root));
+                    String shop = stripHtml(explicit);
+                    if (shop.isEmpty() && baseInfo != null && baseInfo.optInt("type", 0) == 2) {
+                        shop = TaobaoSeedlingData.shopFromSubContent(
+                                stripHtml(baseInfo.optString("subContent")), data);
+                    }
+                    data.brandName = firstNonEmpty(PickupCardHelper.merchantFromState(shop),
+                            PickupCardHelper.extractBrandNameFromPics(pics, ""));
+                } else {
+                    data.brandName = PickupCardHelper.extractBrandNameFromPics(pics, rawJson);
+                }
             } else if (pics != null) {
                 data.brandName = PickupCardHelper.extractBrandNameFromPics(pics, "");
             }
@@ -571,6 +584,12 @@ final class HyperOsFocusParser {
         } catch (Throwable ignored) {
             return 0;
         }
+    }
+
+    private static String shopName(JSONObject object) {
+        if (object == null) return "";
+        return firstNonEmpty(object.optString("shopName"), object.optString("storeName"),
+                object.optString("merchantName"), object.optString("brandName"));
     }
 
     private static String firstNonEmpty(String... vals) {

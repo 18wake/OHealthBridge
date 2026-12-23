@@ -98,8 +98,8 @@ public final class TaobaoStandardTreeTest {
         check("骑士到店".equals(child(seedling.root, "B").props.get("text")));
         check("12:21".equals(child(seedling.root, "B0").props.get("text")));
         check("骑士到店".equals(child(seedling.root, "B1").props.get("text")));
-        check("预计5分钟后可送出".equals(child(seedling.root, "C1").props.get("text")));
-        check("测试品牌".equals(child(seedling.root, "C2").props.get("text")));
+        check("预计5分钟后可送出 · 测试品牌".equals(child(seedling.root, "C1").props.get("text")));
+        check("预计5分钟后可送出 · 测试品牌".equals(child(seedling.root, "C2").props.get("text")));
         EngineTreeNodeData progress = child(seedling.root, "D13");
         check(progress != null && "progress".equals(progress.type));
         check("2".equals(progress.props.get("step")));
@@ -155,7 +155,7 @@ public final class TaobaoStandardTreeTest {
         FakeSeedling noBrand = new FakeSeedling();
         check(TaobaoStandardTree.attach(noBrand, noBrandFrame.getJSONObject("ui_data")));
         String emptyBrand = String.valueOf(child(noBrand.root, "C2").props.get("text"));
-        check("".equals(emptyBrand));
+        check("预计5分钟后可送出".equals(emptyBrand));
         check(!emptyBrand.contains("不应展示的大卡详情")
                 && !emptyBrand.contains("50%") && !emptyBrand.contains("淘宝闪购"));
 

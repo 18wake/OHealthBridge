@@ -42,7 +42,7 @@ import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.103.4";
+    public static final String MODULE_VERSION = "2.103.5";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;

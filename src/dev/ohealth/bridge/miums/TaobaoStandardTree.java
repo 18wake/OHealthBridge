@@ -58,6 +58,16 @@ final class TaobaoStandardTree {
             String status = ui.optString("status", "");
             String title = ui.optString("title", "");
             String headline = status.trim().isEmpty() ? title : status;
+            int progress = ui.optInt("progress", -1);
+            boolean hasProgress = progress >= 0 && progress <= 100;
+            String shop = ui.optString("brandName", "").trim();
+            // 进度卡在不同表端只显示 C1 或 C2。两者都给出完整的一行，送达时间优先。
+            String line = title.equals(headline) ? "" : title;
+            String eta = ui.optString("etaText", "").trim();
+            if (line.isEmpty() && !headline.contains(eta)) line = eta;
+            if (!shop.isEmpty() && !line.contains(shop) && !headline.contains(shop)) {
+                line = line.isEmpty() ? shop : line + " · " + shop;
+            }
             children.add(node(ctor, "center", "", "category", "common"));
             children.add(node(ctor, "text", "B",
                     "text", headline, "color", "#FFFFFF"));
@@ -66,11 +76,10 @@ final class TaobaoStandardTree {
             children.add(node(ctor, "text", "B1",
                     "text", headline, "color", "#FFFFFF"));
             children.add(node(ctor, "text", "C1",
-                    "text", title, "color", "#CCFFFFFF"));
+                    "text", hasProgress ? line : title, "color", "#CCFFFFFF"));
             children.add(node(ctor, "text", "C2",
-                    "text", ui.optString("brandName", ""), "color", "#66C7FF"));
-            int progress = ui.optInt("progress", -1);
-            if (progress >= 0 && progress <= 100) {
+                    "text", hasProgress ? line : shop, "color", hasProgress ? "#CCFFFFFF" : "#66C7FF"));
+            if (hasProgress) {
                 // 三个节点之间只有两段。D13 需要段内百分比，超级岛给的是总百分比。
                 boolean second = progress >= 50;
                 int percent = (second ? progress - 50 : progress) * 2;

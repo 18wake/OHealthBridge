@@ -58,8 +58,8 @@ public final class TaobaoSeedlingTest {
         check("骑士到店".equals(child(tree, "B").props.get("text")));
         check("12:21".equals(child(tree, "B0").props.get("text")));
         check("骑士到店".equals(child(tree, "B1").props.get("text")));
-        check("预计5分钟后可送出".equals(child(tree, "C1").props.get("text")));
-        check("测试品牌".equals(child(tree, "C2").props.get("text")));
+        check("预计5分钟后可送出 · 测试品牌".equals(child(tree, "C1").props.get("text")));
+        check("预计5分钟后可送出 · 测试品牌".equals(child(tree, "C2").props.get("text")));
         check("2".equals(child(tree, "D13").props.get("current-step")));
         check("0".equals(child(tree, "D13").props.get("percent")));
         check(child(tree, "D12") != null && "image".equals(child(tree, "D12").type));
@@ -101,7 +101,48 @@ public final class TaobaoSeedlingTest {
         return sample;
     }
 
+    private static void testDeliveryShopAndProgressText() throws Exception {
+        // 与真机的字段结构一致，店名、时间均为合成数据。没有手工设置 brandName。
+        JSONObject base = new JSONObject().put("type", 2)
+                .put("title", "预计<font color='#0FAD50'>12:36</font>送达")
+                .put("content", "骑士已接单").put("subContent", "小巷食堂(示例店)");
+        JSONObject big = new JSONObject().put("imageTextInfoLeft", new JSONObject()
+                .put("textInfo", new JSONObject().put("title", "骑士接单")))
+                .put("textInfo", new JSONObject().put("title", "12:36").put("content", "送达"));
+        JSONObject v2 = new JSONObject().put("baseInfo", base).put("business", "food_delivery")
+                .put("param_island", new JSONObject().put("bigIslandArea", big))
+                .put("progressInfo", new JSONObject().put("progress", 35));
+        JSONObject payload = new JSONObject().put("scene", "foodDelivery").put("param_v2", v2);
+        FocusData focus = parse(payload);
+        check("小巷食堂".equals(focus.brandName));
+        TaobaoSeedlingData.Result result = TaobaoSeedlingData.buildPrivate(focus, null, "test", 8L);
+        JSONObject ui = new JSONObject(result.json).getJSONObject("ui_data");
+        check("小巷食堂".equals(ui.getString("brandName")));
+        check("骑士已接单 · 小巷食堂(示例店)".equals(ui.getString("subtitle")));
+        EngineTreeNodeData tree = render(result.json);
+        check("骑士接单".equals(child(tree, "B1").props.get("text")));
+        check("12:36".equals(child(tree, "B0").props.get("text")));
+        check("预计12:36送达 · 小巷食堂".equals(child(tree, "C1").props.get("text")));
+        check("预计12:36送达 · 小巷食堂".equals(child(tree, "C2").props.get("text")));
+        check(child(tree, "D12") != null && "70".equals(child(tree, "D13").props.get("percent")));
+        base.put("subContent", "青禾茶饮（中心店）");
+        check("青禾茶饮".equals(parse(payload).brandName));
+        base.put("subContent", "橙子面馆");
+        check("橙子面馆".equals(parse(payload).brandName));
+        for (String other : new String[]{"请留意电话", "订单尾号 1234", "骑士已取货",
+                "预计12:36送达", "放在门口", "取餐码1234", "剩余3分钟", ""}) {
+            base.put("subContent", other);
+            check(parse(payload).brandName.isEmpty());
+        }
+        base.put("subContent", "山间茶社").put("shopName", "指定商家（示例店）");
+        check("指定商家".equals(parse(payload).brandName));
+        JSONObject otherApp = new JSONObject(payload.toString());
+        check(!"指定商家".equals(HyperOsFocusParser.parsePayload(otherApp.toString(),
+                "com.example.delivery", null, null, null).brandName));
+    }
+
     public static void main(String[] args) throws Exception {
+        testDeliveryShopAndProgressText();
         JSONObject sample = testIslandPayload();
         FocusData focus = new FocusData();
         focus.title = "预计5分钟后可送出";
