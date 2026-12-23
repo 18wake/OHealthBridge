@@ -142,6 +142,8 @@ public final class AmapFluidBridge {
 
     private final NativeStartRetry baiduNativeRetry = new NativeStartRetry();
     private boolean baiduCompatFallback;
+    private boolean baiduSeedlingExternalCleaned;
+    private int baiduSeedlingLastCardId;
     private BaiduPendingGuide baiduNativePending;
     private final Runnable baiduNativeRetryTask = new Runnable() {
         @Override public void run() {
@@ -1092,24 +1094,28 @@ public final class AmapFluidBridge {
                     }
                     Xp.log(TAG, "baidu_guide seedling posted cardId=" + cardId
                             + " type=" + spec.keyTypes + " level=" + level);
-                    if (remove != null && removeTarget != null) {
-                        int[] staleIds = new int[]{BaiduTransitBridge.BUS_CARD_ID, BaiduTransitBridge.NAV_CARD_ID};
-                        for (int staleId : staleIds) {
-                            try {
-                                Bundle cleanup = new Bundle();
-                                cleanup.putString("sbn_package", BaiduTransitHook.BAIDU_MAP_PKG);
-                                cleanup.putInt("sbn_id", staleId);
-                                remove.invoke(removeTarget, cleanup);
-                            } catch (ReflectiveOperationException ignored) {
+                    if (!baiduSeedlingExternalCleaned || baiduSeedlingLastCardId != cardId) {
+                        if (remove != null && removeTarget != null) {
+                            int[] staleIds = new int[]{BaiduTransitBridge.BUS_CARD_ID, BaiduTransitBridge.NAV_CARD_ID};
+                            for (int staleId : staleIds) {
+                                try {
+                                    Bundle cleanup = new Bundle();
+                                    cleanup.putString("sbn_package", BaiduTransitHook.BAIDU_MAP_PKG);
+                                    cleanup.putInt("sbn_id", staleId);
+                                    remove.invoke(removeTarget, cleanup);
+                                } catch (ReflectiveOperationException ignored) {
+                                }
                             }
                         }
-                    }
-                    context.getSharedPreferences("ohealth_bridge_baidu", Context.MODE_PRIVATE)
-                            .edit().putBoolean("card_active_" + cardId, true).apply();
-                    try {
-                        focusCards.removeBaiduNavigationCards(context);
-                    } catch (ReflectiveOperationException e) {
-                        recordFocusFailure(e);
+                        context.getSharedPreferences("ohealth_bridge_baidu", Context.MODE_PRIVATE)
+                                .edit().putBoolean("card_active_" + cardId, true).apply();
+                        try {
+                            focusCards.removeBaiduNavigationCards(context);
+                        } catch (ReflectiveOperationException e) {
+                            recordFocusFailure(e);
+                        }
+                        baiduSeedlingExternalCleaned = true;
+                        baiduSeedlingLastCardId = cardId;
                     }
                     return true;
                 }
@@ -1139,6 +1145,8 @@ public final class AmapFluidBridge {
             return false;
         }
         try {
+            baiduSeedlingExternalCleaned = false;
+            baiduSeedlingLastCardId = 0;
             post.invoke(postTarget, FluidCardPayload.build(BaiduTransitHook.BAIDU_MAP_PKG, title, body, spec,
                     cardId, level));
             Xp.log(TAG, "baidu_guide posted cardId=" + cardId + " type=" + spec.keyTypes + " level=" + level);
@@ -1201,6 +1209,8 @@ public final class AmapFluidBridge {
         if (!BaiduTransitBridge.isActive()) {
             cancelBaiduNativeRetry();
             baiduCompatFallback = false;
+            baiduSeedlingExternalCleaned = false;
+            baiduSeedlingLastCardId = 0;
             if (nativeMode) {
                 BaiduSeedlingChannel.clearIfNotPage(BaiduSeedlingData.PAGE_TAXI_PROGRESS);
                 handled = true;
