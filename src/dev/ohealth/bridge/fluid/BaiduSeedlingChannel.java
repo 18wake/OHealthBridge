@@ -553,8 +553,14 @@ public final class BaiduSeedlingChannel {
         return String.format("#%08X", color);
     }
 
+    private static volatile byte[] sLastMd5Bytes;
+    private static volatile String sLastMd5Hex = "";
+
     private static String md5Hex(byte[] data) {
         if (data == null || data.length == 0) return "";
+        if (data == sLastMd5Bytes && !sLastMd5Hex.isEmpty()) {
+            return sLastMd5Hex;
+        }
         try {
             byte[] digest = MessageDigest.getInstance("MD5").digest(data);
             StringBuilder sb = new StringBuilder(digest.length * 2);
@@ -562,7 +568,10 @@ public final class BaiduSeedlingChannel {
                 sb.append(Character.forDigit((v >>> 4) & 0xF, 16));
                 sb.append(Character.forDigit(v & 0xF, 16));
             }
-            return sb.toString();
+            String hex = sb.toString();
+            sLastMd5Bytes = data;
+            sLastMd5Hex = hex;
+            return hex;
         } catch (Throwable ignored) {
             return "";
         }

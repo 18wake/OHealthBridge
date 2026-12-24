@@ -64,6 +64,16 @@ final class BaiduTransitBridge {
     private static final long CAR_PUSH_COALESCE_MS = 900L;
     private static final long RIDING_PRIORITY_MS = 20_000L;
     private static final long CAR_TRAFFIC_TTL_MS = 15_000L;
+    private static final long WALK_TRAFFIC_TTL_MS = 5_000L;
+    private static final long WALK_TRAFFIC_FAR_COALESCE_MS = 2_000L;
+    private static final long STALE_WALK_TRAFFIC_DROP_MS = 4_000L;
+    private static final long STALE_CAR_TRAFFIC_DROP_MS = 4_500L;
+    private static final int WALK_CLOSE_RED_DIST_M = 120;
+    private static final int WALK_LIGHT_RED = 21;
+    private static final int WALK_LIGHT_YELLOW = 22;
+    private static final int WALK_LIGHT_GREEN = 23;
+    private static final Pattern LEADING_DIST_PREFIX_PATTERN = Pattern.compile(
+            "^(?:约\\s*)?\\d+(?:\\.\\d+)?\\s*(?:公里|千米|[kK][mM]|米|[mM])\\s*(?:后|前方)?\\s*");
     private static final long SEEDLING_KEEPALIVE_MS = 10L * 60L * 1000L;
     private static final long TRANSIT_VIB_COOLDOWN_MS = 15_000L;
 
@@ -83,11 +93,32 @@ final class BaiduTransitBridge {
     private static Runnable sReassertWalkTask;
     private static Runnable sCarCoalesceTask;
     private static long sLastCarPushMs = 0L;
+    private static Runnable sWalkTrafficExpireTask;
+    private static Runnable sWalkTrafficCoalesceTask;
+    private static long sLastWalkTrafficPushMs = 0L;
     private static Runnable sDeliveryRetryTask;
     private static int sDeliveryRetryAttempt = 0;
 
     private static final Object LOCK = new Object();
+    private static final Object PENDING_LOCK = new Object();
+    private static final java.util.LinkedHashMap<String, PendingFrame> PENDING_LATEST =
+            new java.util.LinkedHashMap<String, PendingFrame>();
+    private static boolean sDrainScheduled = false;
     private static long sSessionGen = 0L;
+
+    private static final class PendingFrame {
+        final String scene;
+        final int type;
+        final String json;
+        final long sentAt;
+
+        PendingFrame(String scene, int type, String json, long sentAt) {
+            this.scene = scene;
+            this.type = type;
+            this.json = json;
+            this.sentAt = sentAt;
+        }
+    }
     private static final TransitSession sBusSession = new TransitSession();
     private static final NavSession sNavSession = new NavSession();
     private static final CruiseSession sCruiseSession = new CruiseSession();
@@ -309,6 +340,13 @@ final class BaiduTransitBridge {
         int trafficColor = -1;
         int trafficCountdown = -1;
         long trafficUpdatedMs = 0L;
+        // 步行/骑行实时红绿灯缓存（21=红 22=黄 23=绿）
+        int walkTrafficStatus = -1;
+        int walkTrafficCountDown = -1;
+        int walkTrafficDist = -1;
+        long walkTrafficUpdatedMs = 0L;
+        boolean walkRed6sVibrated = false;
+        int walkPrevRedCountDown = -1;
         JSONObject lastCarRoot = null;
         JSONObject lastWalkRoot = null;
 
@@ -330,10 +368,56 @@ final class BaiduTransitBridge {
             trafficColor = -1;
             trafficCountdown = -1;
             trafficUpdatedMs = 0L;
+            clearWalkTraffic();
             lastCarRoot = null;
             lastWalkRoot = null;
             lastIconBase64 = "";
             lastIconPng = null;
+        }
+
+        void clearWalkTraffic() {
+            walkTrafficStatus = -1;
+            walkTrafficCountDown = -1;
+            walkTrafficDist = -1;
+            walkTrafficUpdatedMs = 0L;
+            walkRed6sVibrated = false;
+            walkPrevRedCountDown = -1;
+        }
+
+        boolean isWalkTrafficActive(long now) {
+            return (walkTrafficStatus == WALK_LIGHT_RED
+                    || walkTrafficStatus == WALK_LIGHT_YELLOW
+                    || walkTrafficStatus == WALK_LIGHT_GREEN)
+                    && walkTrafficUpdatedMs > 0L
+                    && (now - walkTrafficUpdatedMs) <= WALK_TRAFFIC_TTL_MS;
+        }
+
+        String activeWalkTrafficSummary(long now) {
+            if (!isWalkTrafficActive(now)) {
+                return "";
+            }
+            if (walkTrafficStatus == WALK_LIGHT_RED) {
+                return walkTrafficCountDown > 0 ? ("红灯:" + walkTrafficCountDown + "秒") : "红灯";
+            }
+            if (walkTrafficStatus == WALK_LIGHT_YELLOW) {
+                return "黄灯";
+            }
+            if (walkTrafficStatus == WALK_LIGHT_GREEN) {
+                return walkTrafficCountDown > 5 ? ("绿灯:" + walkTrafficCountDown + "秒") : "绿灯";
+            }
+            return "";
+        }
+
+        /** dist <= 120m 且红灯有效时返回剩余秒数，否则返回 0。 */
+        int activeWalkCloseRedSeconds(long now) {
+            if (!isWalkTrafficActive(now)
+                    || walkTrafficStatus != WALK_LIGHT_RED
+                    || walkTrafficDist < 0
+                    || walkTrafficDist > WALK_CLOSE_RED_DIST_M
+                    || walkTrafficCountDown <= 0) {
+                return 0;
+            }
+            return walkTrafficCountDown;
         }
 
         String activeTrafficSummary() {
@@ -415,6 +499,7 @@ final class BaiduTransitBridge {
                         String scene = event.getStringExtra("scene");
                         int type = event.getIntExtra("type", -1);
                         String json = event.getStringExtra("json");
+                        long sentAt = event.getLongExtra("sentAt", 0L);
                         android.os.Bundle hostBundle = event.getBundleExtra("hostBundle");
                         android.os.IBinder hostToken = hostBundle != null ? hostBundle.getBinder("hostToken") : null;
                         if (hostToken != null) {
@@ -422,12 +507,46 @@ final class BaiduTransitBridge {
                         }
                         if (scene != null && json != null && !json.isEmpty()
                                 && json.length() <= BaiduTransitHook.MAX_PAYLOAD) {
-                            bridge.queueFocus(new Runnable() {
-                                @Override
-                                public void run() {
-                                    handleBroadcast(scene, type, json);
+                            if (isStaleTrafficFrame(scene, json, sentAt)) {
+                                return;
+                            }
+                            if (BaiduTransitHook.SCENE_END.equals(scene)) {
+                                clearPendingForEnd(json);
+                                bridge.queueFocus(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        handleBroadcast(scene, type, json);
+                                    }
+                                });
+                            } else {
+                                String slotKey = replaceableSlotKey(scene, type);
+                                if (slotKey != null) {
+                                    boolean scheduleDrain = false;
+                                    synchronized (PENDING_LOCK) {
+                                        PENDING_LATEST.put(slotKey,
+                                                new PendingFrame(scene, type, json, sentAt));
+                                        if (!sDrainScheduled) {
+                                            sDrainScheduled = true;
+                                            scheduleDrain = true;
+                                        }
+                                    }
+                                    if (scheduleDrain) {
+                                        bridge.queueFocus(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                drainPendingLatest();
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    bridge.queueFocus(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            handleBroadcast(scene, type, json);
+                                        }
+                                    });
                                 }
-                            });
+                            }
                         }
                     } catch (RuntimeException ignored) {
                         // 广播数据不可读。
@@ -541,6 +660,82 @@ final class BaiduTransitBridge {
         }
     }
 
+    private static void cancelWalkTrafficExpire() {
+        if (sWalkTrafficExpireTask != null) {
+            MAIN_HANDLER.removeCallbacks(sWalkTrafficExpireTask);
+            sWalkTrafficExpireTask = null;
+        }
+    }
+
+    private static void cancelWalkTrafficCoalesce() {
+        if (sWalkTrafficCoalesceTask != null) {
+            MAIN_HANDLER.removeCallbacks(sWalkTrafficCoalesceTask);
+            sWalkTrafficCoalesceTask = null;
+        }
+    }
+
+    private static String replaceableSlotKey(String scene, int type) {
+        if (BaiduTransitHook.SCENE_WALK.equals(scene)
+                || BaiduTransitHook.SCENE_WALK_TRAFFIC.equals(scene)
+                || BaiduTransitHook.SCENE_CAR.equals(scene)
+                || BaiduTransitHook.SCENE_CAR_TRAFFIC.equals(scene)
+                || BaiduTransitHook.SCENE_CRUISE.equals(scene)) {
+            return scene;
+        }
+        if (BaiduTransitHook.SCENE_BUS.equals(scene) && type == 4) {
+            return "bus_rt";
+        }
+        return null;
+    }
+
+    private static boolean isStaleTrafficFrame(String scene, String json, long sentAt) {
+        if (sentAt <= 0L || "{}".equals(json)) {
+            return false;
+        }
+        long age = android.os.SystemClock.elapsedRealtime() - sentAt;
+        if (BaiduTransitHook.SCENE_WALK_TRAFFIC.equals(scene)) {
+            return age > STALE_WALK_TRAFFIC_DROP_MS;
+        }
+        if (BaiduTransitHook.SCENE_CAR_TRAFFIC.equals(scene)) {
+            return age > STALE_CAR_TRAFFIC_DROP_MS;
+        }
+        return false;
+    }
+
+    private static void clearPendingForEnd(String subscribeValue) {
+        synchronized (PENDING_LOCK) {
+            if (BaiduTransitHook.END_ALL.equals(subscribeValue)) {
+                PENDING_LATEST.clear();
+            } else if (BaiduTransitHook.SUBSCRIBE_WALK.equals(subscribeValue)) {
+                PENDING_LATEST.remove(BaiduTransitHook.SCENE_WALK);
+                PENDING_LATEST.remove(BaiduTransitHook.SCENE_WALK_TRAFFIC);
+            } else if (BaiduTransitHook.SUBSCRIBE_CAR.equals(subscribeValue)) {
+                PENDING_LATEST.remove(BaiduTransitHook.SCENE_CAR);
+                PENDING_LATEST.remove(BaiduTransitHook.SCENE_CAR_TRAFFIC);
+            } else if (BaiduTransitHook.SUBSCRIBE_CRUISE.equals(subscribeValue)) {
+                PENDING_LATEST.remove(BaiduTransitHook.SCENE_CRUISE);
+            } else if (BaiduTransitHook.SUBSCRIBE_BUS.equals(subscribeValue)) {
+                PENDING_LATEST.remove("bus_rt");
+            }
+        }
+    }
+
+    private static void drainPendingLatest() {
+        final List<PendingFrame> batch;
+        synchronized (PENDING_LOCK) {
+            batch = new ArrayList<PendingFrame>(PENDING_LATEST.values());
+            PENDING_LATEST.clear();
+            sDrainScheduled = false;
+        }
+        for (int i = 0; i < batch.size(); i++) {
+            final PendingFrame f = batch.get(i);
+            if (isStaleTrafficFrame(f.scene, f.json, f.sentAt)) {
+                continue;
+            }
+            handleBroadcast(f.scene, f.type, f.json);
+        }
+    }
+
     private static void handleBroadcast(String scene, int type, String json) {
         final ClassLoader cl = sClassLoader;
         if (cl == null) {
@@ -557,6 +752,9 @@ final class BaiduTransitBridge {
                         return;
                     case BaiduTransitHook.SCENE_WALK:
                         handleWalkBikeBroadcast(cl, new JSONObject(json));
+                        return;
+                    case BaiduTransitHook.SCENE_WALK_TRAFFIC:
+                        handleWalkTrafficBroadcast(cl, new JSONObject(json));
                         return;
                     case BaiduTransitHook.SCENE_CAR:
                         handleCarBroadcast(cl, new JSONObject(json));
@@ -789,7 +987,10 @@ final class BaiduTransitBridge {
         cancelRemovalGrace();
         cancelReassertWalk();
         cancelCarCoalesce();
+        cancelWalkTrafficExpire();
+        cancelWalkTrafficCoalesce();
         sLastCarPushMs = 0L;
+        sLastWalkTrafficPushMs = 0L;
         final boolean wasInjected = sNavCardInjected;
         sNavCardInjected = false;
         sNavActiveScene = "";
@@ -925,7 +1126,151 @@ final class BaiduTransitBridge {
         handleWalkBikeBroadcast(cl, root, false);
     }
 
+    private static int compensateWalkTrafficCountdown(int status, int rawCd) {
+        if ((status == WALK_LIGHT_RED || status == WALK_LIGHT_GREEN) && rawCd > 1) {
+            return rawCd - 1;
+        }
+        return rawCd;
+    }
+
+    private static String stripLeadingDistancePrefix(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        return LEADING_DIST_PREFIX_PATTERN.matcher(text).replaceFirst("").trim();
+    }
+
+    private static void handleWalkTrafficBroadcast(final ClassLoader cl, JSONObject root) {
+        final int status = root.optInt("lightStatus", -1);
+        final int rawCd = root.optInt("countDown", -1);
+        final int displayCd = compensateWalkTrafficCountdown(status, rawCd);
+        final int dist = root.optInt("dist", -1);
+        final long now = System.currentTimeMillis();
+
+        if (status != WALK_LIGHT_RED && status != WALK_LIGHT_YELLOW && status != WALK_LIGHT_GREEN) {
+            cancelWalkTrafficExpire();
+            cancelWalkTrafficCoalesce();
+            final boolean wasActive = sNavSession.walkTrafficStatus != -1;
+            sNavSession.clearWalkTraffic();
+            if (wasActive && isWalkNavActive() && sNavSession.lastWalkRoot != null) {
+                handleWalkBikeBroadcast(cl, sNavSession.lastWalkRoot, true, false);
+            }
+            return;
+        }
+
+        final boolean wasCloseRed = sNavSession.activeWalkCloseRedSeconds(now) > 0;
+        final boolean statusChanged = status != sNavSession.walkTrafficStatus;
+
+        sNavSession.walkTrafficStatus = status;
+        sNavSession.walkTrafficCountDown = displayCd;
+        sNavSession.walkTrafficDist = dist;
+        sNavSession.walkTrafficUpdatedMs = now;
+
+        final boolean isCloseRed = sNavSession.activeWalkCloseRedSeconds(now) > 0;
+        final boolean closeRedChanged = wasCloseRed != isCloseRed;
+
+        cancelWalkTrafficExpire();
+        final long expireGen = sSessionGen;
+        sWalkTrafficExpireTask = new Runnable() {
+            @Override
+            public void run() {
+                sTransport.queueFocus(new Runnable() {
+                    @Override
+                    public void run() {
+                        synchronized (LOCK) {
+                            sWalkTrafficExpireTask = null;
+                            if (expireGen != sSessionGen) {
+                                return;
+                            }
+                            final long expireNow = System.currentTimeMillis();
+                            if (sNavSession.walkTrafficUpdatedMs > 0L
+                                    && (expireNow - sNavSession.walkTrafficUpdatedMs) >= WALK_TRAFFIC_TTL_MS) {
+                                sNavSession.clearWalkTraffic();
+                                if (isWalkNavActive() && sNavSession.lastWalkRoot != null) {
+                                    handleWalkBikeBroadcast(cl, sNavSession.lastWalkRoot, true, false);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        };
+        MAIN_HANDLER.postDelayed(sWalkTrafficExpireTask, WALK_TRAFFIC_TTL_MS + 100L);
+
+        if (!isWalkNavActive() || sNavSession.lastWalkRoot == null) {
+            return;
+        }
+
+        final boolean inCloseRange = dist >= 0 && dist <= WALK_CLOSE_RED_DIST_M;
+        boolean triggerRed6sVib = false;
+        if (status == WALK_LIGHT_RED) {
+            if (displayCd > 10) {
+                sNavSession.walkRed6sVibrated = false;
+            }
+            if (inCloseRange && !sNavSession.walkRed6sVibrated && displayCd > 0
+                    && (displayCd == 6 || (sNavSession.walkPrevRedCountDown > 6 && displayCd <= 6))) {
+                sNavSession.walkRed6sVibrated = true;
+                triggerRed6sVib = true;
+            }
+            sNavSession.walkPrevRedCountDown = displayCd;
+        } else {
+            sNavSession.walkRed6sVibrated = false;
+            sNavSession.walkPrevRedCountDown = -1;
+        }
+
+        if (statusChanged || triggerRed6sVib) {
+            Log.i(TAG, "walk_tl status=" + status + " rawCd=" + rawCd
+                    + " cd=" + displayCd + " dist=" + dist + " vib6s=" + triggerRed6sVib);
+        }
+
+        final boolean urgent = triggerRed6sVib || statusChanged || closeRedChanged
+                || isCloseRed || (status == WALK_LIGHT_RED && inCloseRange && displayCd > 0 && displayCd <= 10);
+        if (urgent) {
+            cancelWalkTrafficCoalesce();
+            sLastWalkTrafficPushMs = now;
+            handleWalkBikeBroadcast(cl, sNavSession.lastWalkRoot, true, triggerRed6sVib);
+            return;
+        }
+        final long elapsed = now - sLastWalkTrafficPushMs;
+        if (sLastWalkTrafficPushMs > 0L && elapsed < WALK_TRAFFIC_FAR_COALESCE_MS) {
+            if (sWalkTrafficCoalesceTask == null) {
+                final long delay = Math.max(80L, WALK_TRAFFIC_FAR_COALESCE_MS - elapsed);
+                final long coalGen = sSessionGen;
+                sWalkTrafficCoalesceTask = new Runnable() {
+                    @Override
+                    public void run() {
+                        sTransport.queueFocus(new Runnable() {
+                            @Override
+                            public void run() {
+                                synchronized (LOCK) {
+                                    sWalkTrafficCoalesceTask = null;
+                                    if (coalGen != sSessionGen) {
+                                        return;
+                                    }
+                                    if (isWalkNavActive() && sNavSession.lastWalkRoot != null) {
+                                        sLastWalkTrafficPushMs = System.currentTimeMillis();
+                                        handleWalkBikeBroadcast(cl, sNavSession.lastWalkRoot, true, false);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                };
+                MAIN_HANDLER.postDelayed(sWalkTrafficCoalesceTask, delay);
+            }
+            return;
+        }
+        cancelWalkTrafficCoalesce();
+        sLastWalkTrafficPushMs = now;
+        handleWalkBikeBroadcast(cl, sNavSession.lastWalkRoot, true, false);
+    }
+
     private static void handleWalkBikeBroadcast(ClassLoader cl, JSONObject root, boolean fromBusRefresh) {
+        handleWalkBikeBroadcast(cl, root, fromBusRefresh, false);
+    }
+
+    private static void handleWalkBikeBroadcast(ClassLoader cl, JSONObject root,
+                                                boolean fromBusRefresh, boolean forceVibrate) {
         final String guideInfo = root.optString("guideInfo", "").trim();
         final String disInfo = root.optString("disInfo", "").trim();
         final String nextDisInfo = root.optString("nextDisInfo", "").trim();
@@ -946,8 +1291,11 @@ final class BaiduTransitBridge {
             sNavSession.mode = mode;
         }
         if (!fromBusRefresh) {
-            sNavLastActiveMs = System.currentTimeMillis();
+            final long walkUpdateNow = System.currentTimeMillis();
+            sNavLastActiveMs = walkUpdateNow;
             sNavSession.lastWalkRoot = root;
+            cancelWalkTrafficCoalesce();
+            sLastWalkTrafficPushMs = walkUpdateNow;
         }
 
         // 按手表原生导航卡片双行拆分：
@@ -956,23 +1304,17 @@ final class BaiduTransitBridge {
         final String[] lines = splitNavTwoLines(nextDisInfo, guideInfo);
         final String line1 = !lines[0].isEmpty() ? lines[0]
                 : (!nextDisInfo.isEmpty() ? nextDisInfo : "前方直行");
-        String line2 = lines[1];
+        final long walkNow = System.currentTimeMillis();
+        final String walkTrafficText = sNavSession.activeWalkTrafficSummary(walkNow);
         final String transitRtText = buildWalkTransitRealtimeText(sBusSession);
-        if (!transitRtText.isEmpty()) {
-            line2 = line2.isEmpty() ? transitRtText : (line2 + "  " + transitRtText);
-        }
 
         // 底部进度条左侧文案：剩余距离 + 剩余时间（如 "剩余2km，约9分钟"）
         final String remainSummary = buildRemainSummary(disInfo, timeInfo, isBike ? "骑行导航中" : "步行导航中");
 
-        // 进度条百分比（0~100；起步 0% 同样显示 2 节点进度条，与手表原生效果一致）
+        // 进度条百分比（0~100；百度 percent 固定为 0~100 刻度，不做 <=1.0 *100 放大以免起步跳满再归零）
         int progress = sNavSession.lastProgress;
-        if (rawPercent > 0.0) {
-            if (rawPercent <= 1.0) {
-                progress = clampPercent((int) Math.round(rawPercent * 100.0));
-            } else if (rawPercent <= 100.0) {
-                progress = clampPercent((int) Math.round(rawPercent));
-            }
+        if (rawPercent > 0.0 && rawPercent <= 100.0) {
+            progress = clampPercent((int) Math.round(rawPercent));
             sNavSession.lastProgress = progress;
         } else {
             // 若 rawPercent 尚未上报或为 0，则按剩余总距离动态估算进度
@@ -1002,10 +1344,20 @@ final class BaiduTransitBridge {
         final byte[] arrowPng = decodeOrFallbackArrow(iconBase64, guideInfo.isEmpty() ? line1 : guideInfo);
         final byte[] appIcon = appIcon();
 
+        final String strippedLine1 = stripLeadingDistancePrefix(line1);
+        final String displayLine1 = !strippedLine1.isEmpty() ? strippedLine1 : line1;
+        String line2 = lines[1];
+        if (!walkTrafficText.isEmpty()) {
+            line2 = line2.isEmpty() ? walkTrafficText : (line2 + "  " + walkTrafficText);
+        }
+        if (!transitRtText.isEmpty()) {
+            line2 = line2.isEmpty() ? transitRtText : (line2 + "  " + transitRtText);
+        }
+
         final FluidTemplateSpec spec = build2NodeNavSpec(
                 isBike ? "baidu-bike" : "baidu-walk",
                 mode,
-                line1,
+                displayLine1,
                 line2,
                 remainSummary,
                 distText,
@@ -1016,6 +1368,13 @@ final class BaiduTransitBridge {
                 0xFF2B8CFF,
                 0
         );
+        final int closeRedSec = sNavSession.activeWalkCloseRedSeconds(walkNow);
+        if (closeRedSec > 0) {
+            final String redStr = String.valueOf(closeRedSec);
+            spec.addText("B0", redStr, 0xFFFF4D4F, 0);
+            spec.indicatorRightText = redStr;
+            spec.indicatorRightColor = 0xFFFF4D4F;
+        }
         if (!transitRtText.isEmpty()
                 && (spec.indicatorRightText == null || spec.indicatorRightText.isEmpty())) {
             final int colonIdx = transitRtText.indexOf('：');
@@ -1038,12 +1397,13 @@ final class BaiduTransitBridge {
             }
         }
 
-        final String renderSig = mode + "|" + line1 + "|" + line2 + "|" + remainSummary
-                + "|" + progress + "|" + spec.indicatorRightText
+        final String renderSig = mode + "|" + displayLine1 + "|" + line2 + "|" + remainSummary
+                + "|" + progress + "|" + closeRedSec + "|" + spec.indicatorRightText
+                + "|" + spec.indicatorRightColor
                 + "|" + (iconBase64.isEmpty() ? "" : iconBase64.hashCode());
-        pushNavCard(cl, BaiduTransitHook.SCENE_WALK, line1,
+        pushNavCard(cl, BaiduTransitHook.SCENE_WALK, displayLine1,
                 line2.isEmpty() ? remainSummary : line2, spec,
-                angle, meters, offRoute, renderSig);
+                angle, meters, offRoute, renderSig, forceVibrate);
     }
 
     // ==================================================================
@@ -1148,11 +1508,13 @@ final class BaiduTransitBridge {
         final byte[] arrowPng = decodeOrFallbackArrow(turnImage, maneuverText);
         final byte[] appIcon = appIcon();
 
+        final String strippedCarLine1 = stripLeadingDistancePrefix(line1);
+        final String displayCarLine1 = !strippedCarLine1.isEmpty() ? strippedCarLine1 : line1;
         final int redSec = sNavSession.activeRedLightSeconds();
         final FluidTemplateSpec spec = build2NodeNavSpec(
                 "baidu-car",
                 "car",
-                line1,
+                displayCarLine1,
                 line2,
                 remainSummary,
                 nextDist,
@@ -1173,7 +1535,7 @@ final class BaiduTransitBridge {
             }
         }
 
-        final String renderSig = "car|" + line1 + "|" + line2 + "|" + remainSummary
+        final String renderSig = "car|" + displayCarLine1 + "|" + line2 + "|" + remainSummary
                 + "|" + sNavSession.lastProgress + "|" + redSec + "|" + spec.indicatorRightText
                 + "|" + (turnImage.isEmpty() ? "" : turnImage.hashCode());
 
@@ -1423,10 +1785,18 @@ final class BaiduTransitBridge {
                                     FluidTemplateSpec spec,
                                     int angle, int meters, boolean offRoute,
                                     String renderSig) {
+        pushNavCard(cl, scene, title, body, spec, angle, meters, offRoute, renderSig, false);
+    }
+
+    private static void pushNavCard(ClassLoader cl, String scene,
+                                    String title, String body,
+                                    FluidTemplateSpec spec,
+                                    int angle, int meters, boolean offRoute,
+                                    String renderSig, boolean forceVibrate) {
         final boolean sameSig = renderSig.equals(sNavSession.lastRenderSig)
                 && sNavCardInjected && scene.equals(sNavActiveScene);
         final long now = System.currentTimeMillis();
-        if (sameSig && (now - sNavLastPushMs) < SEEDLING_KEEPALIVE_MS) {
+        if (sameSig && !forceVibrate && (now - sNavLastPushMs) < SEEDLING_KEEPALIVE_MS) {
             return;
         }
         final boolean first = !sNavCardInjected || !scene.equals(sNavActiveScene);
@@ -1441,7 +1811,9 @@ final class BaiduTransitBridge {
             }
         }
         final boolean shouldVibrate;
-        if (sameSig) {
+        if (forceVibrate) {
+            shouldVibrate = true;
+        } else if (sameSig) {
             shouldVibrate = false;
         } else {
             final int bucket = FluidTemplateRouter.navDistanceBucket(meters);

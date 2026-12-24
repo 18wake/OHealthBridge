@@ -47,6 +47,7 @@ public final class NativeSeedlingClient {
     private static final Object WATCH_CARD_LEDGER_LOCK = new Object();
     private static volatile boolean sOrphanSweepDone = false;
     private static final String SUBSCRIBER = "com.heytap.health";
+    private static final long HOT_PROVIDER_SYNC_INTERVAL_MS = 15_000L;
     private static final String SERVER = "provider";
     private static final String LOCAL = "local";
 
@@ -88,7 +89,12 @@ public final class NativeSeedlingClient {
     private String fingerprint;
     private volatile Snapshot local;
     private long lastSave;
+    private long lastPrefsSave;
+    private long lastProviderSyncAt;
+    private long lastLocalHotUpdateAt;
     private volatile boolean pendingWrite, pendingClear;
+    private final java.util.concurrent.atomic.AtomicBoolean fastInjectQueued =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     // 同一 Provider 的某个请求失败，不代表其他卡位也丢失了确认或需要重投。
     private volatile boolean providerDown;
     private volatile boolean umsReconnectNeeded;
@@ -856,6 +862,26 @@ public final class NativeSeedlingClient {
             if (frame.ttlMs <= 0L) return false;
             long deadline = now + Math.min(frame.ttlMs, slot.business.maxTtlMs());
             boolean recovering = pendingWrite;
+            long elapsed = SystemClock.elapsedRealtime();
+            boolean localHotEligible = continuing && local != null && !frame.terminal
+                    && !pendingClear && !pendingWrite && !providerDown
+                    && !rebindEndpointsToActive && !umsReconnectNeeded
+                    && slot.localInstance(local.instance, local.uiData, frame, now) == local.instance
+                    && hasRegisteredEndpoint(local.instanceId())
+                    && lastProviderSyncAt > 0L
+                    && (elapsed - lastProviderSyncAt) < HOT_PROVIDER_SYNC_INTERVAL_MS;
+            if (localHotEligible) {
+                Snapshot hot = new Snapshot(slot, json, local.generation + 1L,
+                        local.instance, deadline, LOCAL, null);
+                lastLocalHotUpdateAt = elapsed;
+                remember(hot, false);
+                cancelNativeCleanupForOpenEndpoints();
+                lastSave = now;
+                fingerprint = frameFingerprint;
+                if (tryFastInject(hot)) {
+                    return true;
+                }
+            }
             // 未送达的清空必须先由 pump 完成，不能在 Provider 仍保留旧实例时直接覆盖。
             Snapshot state = pendingClear ? null : writeProvider(json, deadline);
             boolean providerAccepted = state != null;
@@ -870,10 +896,25 @@ public final class NativeSeedlingClient {
             } else {
                 pendingWrite = false;
                 providerDown = false;
+                lastProviderSyncAt = SystemClock.elapsedRealtime();
                 if (slot.business == NavigationBusiness.INSTANCE) {
                     transitRefresh.published(state.instance, frame, SystemClock.elapsedRealtime());
                 }
                 if (recovering) umsReconnectNeeded = true;
+            }
+            boolean sameInstance = continuing && local != null && state != null
+                    && local.instance == state.instance;
+            boolean fastPath = providerAccepted && sameInstance && !pendingClear
+                    && !providerDown && !rebindEndpointsToActive
+                    && !umsReconnectNeeded && !recovering;
+            if (fastPath) {
+                remember(state, false);
+                cancelNativeCleanupForOpenEndpoints();
+                lastSave = now;
+                fingerprint = frameFingerprint;
+                if (tryFastInject(state)) {
+                    return true;
+                }
             }
             remember(state);
             cancelNativeCleanupForOpenEndpoints();
@@ -894,6 +935,8 @@ public final class NativeSeedlingClient {
         fingerprint = null;
         hostToken = null;
         notificationKey = null;
+        lastProviderSyncAt = 0L;
+        lastLocalHotUpdateAt = 0L;
         remember(null);
         List<Endpoint> current = endpoints();
         resetLocalFallback(current);
@@ -991,10 +1034,85 @@ public final class NativeSeedlingClient {
         }
     }
 
+    private boolean hasRegisteredEndpoint(String targetInstanceId) {
+        if (targetInstanceId == null || targetInstanceId.isEmpty()) {
+            return false;
+        }
+        for (Endpoint endpoint : endpoints()) {
+            synchronized (endpoint) {
+                if (!endpoint.closed && endpoint.wasRegistered
+                        && targetInstanceId.equals(endpoint.targetInstanceId)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean tryFastInject(final Snapshot state) {
+        final String checkInstanceId = state.instanceId();
+        if (!hasRegisteredEndpoint(checkInstanceId)) {
+            return false;
+        }
+        if (!fastInjectQueued.compareAndSet(false, true)) {
+            return true;
+        }
+        WORKER.execute(new Runnable() {
+            @Override
+            public void run() {
+                fastInjectQueued.set(false);
+                Snapshot current = local;
+                if (current == null || !current.valid() || pendingClear || providerDown) {
+                    return;
+                }
+                Context context = currentApplication();
+                if (context == null) {
+                    return;
+                }
+                String targetInstanceId = current.instanceId();
+                boolean fallback = false;
+                for (Endpoint endpoint : endpoints()) {
+                    String callbackId;
+                    synchronized (endpoint) {
+                        if (endpoint.closed || !endpoint.wasRegistered
+                                || !targetInstanceId.equals(endpoint.targetInstanceId)) {
+                            continue;
+                        }
+                        endpoint.grantGeneration = current.generation;
+                        endpoint.grantDigest = current.digest;
+                        endpoint.grantSource = LOCAL;
+                        callbackId = endpoint.callbackId;
+                    }
+                    try {
+                        int result = inject(context, callbackId, current.uiData);
+                        if (result != 0) {
+                            fallback = true;
+                        }
+                    } catch (Throwable ignored) {
+                        fallback = true;
+                    }
+                }
+                if (fallback) {
+                    schedule(0);
+                }
+            }
+        });
+        return true;
+    }
+
     private void remember(Snapshot state) {
+        remember(state, true);
+    }
+
+    private void remember(Snapshot state, boolean forcePrefs) {
         local = state;
+        long elapsed = SystemClock.elapsedRealtime();
+        if (!forcePrefs && state != null && (elapsed - lastPrefsSave) < 10_000L) {
+            return;
+        }
         Context context = currentApplication();
         if (context == null) return;
+        lastPrefsSave = elapsed;
         SharedPreferences.Editor e = context.getSharedPreferences(slot.localPrefs(), 0).edit().clear();
         if (state != null) e.putString("uiData", state.uiData).putLong("generation", state.generation)
                 .putLong("instance", state.instance).putLong("deadline", state.deadline)
@@ -1301,6 +1419,14 @@ public final class NativeSeedlingClient {
     }
 
     private void pumpSlot(Context context, boolean online, boolean reconnected) throws Exception {
+        Snapshot hotLocal = local;
+        if (online && !reconnected && !pendingClear && !pendingWrite && !providerDown
+                && !umsReconnectNeeded && !rebindEndpointsToActive
+                && hotLocal != null && hotLocal.valid() && LOCAL.equals(hotLocal.source)
+                && (SystemClock.elapsedRealtime() - lastLocalHotUpdateAt) < HOT_PROVIDER_SYNC_INTERVAL_MS
+                && hasRegisteredEndpoint(hotLocal.instanceId())) {
+            return;
+        }
         long scheduleDelay = Long.MAX_VALUE;
         Snapshot state;
         boolean providerWasDown = providerDown || pendingWrite;

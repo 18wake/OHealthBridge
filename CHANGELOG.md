@@ -1,6 +1,6 @@
 # 变更记录
 
-## 2.104.2（240，快递取件码补齐 3D 包裹图 D19 + 驿站圆点拆分排版）
+## 2.104.2（244，快递取件码补齐 3D 包裹图 D19 + 驿站圆点拆分排版）
 
 - 快递取件码支持提取超级小爱（`com.miui.voiceassist`）`miui.focus.rv.island.expand` / `miui.focus.rv` 中的 3D 包裹大图（`memory_scene_focus_icon`）并透传至手表 `center:access-code` 的 **`D19`** 插图槽位（WebP + PNG 静态 `aod-static-image` 兜底，单次 `setRawDataMap` 合并挂载 `A0`/`D1`/`D19`）；加固 `PickupCardHelper`（兼容 `mBitmapCache`、`Icon`、父类字段，跳过 `action_bg`/按钮与纯色位图）及 `FluidNotificationContent.readViews`。
 - `ExpressPickupChannel` 按槽位缓存 `SLOT_PRODUCT_RAW`/`SLOT_PRODUCT_WEBP`/`SLOT_PRODUCT_PNG`，避免同内容重放抖动指纹。
