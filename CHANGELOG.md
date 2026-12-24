@@ -1,5 +1,10 @@
 # 变更记录
 
+## 2.105.4（249，新增 Omi 自适应应用图标）
+
+- 新增 Android 自适应桌面图标（`res/mipmap-anydpi-v26/ic_launcher{,_round}.xml` + `res/drawable/ic_launcher_{background,foreground}.xml` + `res/mipmap-xxxhdpi/ic_launcher.png` 兜底），采用精修 `Omi` 矢量图标（`#181A22` 主体 + `#5B7CFA` 心电波与 `i` 圆点点缀）。
+- `AndroidManifest.xml` 配置 `android:icon="@mipmap/ic_launcher"` 与 `android:roundIcon="@mipmap/ic_launcher_round"`。
+
 ## 2.105.3（248，底栏收窄并修复上滑误触）
 
 - **底栏尺寸收窄**：`LiquidGlassNavBar` 底座胶囊由 `212dp × 64dp` 收窄为 `196dp × 54dp`（内部槽位高度 `46dp`，悬浮水滴放大至 `66dp`），同步调整 `BackdropHostLayout` 折射高度（`24dp → 20dp`）与底栏外边距（`6dp`）。
