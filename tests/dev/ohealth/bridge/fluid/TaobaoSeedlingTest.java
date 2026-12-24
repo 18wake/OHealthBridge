@@ -165,13 +165,13 @@ public final class TaobaoSeedlingTest {
 
     private static void testWatchGradientGuardAndWiring() throws Exception {
         check(TaobaoSeedlingChannel.shouldApplyWatchGradient(
-                "536899035", "com.taobao.taobao", "", false, false));
+                "536878642", "com.taobao.taobao", "", false, false));
         check(TaobaoSeedlingChannel.shouldApplyWatchGradient(
                 "", "com.taobao.taobao", "center:common", false, false));
         check(TaobaoSeedlingChannel.shouldApplyWatchGradient(
                 "", "com.taobao.taobao", "", true, false));
         check(!TaobaoSeedlingChannel.shouldApplyWatchGradient(
-                "536899035", "com.taobao.taobao", "center:common", true, true));
+                "536878642", "com.taobao.taobao", "center:common", true, true));
         check(!TaobaoSeedlingChannel.shouldApplyWatchGradient(
                 "", "com.taobao.taobao", "center:logistics", false, false));
         check(!TaobaoSeedlingChannel.shouldApplyWatchGradient(
@@ -824,53 +824,86 @@ public final class TaobaoSeedlingTest {
         check(!AmapFluidBridge.shouldRetryCompatibilityReplay(false, null, 0));
 
         Path rootDir = Paths.get("").toAbsolutePath();
-        Path upkPath = rootDir.resolve("assets/miums/upk/536899035_taobao.upk");
+        Path upkPath = rootDir.resolve("assets/miums/upk/536878642_taobao_flash.upk");
         try (ZipFile zip = new ZipFile(upkPath.toFile())) {
+            check(zip.getEntry("META-INF/TAOBAOSH.RSA") != null);
             String page = zipText(zip, "pages/index.json");
             JSONObject template = new JSONObject(page);
             JSONObject data = template.getJSONObject("data");
-            for (String field : new String[]{"title", "subtitle", "brandName", "status", "eta",
-                    "etaText", "progress", "progressText", "ended", "detail",
-                    "primaryInfo", "secondaryInfo"}) {
+            for (String field : new String[]{
+                    "fluidTitle", "fluidContent", "capsuleTitle", "capsuleContent",
+                    "showCapsuleIcon", "fluidProgress", "currentStep",
+                    "progressTabContent", "isShowFluidProgress", "isShowFluidButton"}) {
                 check(data.has(field));
+                check(page.contains("{{" + field + "}}"));
             }
-            check("".equals(data.getString("brandName")));
-            JSONObject card = template.getJSONArray("template").getJSONObject(0);
-            check("card-template".equals(card.getString("type")));
-            check("desktop".equals(card.getJSONObject("attr").getString("entry")));
-            JSONObject stack = card.getJSONArray("children").getJSONObject(0);
-            check("stack".equals(stack.getString("type")));
-            check("container".equals(stack.getJSONArray("classList").getString(0)));
-            Set<String> textValues = new HashSet<String>();
-            List<String> textOrder = new ArrayList<String>();
-            JSONArray stackKids = stack.getJSONArray("children");
-            for (int i = 0; i < stackKids.length(); i++) {
-                JSONObject child = stackKids.getJSONObject(i);
-                check(!"compact".equals(child.optString("type"))
-                        && !"expanded".equals(child.optString("type")));
-                if ("text".equals(child.optString("type"))) {
-                    String binding = child.getJSONObject("attr").optString("value");
-                    textValues.add(binding);
-                    textOrder.add(binding);
-                }
-            }
-            check(textValues.equals(new HashSet<>(Arrays.asList("{{status}}", "{{title}}",
-                    "{{subtitle}}", "{{etaText}}", "{{brandName}}"))));
-            check(textOrder.size() == 5 && "{{brandName}}".equals(textOrder.get(4)));
-            check(!page.contains("{{progressText}}"));
-            for (String binding : textValues) {
-                check(!sample.getString(binding.substring(2, binding.length() - 2)).isEmpty());
-            }
-            JSONObject styles = template.getJSONObject("styles");
-            check(styles.getJSONObject(".container").has("backgroundColor"));
-            check(styles.has("@MEDIA") && styles.has(".primary")
-                    && styles.has(".secondary") && styles.has(".progress-text"));
-            check(!page.contains("导航"));
             JSONObject config = new JSONObject(zipText(zip, "config.json"));
             JSONObject identifier = config.getJSONObject("identifier");
-            check("536899035".equals(identifier.getString("id")));
-            check(identifier.getLong("versionCode") == 1000001L);
+            check("536878642".equals(identifier.getString("id")));
+            check(identifier.getLong("versionCode") == 1004017L);
+            JSONArray devices = config.getJSONObject("runtime")
+                    .getJSONObject("support-hardware").getJSONArray("device");
+            boolean hasWatch = false;
+            for (int i = 0; i < devices.length(); i++) {
+                if ("WATCH".equals(devices.getJSONObject(i).getString("type"))) {
+                    hasWatch = true;
+                }
+            }
+            check(hasWatch);
         }
+        // 官方 536878642 ui_data 字段映射：进行中(有ETA/无ETA)、已送达、已取消
+        FocusData inProg = new FocusData();
+        inProg.scene = "foodDelivery";
+        inProg.title = "骑士正在配送";
+        inProg.subTitle = "CoCo都可";
+        inProg.islandLeftText = "正在配送";
+        inProg.islandRightText = "12:35送达";
+        inProg.progress = 75;
+        TaobaoSeedlingData.Result rInProg = TaobaoSeedlingData.build(inProg, "tb-1", 100L);
+        check(rInProg != null && !rInProg.ended);
+        JSONObject uInProg = new JSONObject(rInProg.json).getJSONObject("ui_data");
+        check("骑士正在配送".equals(uInProg.getString("fluidTitle")));
+        check("CoCo都可".equals(uInProg.getString("fluidContent")));
+        check("正在配送".equals(uInProg.getString("capsuleTitle")));
+        check("12:35".equals(uInProg.getString("capsuleContent")));
+        check(!uInProg.getBoolean("showCapsuleIcon"));
+        check(uInProg.getBoolean("isShowFluidProgress"));
+        check(uInProg.getInt("currentStep") == 2);
+        check(uInProg.getInt("fluidProgress") == 50);
+        check(!uInProg.getBoolean("isShowFluidButton"));
+        JSONArray tabs = uInProg.getJSONArray("progressTabContent");
+        check(tabs.length() == 3 && "接单".equals(tabs.getString(0))
+                && "取货".equals(tabs.getString(1)) && "送达".equals(tabs.getString(2)));
+
+        FocusData noEta = new FocusData();
+        noEta.scene = "foodDelivery";
+        noEta.title = "商家接单";
+        noEta.islandLeftText = "商家接单";
+        noEta.progress = 20;
+        JSONObject uNoEta = new JSONObject(
+                TaobaoSeedlingData.build(noEta, "tb-2", 100L).json).getJSONObject("ui_data");
+        check(uNoEta.getBoolean("showCapsuleIcon"));
+        check("商家接单".equals(uNoEta.getString("capsuleContent")));
+        check(uNoEta.getInt("currentStep") == 1 && uNoEta.getInt("fluidProgress") == 40);
+
+        FocusData deliveredOfficial = new FocusData();
+        deliveredOfficial.scene = "foodDelivery";
+        deliveredOfficial.title = "已送达";
+        deliveredOfficial.progress = 100;
+        TaobaoSeedlingData.Result rDel = TaobaoSeedlingData.build(deliveredOfficial, "tb-3", 100L);
+        check(rDel != null && !rDel.ended);
+        JSONObject uDel = new JSONObject(rDel.json).getJSONObject("ui_data");
+        check(uDel.getBoolean("isShowFluidProgress")
+                && uDel.getInt("currentStep") == 2 && uDel.getInt("fluidProgress") == 100);
+
+        FocusData cancel = new FocusData();
+        cancel.scene = "foodDelivery";
+        cancel.title = "订单已取消";
+        cancel.cancelled = true;
+        TaobaoSeedlingData.Result rCancel = TaobaoSeedlingData.build(cancel, "tb-4", 100L);
+        check(rCancel != null && rCancel.ended);
+        check(!new JSONObject(rCancel.json).getJSONObject("ui_data")
+                .getBoolean("isShowFluidProgress"));
         Path channel = rootDir.resolve(
                 "src/dev/ohealth/bridge/fluid/TaobaoSeedlingChannel.java");
         Path policyPath = rootDir.resolve(

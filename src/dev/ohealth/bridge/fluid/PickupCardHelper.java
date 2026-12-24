@@ -2,13 +2,18 @@
 package dev.ohealth.bridge.fluid;
 
 import android.app.Notification;
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.View;
 import android.widget.RemoteViews;
 
 import java.io.ByteArrayOutputStream;
@@ -247,6 +252,10 @@ final class PickupCardHelper {
      * 从 HyperOS 超级岛 RemoteViews 提取最大尺寸商品图片并导出原始分辨率 PNG（供 D19 WebP 分片使用）。
      */
     static byte[] extractIslandProductRawPng(Bundle extras, Notification n) {
+        return extractIslandProductRawPng(extras, n, null);
+    }
+
+    static byte[] extractIslandProductRawPng(Bundle extras, Notification n, Context ctx) {
         final String[] rvKeys = {
                 "miui.focus.rv.island.expand",
                 "miui.focus.rv",
@@ -269,39 +278,60 @@ final class PickupCardHelper {
             return null;
         }
         try {
-            final Field actionsField = RemoteViews.class.getDeclaredField("mActions");
-            actionsField.setAccessible(true);
             Bitmap best = null;
+            boolean bestPreferred = false;
             long bestArea = 0L;
             for (RemoteViews rv : rvs) {
-                final Object actions = actionsField.get(rv);
-                if (!(actions instanceof List)) {
-                    continue;
-                }
-                for (Object action : (List<?>) actions) {
-                    if (action == null) {
-                        continue;
+                final Context pkgCtx = resolveRvContext(ctx, rv);
+                final List<Bitmap> cachedBitmaps = extractRvBitmapCache(rv);
+                final Object actions = readFieldHierarchy(rv, "mActions");
+                if (actions instanceof List) {
+                    for (Object action : (List<?>) actions) {
+                        if (action == null) {
+                            continue;
+                        }
+                        final String idName = resolveActionIdName(action, pkgCtx);
+                        if (isIgnoredProductViewId(idName)) {
+                            continue;
+                        }
+                        final boolean preferred = isPreferredProductViewId(idName);
+                        final Bitmap bmp = extractActionBitmap(action, pkgCtx, ctx, cachedBitmaps);
+                        if (bmp == null || bmp.isRecycled()) {
+                            continue;
+                        }
+                        final int w = bmp.getWidth();
+                        final int h = bmp.getHeight();
+                        final int minSide = Math.min(w, h);
+                        final float ratio = (float) Math.max(w, h) / Math.max(1, minSide);
+                        final long area = (long) w * h;
+                        if (minSide < 64) {
+                            continue;
+                        }
+                        if (!preferred && (ratio >= 2.2f || isSolidColorBitmap(bmp))) {
+                            continue;
+                        }
+                        if (best == null
+                                || (preferred && !bestPreferred)
+                                || (preferred == bestPreferred && area > bestArea)) {
+                            best = bmp;
+                            bestPreferred = preferred;
+                            bestArea = area;
+                        }
                     }
-                    for (Field f : action.getClass().getDeclaredFields()) {
-                        try {
-                            f.setAccessible(true);
-                            final Object fv = f.get(action);
-                            if (fv instanceof Bitmap) {
-                                final Bitmap bmp = (Bitmap) fv;
-                                if (bmp.isRecycled()) {
-                                    continue;
-                                }
-                                final int w = bmp.getWidth();
-                                final int h = bmp.getHeight();
-                                final int minSide = Math.min(w, h);
-                                final float ratio = (float) Math.max(w, h) / Math.max(1, minSide);
-                                final long area = (long) w * h;
-                                if (minSide >= 96 && ratio < 3f && area > bestArea) {
-                                    best = bmp;
-                                    bestArea = area;
-                                }
-                            }
-                        } catch (Throwable ignored) {
+                }
+                if (best == null && cachedBitmaps != null) {
+                    for (Bitmap bmp : cachedBitmaps) {
+                        if (bmp == null || bmp.isRecycled()) {
+                            continue;
+                        }
+                        final int w = bmp.getWidth();
+                        final int h = bmp.getHeight();
+                        final int minSide = Math.min(w, h);
+                        final float ratio = (float) Math.max(w, h) / Math.max(1, minSide);
+                        final long area = (long) w * h;
+                        if (minSide >= 64 && ratio < 2.2f && !isSolidColorBitmap(bmp) && area > bestArea) {
+                            best = bmp;
+                            bestArea = area;
                         }
                     }
                 }
@@ -315,6 +345,259 @@ final class PickupCardHelper {
         } catch (Throwable t) {
             Log.d(TAG, "[PICKUP] extractIslandProductRawPng failed: " + t.getClass().getSimpleName());
             return null;
+        }
+    }
+
+    static boolean isIgnoredProductViewId(String idName) {
+        if (idName == null || idName.isEmpty()) {
+            return false;
+        }
+        final String low = idName.toLowerCase(Locale.US);
+        return low.contains("action_bg") || low.contains("btn") || low.contains("button")
+                || low.contains("divider") || low.contains("mask");
+    }
+
+    static boolean isPreferredProductViewId(String idName) {
+        if (idName == null || idName.isEmpty()) {
+            return false;
+        }
+        final String low = idName.toLowerCase(Locale.US);
+        return low.contains("focus_icon") || low.contains("product")
+                || low.contains("cover") || low.contains("thumb");
+    }
+
+    static boolean isSolidColorBitmap(Bitmap bmp) {
+        if (bmp == null || bmp.isRecycled()) {
+            return true;
+        }
+        final int w = bmp.getWidth();
+        final int h = bmp.getHeight();
+        if (w <= 0 || h <= 0) {
+            return true;
+        }
+        try {
+            final int[] xs = {w / 4, w / 2, (w * 3) / 4};
+            final int[] ys = {h / 4, h / 2, (h * 3) / 4};
+            int firstOpaque = 0;
+            boolean hasOpaque = false;
+            for (int y : ys) {
+                for (int x : xs) {
+                    final int px = bmp.getPixel(x, y);
+                    final int alpha = (px >>> 24) & 0xFF;
+                    if (alpha < 16) {
+                        continue;
+                    }
+                    if (!hasOpaque) {
+                        firstOpaque = px;
+                        hasOpaque = true;
+                    } else if (colorDistance(firstOpaque, px) > 18) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static int colorDistance(int c1, int c2) {
+        final int dr = Math.abs(((c1 >>> 16) & 0xFF) - ((c2 >>> 16) & 0xFF));
+        final int dg = Math.abs(((c1 >>> 8) & 0xFF) - ((c2 >>> 8) & 0xFF));
+        final int db = Math.abs((c1 & 0xFF) - (c2 & 0xFF));
+        return dr + dg + db;
+    }
+
+    private static Context resolveRvContext(Context ctx, RemoteViews rv) {
+        if (ctx == null || rv == null) {
+            return ctx;
+        }
+        final String rvPkg = rv.getPackage();
+        if (rvPkg != null && !rvPkg.isEmpty()) {
+            try {
+                return ctx.createPackageContext(rvPkg, Context.CONTEXT_IGNORE_SECURITY);
+            } catch (Throwable ignored) {
+            }
+        }
+        return ctx;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Bitmap> extractRvBitmapCache(RemoteViews rv) {
+        final Object cache = readFieldHierarchy(rv, "mBitmapCache");
+        if (cache == null) {
+            return null;
+        }
+        final Object bitmaps = readFieldHierarchy(cache, "mBitmaps");
+        if (bitmaps instanceof List) {
+            return (List<Bitmap>) bitmaps;
+        }
+        return null;
+    }
+
+    private static String resolveActionIdName(Object action, Context pkgCtx) {
+        final Object idObj = readFieldHierarchy(action, "viewId");
+        if (!(idObj instanceof Integer)) {
+            return "";
+        }
+        final int id = (Integer) idObj;
+        if (id == View.NO_ID || id == 0 || pkgCtx == null) {
+            return "";
+        }
+        try {
+            return pkgCtx.getResources().getResourceEntryName(id);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static Bitmap extractActionBitmap(Object action, Context pkgCtx, Context ctx,
+                                              List<Bitmap> cachedBitmaps) {
+        final Context loadCtx = pkgCtx != null ? pkgCtx : ctx;
+        for (Class<?> c = action.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                try {
+                    f.setAccessible(true);
+                    final Object fv = f.get(action);
+                    if (fv instanceof Bitmap) {
+                        return (Bitmap) fv;
+                    }
+                    if (fv instanceof Icon && loadCtx != null) {
+                        final Bitmap fromIcon = loadIconBitmap((Icon) fv, loadCtx, ctx);
+                        if (fromIcon != null) {
+                            return fromIcon;
+                        }
+                    }
+                    final String fname = f.getName();
+                    if (fv instanceof Integer && cachedBitmaps != null
+                            && ("bitmapId".equals(fname) || "mBitmapId".equals(fname))) {
+                        final int idx = (Integer) fv;
+                        if (idx >= 0 && idx < cachedBitmaps.size()) {
+                            final Bitmap cached = cachedBitmaps.get(idx);
+                            if (cached != null) {
+                                return cached;
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Bitmap loadIconBitmap(Icon icon, Context pkgCtx, Context fallbackCtx) {
+        Drawable d = null;
+        try {
+            d = icon.loadDrawable(pkgCtx);
+        } catch (Throwable ignored) {
+        }
+        if (d == null && fallbackCtx != null && fallbackCtx != pkgCtx) {
+            try {
+                d = icon.loadDrawable(fallbackCtx);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (d == null) {
+            return null;
+        }
+        if (d instanceof BitmapDrawable) {
+            return ((BitmapDrawable) d).getBitmap();
+        }
+        final int w = Math.max(1, d.getIntrinsicWidth());
+        final int h = Math.max(1, d.getIntrinsicHeight());
+        final Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        final Canvas canvas = new Canvas(bmp);
+        d.setBounds(0, 0, w, h);
+        d.draw(canvas);
+        return bmp;
+    }
+
+    private static Object readFieldHierarchy(Object target, String name) {
+        if (target == null) {
+            return null;
+        }
+        for (Class<?> c = target.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                final Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(target);
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    /**
+     * D19 卡片用 WebP 编码：先将超大原图缩放到最大边 240，再走 {@link #toWebPForBigCard(byte[])}
+     * 尽量保持 >= 20KB（触发分片传输）且 <= maxBytes（适配 Binder IPC）。
+     */
+    static byte[] encodeProductWebpForCard(byte[] rawPng, int maxBytes) {
+        if (rawPng == null || rawPng.length == 0) {
+            return null;
+        }
+        byte[] source = scalePngIfLarger(rawPng, 260, 240);
+        if (source == null) {
+            source = rawPng;
+        }
+        byte[] webp = toWebPForBigCard(source);
+        if (webp != null && webp.length <= maxBytes) {
+            return webp;
+        }
+        return toWebP(source, maxBytes);
+    }
+
+    /** 生成 D19 静态 PNG（供 {@code aod-static-image} 与非 WebP 手表兜底）。 */
+    static byte[] scaleProductStaticPng(byte[] rawPng, int maxSide, int maxBytes) {
+        if (rawPng == null || rawPng.length == 0) {
+            return null;
+        }
+        int side = maxSide > 0 ? maxSide : 130;
+        for (int round = 0; round < 3; round++) {
+            final byte[] scaled = scalePngIfLarger(rawPng, side, side);
+            if (scaled != null && scaled.length > 0 && scaled.length <= maxBytes) {
+                return scaled;
+            }
+            side = Math.max(48, (side * 3) / 4);
+        }
+        return scalePngIfLarger(rawPng, 48, 48);
+    }
+
+    private static byte[] scalePngIfLarger(byte[] png, int thresholdSide, int targetSide) {
+        Bitmap src = null;
+        Bitmap scaled = null;
+        try {
+            src = BitmapFactory.decodeByteArray(png, 0, png.length);
+            if (src == null) {
+                return null;
+            }
+            final int w = src.getWidth();
+            final int h = src.getHeight();
+            final int maxSide = Math.max(w, h);
+            if (maxSide <= 0) {
+                return null;
+            }
+            if (maxSide <= thresholdSide) {
+                return png;
+            }
+            final int tw = Math.max(1, w * targetSide / maxSide);
+            final int th = Math.max(1, h * targetSide / maxSide);
+            scaled = Bitmap.createScaledBitmap(src, tw, th, true);
+            final ByteArrayOutputStream out = new ByteArrayOutputStream();
+            if (!scaled.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                return null;
+            }
+            final byte[] bytes = out.toByteArray();
+            return bytes.length > 0 ? bytes : null;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (scaled != null && scaled != src && !scaled.isRecycled()) {
+                scaled.recycle();
+            }
+            if (src != null && !src.isRecycled()) {
+                src.recycle();
+            }
         }
     }
 

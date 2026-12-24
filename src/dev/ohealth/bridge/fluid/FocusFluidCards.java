@@ -93,6 +93,10 @@ final class FocusFluidCards {
             withdraw(prefs(context), cardId(sbn.getKey()));
             return true;
         }
+        if (nativeMode && ExpressPickupChannel.isConfirmedExpressPickup(context, sbn)) {
+            withdraw(prefs(context), cardId(sbn.getKey()));
+            return true;
+        }
         ClassLoader cl = context.getClassLoader();
         if (cl == null) {
             cl = FocusFluidCards.class.getClassLoader();
@@ -523,6 +527,7 @@ final class FocusFluidCards {
                 "com.MobileTicket", "com.crgt.ilife", "com.umetrip.android.msky.app",
                 "com.jingdong.app.mall", "com.taobao.taobao", "com.eg.android.AlipayGphone",
                 "com.pupumall.customer", "com.taobao.movie.android", "cn.damai",
+                "com.cainiao.wireless", "com.fcbox.hivebox", "com.sf.activity",
         };
         set.addAll(Arrays.asList(fallback));
         set.remove(Config.TARGET_PKG);

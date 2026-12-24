@@ -20,6 +20,7 @@ final class SeedlingBusinesses {
         entries.put(TrainBusiness.INSTANCE.serviceId(), TrainBusiness.INSTANCE);
         entries.put(FlightBusiness.INSTANCE.serviceId(), FlightBusiness.INSTANCE);
         entries.put(TaobaoBusiness.INSTANCE.serviceId(), TaobaoBusiness.INSTANCE);
+        entries.put(ExpressPickupBusiness.INSTANCE.serviceId(), ExpressPickupBusiness.INSTANCE);
         BUSINESSES = Collections.unmodifiableMap(entries);
         List<ServiceSlot> slots = new ArrayList<>();
         for (UmsBusiness business : all()) {

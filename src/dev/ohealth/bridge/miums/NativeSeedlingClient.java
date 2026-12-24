@@ -544,10 +544,14 @@ public final class NativeSeedlingClient {
     }
 
     static boolean useLite(SeedlingCardInfo card) {
+        if (card == null) return false;
         Snapshot state = findSnapshot(card.serviceId, card);
-        if (state == null) return false;
-        UmsBusiness business = state.slot.business;
-        return business.upk(business.accept(state.uiData).variant).lite;
+        if (state != null) {
+            UmsBusiness business = state.slot.business;
+            return business.upk(business.accept(state.uiData).variant).lite;
+        }
+        UmsBusiness business = SeedlingBusinesses.forService(card.serviceId);
+        return business != null && business.upk(business.defaultVariant()).lite;
     }
 
     private void channelReady(String callbackId, Object owner, Snapshot state) {
