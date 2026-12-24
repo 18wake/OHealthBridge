@@ -87,15 +87,15 @@ final class AboutPageBuilder {
         root.addView(Miuix.smallTitle(c, "开发者"));
         LinearLayout devCard = Miuix.card(c);
         devCard.addView(developerRow(c, "ui/avatar_18wake.png", "18", 0xFF6E8BFF, 0xFF4E6DF5,
-                "18wake", "主开发者", "github.com/18wake · 维护与 MiUMS 集成",
+                "18wake", "主开发者",
                 "https://github.com/18wake"));
         Miuix.addDivider(c, devCard, 78);
         devCard.addView(developerRow(c, "ui/avatar_edgeofendlessworld.png", "ED", 0xFF0EA5E9, 0xFF2563EB,
-                "edgeofendlessworld", "主开发者", "流体云解析、手表相机与音乐控制兼容",
+                "edgeofendlessworld", "主开发者",
                 "https://github.com/edgeofendlessworld"));
         Miuix.addDivider(c, devCard, 78);
         devCard.addView(developerRow(c, "ui/avatar_yumesemi.png", "YS", 0xFF10B981, 0xFF14B8A6,
-                "@YumeSemi", "项目贡献者", "步数与消耗 24 小时分时柱状图恢复",
+                "@YumeSemi", "项目贡献者",
                 "https://github.com/YumeSemi"));
         root.addView(devCard);
 
@@ -160,7 +160,7 @@ final class AboutPageBuilder {
 
     private static View developerRow(final Context c, String avatarAsset, String initials,
                                      int startColor, int endColor,
-                                     String name, String role, String desc, final String url) {
+                                     String name, String role, final String url) {
         LinearLayout row = new LinearLayout(c);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -187,11 +187,6 @@ final class AboutPageBuilder {
         roleLp.leftMargin = Miuix.dp(c, 8);
         nameLine.addView(roleTv, roleLp);
         info.addView(nameLine);
-
-        TextView descTv = Miuix.label(c, desc, 13f, Miuix.textSub(c), false);
-        descTv.setLineSpacing(Miuix.dp(c, 2), 1f);
-        descTv.setPadding(0, Miuix.dp(c, 3), 0, 0);
-        info.addView(descTv);
         row.addView(info, infoLp);
 
         Miuix.IconView chev = new Miuix.IconView(c, Miuix.ICON_CHEVRON, Miuix.textTertiary(c), 2.0f);
