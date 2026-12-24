@@ -20,6 +20,13 @@ final class TaobaoSeedlingData {
     private static final Pattern CLOCK = Pattern.compile("(?<!\\d)([01]?\\d|2[0-3])[:：]([0-5]\\d)(?!\\d)");
     private static final Pattern COUNTDOWN_ARRIVAL = Pattern.compile(
             "(\\d{1,3})\\s*分钟\\s*(?:后|之后)?\\s*(?:可)?送达");
+    private static final Pattern CLICK_ACTION_NOISE = Pattern.compile(
+            "^(?:请)?(?:点击|轻点|点此)?(?:查看|进入|打开)(?:订单)?(?:详情|进度|物流|状态)?[！!。.]*$");
+
+    private static boolean isClickActionNoise(String value) {
+        final String trimmed = safe(value).trim();
+        return !trimmed.isEmpty() && CLICK_ACTION_NOISE.matcher(trimmed).matches();
+    }
 
     private TaobaoSeedlingData() {
     }
@@ -62,9 +69,9 @@ final class TaobaoSeedlingData {
             fallback = null;
         }
 
-        String title = firstNonEmpty(source.title, source.content, source.subTitle);
+        String title = firstNonNoise(source.title, source.content, source.subTitle);
         if (title.isEmpty() && fallback != null) {
-            title = firstNonEmpty(fallback.title, fallback.content, fallback.subTitle);
+            title = firstNonNoise(fallback.title, fallback.content, fallback.subTitle);
         }
         title = firstNonEmpty(title, source.cancelled ? "订单已取消" : "淘宝闪购");
         String subtitle = details(source, title);
@@ -307,7 +314,7 @@ final class TaobaoSeedlingData {
             ui.put("progressTabContent", new JSONArray(Arrays.asList("接单", "取货", "送达")));
             ui.put("isShowFluidButton", false);
             ui.put("goodsImage", "");
-            ui.put("buttonText", "查看详情");
+            ui.put("buttonText", "");
             ui.put("voiceLabel", "");
 
             final JSONObject options = new JSONObject();
@@ -347,6 +354,18 @@ final class TaobaoSeedlingData {
         return "";
     }
 
+    private static String firstNonNoise(String... values) {
+        if (values == null) {
+            return "";
+        }
+        for (String value : values) {
+            if (value != null && !value.trim().isEmpty() && !isClickActionNoise(value)) {
+                return value;
+            }
+        }
+        return "";
+    }
+
     /** Join distinct raw detail fields in priority order, skipping the title. */
     private static String joinDetails(String exclude, String... values) {
         if (values == null) {
@@ -357,6 +376,9 @@ final class TaobaoSeedlingData {
         for (String raw : values) {
             final String value = safe(raw).trim();
             if (value.isEmpty()) {
+                continue;
+            }
+            if (isClickActionNoise(value)) {
                 continue;
             }
             if (!skip.isEmpty() && (skip.equals(value) || skip.contains(value))) {

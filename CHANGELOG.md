@@ -1,5 +1,9 @@
 # 变更记录
 
+## 2.105.5（250，过滤淘宝闪购手表卡中的「点击查看详情」文案）
+
+- 过滤淘宝闪购焦点通知中的手机端跳转提示语（如「点击查看详情」「查看详情」等），避免出现在手表卡片的标题或副标题中，并将 `buttonText` 置空（保持 `isShowFluidButton=false`）。
+
 ## 2.105.4（249，新增 Omi 自适应应用图标）
 
 - 新增 Android 自适应桌面图标（`res/mipmap-anydpi-v26/ic_launcher{,_round}.xml` + `res/drawable/ic_launcher_{background,foreground}.xml` + `res/mipmap-xxxhdpi/ic_launcher.png` 兜底），采用精修 `Omi` 矢量图标（`#181A22` 主体 + `#5B7CFA` 心电波与 `i` 圆点点缀）。
