@@ -108,6 +108,14 @@ public final class RemoteSettings {
     public static boolean writeFlags(boolean enabled, boolean fluidEnabled,
                                      boolean audioBridgeEnabled, boolean audioPreferPhoneEnabled,
                                      boolean watchCardEnabled, boolean nativeSeedlingEnabled) {
+        return writeFlags(enabled, fluidEnabled, audioBridgeEnabled, audioPreferPhoneEnabled,
+                watchCardEnabled, nativeSeedlingEnabled, null);
+    }
+
+    public static boolean writeFlags(boolean enabled, boolean fluidEnabled,
+                                     boolean audioBridgeEnabled, boolean audioPreferPhoneEnabled,
+                                     boolean watchCardEnabled, boolean nativeSeedlingEnabled,
+                                     String fluidCompatAppsCsv) {
         try {
             XposedService service = awaitService();
             if (service == null) {
@@ -120,14 +128,17 @@ public final class RemoteSettings {
             if (prefs == null) {
                 return false;
             }
-            return prefs.edit()
+            SharedPreferences.Editor editor = prefs.edit()
                     .putBoolean("enabled", enabled)
                     .putBoolean("fluid_enabled", fluidEnabled)
                     .putBoolean("audio_bridge_enabled", audioBridgeEnabled)
                     .putBoolean("audio_prefer_phone_enabled", audioBridgeEnabled && audioPreferPhoneEnabled)
                     .putBoolean("watch_card_enabled", watchCardEnabled)
-                    .putBoolean("native_seedling_enabled", nativeSeedlingEnabled)
-                    .commit();
+                    .putBoolean("native_seedling_enabled", nativeSeedlingEnabled);
+            if (fluidCompatAppsCsv != null) {
+                editor.putString("fluid_compat_apps", fluidCompatAppsCsv);
+            }
+            return editor.commit();
         } catch (Throwable t) {
             return false;
         }

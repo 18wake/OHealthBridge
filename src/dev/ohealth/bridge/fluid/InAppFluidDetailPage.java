@@ -30,7 +30,7 @@ import io.github.libxposed.api.XposedInterface;
  * - 100% 原生 COUIPreferenceFragment 列表按压反馈与 COUISwitchPreference 开关
  * 仅当 Intent 携带 {@link #EXTRA_PKG} 时激活，不影响原生 BreenoAdviceActivity 功能。
  */
-final class InAppFluidDetailPage {
+public final class InAppFluidDetailPage {
 
     private static final String TAG = "OHealthBridge.Fluid";
     private static final String DISABLED_DIR = "ohealth_fluid_disabled";
@@ -60,7 +60,7 @@ final class InAppFluidDetailPage {
         return new File(dir, safe);
     }
 
-    static boolean isAppEnabled(Context ctx, String pkg) {
+    public static boolean isAppEnabled(Context ctx, String pkg) {
         if (ctx == null || pkg == null || pkg.isEmpty()) {
             return true;
         }
@@ -123,103 +123,6 @@ final class InAppFluidDetailPage {
     /** 设置页相关 hook 只需装在主进程（BreenoAdviceActivity/Fragment 所在进程）。 */
     static void installHooks(ClassLoader cl, XposedInterface xp) {
         hookFragmentShowScreen(cl, xp);
-    }
-
-    /**
-     * 手表出口门控必须装在实际发卡进程（com.heytap.health:transport），
-     * 而不是设置页所在的主进程；由 FluidGates.install 对所有进程调用。
-     */
-    static void installWatchSendGate(final ClassLoader cl, final XposedInterface xp) {
-        if (sWatchGateHooked) {
-            return;
-        }
-        if (hookWatchSendGate(cl, xp)) {
-            return;
-        }
-        synchronized (InAppFluidDetailPage.class) {
-            if (sWatchGateHooked || sWatchGateRetryScheduled) {
-                return;
-            }
-            sWatchGateRetryScheduled = true;
-        }
-        try {
-            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    if (!sWatchGateHooked) {
-                        hookWatchSendGate(cl, xp);
-                    }
-                }
-            }, WATCH_GATE_RETRY_MS);
-        } catch (Throwable t) {
-            Xp.log(TAG, "Schedule watch send gate retry failed: " + t.getClass().getSimpleName());
-        }
-    }
-
-    /**
-     * 统一在手表流体云注入出口（ExternalFluidCloudInjector#doInject，由 DexKit 自动定位）门控：
-     * 仅拦截发往手表的流体云卡片，绝不干扰手机系统通知；自动覆盖所有现有及未来新增应用。
-     */
-    private static boolean hookWatchSendGate(ClassLoader cl, XposedInterface xp) {
-        synchronized (InAppFluidDetailPage.class) {
-            if (sWatchGateHooked) {
-                return true;
-            }
-        }
-        try {
-            final Object[] resolved = OHealthCompat.resolveDoInject(cl);
-            if (resolved == null || !(resolved[1] instanceof Method)) {
-                Xp.log(TAG, "SKIP watch send gate: doInject not resolved");
-                return false;
-            }
-            final Method doInject = (Method) resolved[1];
-            synchronized (InAppFluidDetailPage.class) {
-                if (sWatchGateHooked) {
-                    return true;
-                }
-                sWatchGateHooked = true;
-            }
-            xp.hook(doInject).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    boolean blocked = false;
-                    String blockedPkg = null;
-                    try {
-                        final Object arg0 = chain.getArg(0);
-                        if (arg0 instanceof Bundle) {
-                            final Bundle b = (Bundle) arg0;
-                            String pkg = b.getString("sbn_package");
-                            if (pkg == null || pkg.isEmpty()) {
-                                final Bundle fd = b.getBundle("fluid_data");
-                                if (fd != null) {
-                                    pkg = fd.getString("KEY_DATA_SOURCE_PKG");
-                                }
-                            }
-                            final Context ctx = OHealthCompat.appContext();
-                            if (ctx != null && pkg != null && !pkg.isEmpty()
-                                    && !isAppEnabled(ctx, pkg)) {
-                                blocked = true;
-                                blockedPkg = pkg;
-                            }
-                        }
-                    } catch (Throwable t) {
-                        Xp.log(TAG, "[GATE] watch send gate check failed: " + t);
-                    }
-                    if (blocked) {
-                        Xp.log(TAG, "[GATE] doInject blocked disabled app: " + blockedPkg);
-                        return null;
-                    }
-                    return chain.proceed();
-                }
-            });
-            Xp.log(TAG, "hooked gate    : " + doInject.getDeclaringClass().getName()
-                    + "#" + doInject.getName());
-            return true;
-        } catch (Throwable t) {
-            sWatchGateHooked = false;
-            Xp.log(TAG, "SKIP watch send gate: " + t.getClass().getSimpleName());
-            return false;
-        }
     }
 
     private static void hookFragmentShowScreen(final ClassLoader cl, XposedInterface xp) {

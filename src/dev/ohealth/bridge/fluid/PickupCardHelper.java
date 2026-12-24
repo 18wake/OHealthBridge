@@ -42,6 +42,24 @@ final class PickupCardHelper {
     private static final String TAG = "OHealthBridge.Fluid";
     private static final int MIN_SPLIT_WEBP_BYTES = 20000;
 
+    static String md5Hex(byte[] data) {
+        if (data == null || data.length == 0) {
+            return "";
+        }
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
+            byte[] digest = md.digest(data);
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return Integer.toHexString(java.util.Arrays.hashCode(data));
+        }
+    }
+
     private static final String[] PICKUP_LABELS = {
             "取餐码", "取单码", "取件码", "提货码", "自提码",
             "取货码", "取票码", "凭证码", "核销码", "取餐", "取件"

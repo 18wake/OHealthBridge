@@ -31,7 +31,54 @@ public final class UmsBusinessTest {
         check("nav-".equals(NAV.instancePrefix()));
         check("navigation".equals(NAV.domain()));
         check("pantanal.intent.prompt.NAVIGATION_PROMPT_V6".equals(NAV.action()));
-        check(SeedlingBusinesses.all().size() == 6);
+        check(SeedlingBusinesses.all().size() == 16);
+        check(SeedlingBusinesses.forService("536878999") == CompatFluidBusiness.INSTANCE);
+        check(CompatFluidBusiness.INSTANCE.instanceCount() == 4);
+        check(!CompatFluidBusiness.INSTANCE.upk("pages/index").lite);
+        UmsBusiness.Frame compatLive = CompatFluidBusiness.INSTANCE.accept(
+                "{\"options\":{\"pageId\":\"pages/index\",\"dataSourcePkgName\":\"com.heytap.health:pickup\"},"
+                + "\"ui_data\":{\"primaryInfo\":\"取餐码 A01\",\"secondaryInfo\":\"瑞幸咖啡\",\"ended\":false}}");
+        check(!compatLive.terminal && compatLive.ttlMs == 1800000L);
+        UmsBusiness.Frame compatEnd = CompatFluidBusiness.INSTANCE.accept(
+                "{\"options\":{\"pageId\":\"pages/index\",\"dataSourcePkgName\":\"com.heytap.health:pickup\"},"
+                + "\"ui_data\":{\"primaryInfo\":\"已取餐\",\"secondaryInfo\":\"瑞幸咖啡\",\"ended\":true}}");
+        check(compatEnd.terminal && compatEnd.ttlMs == 3000L);
+        checkLite(LiteSeedlingBusiness.MEITUAN, "536878029", "takeout",
+                "pantanal.intent.takeout.MEITUAN_ORDER_PROGRESS",
+                "pages/index2", 10026015L, "536878029_meituan_takeout.upk",
+                "com.sankuai.meituan", "cardStatus");
+        checkLite(LiteSeedlingBusiness.ELEME, "536878973", "takeout",
+                "pantanal.intent.takeout.ELEME_ORDER_PROGRESS",
+                "pages/index", 1001018L, "536878973_eleme_takeout.upk",
+                "me.ele", "fluidTitle");
+        checkLite(LiteSeedlingBusiness.JD_TAKEOUT, "536878631", "takeout",
+                "pantanal.intent.takeout.JD_ORDER_PROGRESS",
+                "pages/index", 1005015L, "536878631_jd_takeout.upk",
+                "com.jingdong.app.mall", "cardStatus");
+        checkLite(LiteSeedlingBusiness.PUPU, "536878835", "takeout",
+                "pantanal.intent.takeout.PUPU_ORDER_PROGRESS",
+                "pages/index", 1007015L, "536878835_pupu_fresh.upk",
+                "com.pupumall.customer", "bigCardTitle");
+        checkLite(LiteSeedlingBusiness.DIDI, "536879187", "taxi",
+                "pantanal.intent.taxi.DIDI_ORDER_PROGRESS",
+                "pages/index", 1000005L, "536879187_didi_ride.upk",
+                "com.sdu.didi.psnger", "fluidTitle");
+        checkLite(LiteSeedlingBusiness.AMAP_TAXI, "536879321", "taxi",
+                "pantanal.intent.taxi.AMAP_ORDER_PROGRESS",
+                "pages/index", 1000002L, "536879321_amap_taxi.upk",
+                "com.autonavi.minimap", "fluid_pnael_title");
+        checkLite(LiteSeedlingBusiness.HELLOBIKE, "536878855", "bike",
+                "pantanal.intent.bike.HELLOBIKE_RIDE",
+                "pages/index", 1001018L, "536878855_hellobike.upk",
+                "com.jingyao.easybike", "title");
+        checkLite(LiteSeedlingBusiness.TAOPIAOPAO, "536878360", "movie",
+                "pantanal.intent.movie.TAOPIAOPAO_TICKET",
+                "pages/index", 1004015L, "536878360_taopiaopiao_movie.upk",
+                "com.taobao.movie.android", "movieName");
+        checkLite(LiteSeedlingBusiness.DAMAI, "536878300", "ticket",
+                "pantanal.intent.ticket.DAMAI_EVENT",
+                "pages/index", 1000023L, "536878300_damai.upk",
+                "cn.damai", "name");
         check(SeedlingBusinesses.forService(SID) == NAV);
         check(SeedlingBusinesses.forService("536879239") == BaiduBusiness.INSTANCE);
         check(SeedlingBusinesses.forCard("536879239", 0) == BaiduBusiness.INSTANCE);
@@ -90,6 +137,37 @@ public final class UmsBusinessTest {
         check(SeedlingBusinesses.forCard("", 7) == null);
         check(SeedlingBusinesses.forCard("other", 536879184) == null);
         check(SeedlingBusinesses.forCard(" ", 536879184) == null);
+    }
+
+    private static void checkLite(UmsBusiness biz, String sid, String domain, String action,
+                                  String defaultPage, long version, String file,
+                                  String pkg, String titleKey) {
+        check(SeedlingBusinesses.forService(sid) == biz);
+        check(SeedlingBusinesses.forCard("", Integer.parseInt(sid)) == biz);
+        check(SeedlingBusinesses.slot(sid, 0).business == biz);
+        check(domain.equals(biz.domain()));
+        check(action.equals(biz.action()));
+        check(defaultPage.equals(biz.defaultVariant()));
+        UmsBusiness.Upk upk = biz.upk(defaultPage);
+        check(upk.lite && upk.version == version && file.equals(upk.file));
+        String liveJson = "{\"options\":{\"pageId\":\"" + defaultPage
+                + "\",\"dataSourcePkgName\":\"" + pkg + "\"},"
+                + "\"ui_data\":{\"" + titleKey + "\":\"测试\",\"ended\":false}}";
+        UmsBusiness.Frame live = biz.accept(liveJson);
+        check(!live.terminal && live.ttlMs == 1800000L && defaultPage.equals(live.variant));
+        String endedJson = "{\"options\":{\"pageId\":\"" + defaultPage
+                + "\",\"dataSourcePkgName\":\"" + pkg + "\"},"
+                + "\"ui_data\":{\"" + titleKey + "\":\"已取消\",\"ended\":true}}";
+        UmsBusiness.Frame ended = biz.accept(endedJson);
+        check(ended.terminal && ended.ttlMs == 3000L);
+        try {
+            biz.accept("{\"options\":{\"pageId\":\"" + defaultPage
+                    + "\",\"dataSourcePkgName\":\"com.invalid.pkg\"},"
+                    + "\"ui_data\":{\"" + titleKey + "\":\"测试\",\"ended\":false}}");
+            throw new AssertionError("expected invalid pkg rejection for " + sid);
+        } catch (IllegalArgumentException expected) {
+            checks++;
+        }
     }
 
     private static JSONObject frame(int mode) throws Exception {

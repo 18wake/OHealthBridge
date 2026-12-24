@@ -1,14 +1,17 @@
 package dev.ohealth.bridge.fluid;
 
 import android.os.Bundle;
+import android.os.Parcelable;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -45,8 +48,6 @@ public final class TravelSeedlingChannel {
     private static final Map<String, Integer> sActivePkgs = new ConcurrentHashMap<>();
     private static final Map<String, Boolean> sRegisteredKeys = new ConcurrentHashMap<>();
     private static final Map<String, Boolean> sUnmatchedPkgsLogged = new ConcurrentHashMap<>();
-    private static final String[] sLastDeliveredFp = new String[]{"", ""};
-    private static final long[] sLastDeliveredAt = new long[]{0L, 0L};
     private static volatile ClassLoader sAppCl;
     private static final ThreadLocal<Boolean> IN_TREE_HOOK = new ThreadLocal<>();
     private static final WeakHashMap<Object, Boolean> PATCHED_TREES = new WeakHashMap<>();
@@ -57,10 +58,6 @@ public final class TravelSeedlingChannel {
     private static volatile String sLastPublishLogKey = "";
 
     private TravelSeedlingChannel() {
-    }
-
-    private static int watchCardId(int slot) {
-        return slot == 1 ? 0x53687275 : 0x53687707;
     }
 
     public static synchronized void install(ClassLoader cl, XposedInterface xp) {
@@ -151,12 +148,10 @@ public final class TravelSeedlingChannel {
                     final Object arg1 = chain.getArg(1);
                     if (arg1 instanceof Bundle) {
                         final Bundle b = (Bundle) arg1;
-                        if (!b.containsKey(FluidCardPayload.NOTIFY_LEVEL_KEY)) {
-                            final TravelSeedlingData.IndicatorOverride ov =
-                                    resolveOverrideForBundle(chain.getArg(0), b);
-                            if (ov != null) {
-                                applyWatchBundle(b, ov, "converter");
-                            }
+                        final TravelSeedlingData.IndicatorOverride ov =
+                                resolveOverrideForBundle(chain.getArg(0), b);
+                        if (ov != null) {
+                            applyWatchBundle(b, ov, "converter");
                         }
                     }
                     return chain.proceed();
@@ -253,24 +248,10 @@ public final class TravelSeedlingChannel {
         TravelSeedlingData.IndicatorOverride old = sOverrides[slot];
         sOverrides[slot] = null;
         sPendingVibrate[slot].set(false);
-        sLastDeliveredFp[slot] = "";
-        sLastDeliveredAt[slot] = 0L;
         if (old != null && !old.dataSourcePkg.isEmpty()) {
             Integer mapped = sActivePkgs.get(old.dataSourcePkg);
             if (mapped != null && mapped == slot) {
                 sActivePkgs.remove(old.dataSourcePkg);
-            }
-            try {
-                Object[] remover = OHealthCompat.resolveDoRemove(sAppCl);
-                if (remover != null && remover[1] instanceof Method) {
-                    Bundle payload = new Bundle();
-                    payload.putString("sbn_package", old.dataSourcePkg);
-                    payload.putInt("sbn_id", watchCardId(slot));
-                    ((Method) remover[1]).invoke(remover[0], payload);
-                    NativeSeedlingClient.forgetActiveWatchCard(old.dataSourcePkg, watchCardId(slot));
-                }
-            } catch (Throwable t) {
-                Xp.log(TAG, "travel watch card remove failed " + t.getClass().getSimpleName());
             }
         }
         String sid = TravelSeedlingData.serviceIdForSlot(slot);
@@ -309,11 +290,13 @@ public final class TravelSeedlingChannel {
     private static void applyWatchBundle(Bundle data, TravelSeedlingData.IndicatorOverride ov,
                                          String source) {
         if (data == null || ov == null) return;
-        int level = sPendingVibrate[ov.slot].getAndSet(false) ? 1 : 0;
         data.putString("KEY_TYPES", "custom:travel");
-        data.putInt("KEY_NOTIFY_LEVEL", level);
-        data.putInt(FluidCardPayload.NOTIFY_LEVEL_KEY, level);
         data.putBoolean("KEY_NOTIFY_FORCE_SHOW", true);
+        int level = -1;
+        if ("transport".equals(source)) {
+            level = sPendingVibrate[ov.slot].getAndSet(false) ? 1 : 0;
+            data.putInt("KEY_NOTIFY_LEVEL", level);
+        }
         try {
             if (!ov.indicatorText.isEmpty()) {
                 data.putString("B", ov.indicatorText);
@@ -334,6 +317,7 @@ public final class TravelSeedlingChannel {
             data.putInt("F1_COLOR", ov.bgColorStart);
             data.putInt("F1_COLOR_START", ov.bgColorStart);
             data.putInt("F1_COLOR_END", ov.bgColorEnd);
+            populateTravelTexts(data, ov);
         } catch (Throwable t) {
             Xp.log(TAG, "travel bundle override skipped " + t.getClass().getSimpleName());
         }
@@ -345,6 +329,71 @@ public final class TravelSeedlingChannel {
                     + " types=" + data.getString("KEY_TYPES", "")
                     + " notify=" + level
                     + " keys=" + data.keySet());
+        }
+    }
+
+    /**
+     * 100% 纯 MiUMS 管线补齐 {@code custom:travel} 所需的自定义 {@code KEY_TEXTS} 槽位，
+     * 不再经由旧通道 {@code doInject} 额外派发手表卡片。
+     */
+    private static void populateTravelTexts(Bundle data, TravelSeedlingData.IndicatorOverride ov) {
+        try {
+            ArrayList<Parcelable> texts = data.getParcelableArrayList("KEY_TEXTS");
+            if (texts == null || texts.isEmpty()) return;
+            Set<String> existingLevels = new HashSet<String>();
+            Class<?> textInfoClass = null;
+            for (Object item : texts) {
+                if (item == null) continue;
+                if (textInfoClass == null) {
+                    textInfoClass = item.getClass();
+                }
+                Object lvl = item.getClass().getMethod("getLevel").invoke(item);
+                if (lvl != null) {
+                    existingLevels.add(String.valueOf(lvl));
+                }
+            }
+            if (textInfoClass == null) return;
+            Constructor<?> ctor = textInfoClass.getConstructor(
+                    String.class, String.class, int.class, long.class,
+                    boolean.class, int.class, int.class, ArrayList.class);
+            String sub1Text = ov.sub2.isEmpty() ? ov.sub1 : (ov.sub1 + " ");
+            appendMissingTravelText(texts, existingLevels, ctor, "title", ov.statusTitle,
+                    ov.statusColor != 0 ? ov.statusColor : 0xFF4DA3FF);
+            appendMissingTravelText(texts, existingLevels, ctor, "number", ov.number, 0xCCFFFFFF);
+            appendMissingTravelText(texts, existingLevels, ctor, "date", ov.date, 0xCCFFFFFF);
+            appendMissingTravelText(texts, existingLevels, ctor, "departureStation", ov.depStation, 0xFFFFFFFF);
+            appendMissingTravelText(texts, existingLevels, ctor, "arrivalStation", ov.arrStation, 0xFFFFFFFF);
+            appendMissingTravelText(texts, existingLevels, ctor, "departureTime", ov.depTime, 0xFFFFFFFF);
+            appendMissingTravelText(texts, existingLevels, ctor, "arrivalTime", ov.arrTime, 0xCCFFFFFF);
+            appendMissingTravelText(texts, existingLevels, ctor, "subTitle1", sub1Text,
+                    ov.sub1Color != 0 ? ov.sub1Color : 0xCCFFFFFF);
+            appendMissingTravelText(texts, existingLevels, ctor, "subTitle2", ov.sub2,
+                    ov.sub2Color != 0 ? ov.sub2Color : 0xFF66C7FF);
+            appendMissingTravelText(texts, existingLevels, ctor, "compatLeftText", ov.indicatorText, 0xFFFFFFFF);
+            appendMissingTravelText(texts, existingLevels, ctor, "compatRightText", ov.indicatorRightText,
+                    ov.indicatorRightColor != 0 ? ov.indicatorRightColor : 0xFFFFD166);
+            appendMissingTravelText(texts, existingLevels, ctor, "B1", ov.headline, 0xFFFFFFFF);
+            appendMissingTravelText(texts, existingLevels, ctor, "C1", ov.sub1,
+                    ov.sub1Color != 0 ? ov.sub1Color : 0xCCFFFFFF);
+            appendMissingTravelText(texts, existingLevels, ctor, "C2", ov.sub2,
+                    ov.sub2Color != 0 ? ov.sub2Color : 0xFF66C7FF);
+        } catch (Throwable t) {
+            Xp.log(TAG, "travel KEY_TEXTS populate skipped " + t.getClass().getSimpleName());
+        }
+    }
+
+    private static void appendMissingTravelText(ArrayList<Parcelable> texts,
+                                                Set<String> existingLevels,
+                                                Constructor<?> ctor,
+                                                String level, String value, int color)
+            throws Exception {
+        if (value == null || value.isEmpty() || existingLevels.contains(level)) {
+            return;
+        }
+        Object item = ctor.newInstance(value, level, color, 0L, false, 0, 0, new ArrayList<Object>());
+        if (item instanceof Parcelable) {
+            texts.add((Parcelable) item);
+            existingLevels.add(level);
         }
     }
 
@@ -545,42 +594,8 @@ public final class TravelSeedlingChannel {
                         + " b=" + ov.indicatorText
                         + " b0=" + ov.indicatorRightText);
             }
-            dispatchWatchCard(seedlingUiData.getClass().getClassLoader(), ov);
         } catch (Throwable t) {
             Xp.log(TAG, "travel tree attach failed " + t.getClass().getSimpleName());
-        }
-    }
-
-    private static void dispatchWatchCard(ClassLoader cl, TravelSeedlingData.IndicatorOverride ov) {
-        if (ov == null || ov.spec == null || ov.slot < 0 || ov.slot >= SLOT_COUNT) return;
-        long now = System.currentTimeMillis();
-        synchronized (TravelSeedlingChannel.class) {
-            if (ov.fingerprint.equals(sLastDeliveredFp[ov.slot])
-                    && now - sLastDeliveredAt[ov.slot] < 2000L) {
-                return;
-            }
-            try {
-                ClassLoader targetCl = cl != null ? cl : sAppCl;
-                Object[] injector = OHealthCompat.resolveDoInject(targetCl);
-                if (injector == null || !(injector[1] instanceof Method)) {
-                    Xp.log(TAG, "travel watch card injector unavailable");
-                    return;
-                }
-                int level = sPendingVibrate[ov.slot].getAndSet(false) ? 1 : 0;
-                Bundle payload = FluidCardPayload.build(
-                        ov.dataSourcePkg, ov.rawTitle, ov.rawBody, ov.spec,
-                        watchCardId(ov.slot), level);
-                ((Method) injector[1]).invoke(injector[0], payload);
-                NativeSeedlingClient.recordActiveWatchCard(ov.dataSourcePkg, watchCardId(ov.slot));
-                sLastDeliveredFp[ov.slot] = ov.fingerprint;
-                sLastDeliveredAt[ov.slot] = now;
-                Xp.log(TAG, "travel watch card dispatched sid=" + ov.serviceId
-                        + " pkg=" + ov.dataSourcePkg
-                        + " title=" + ov.statusTitle
-                        + " notify=" + level);
-            } catch (Throwable t) {
-                Xp.log(TAG, "travel watch card dispatch failed " + t.getClass().getSimpleName());
-            }
         }
     }
 

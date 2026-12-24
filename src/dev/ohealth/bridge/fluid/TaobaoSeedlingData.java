@@ -23,7 +23,7 @@ final class TaobaoSeedlingData {
     private static final Pattern CLICK_ACTION_NOISE = Pattern.compile(
             "^(?:请)?(?:点击|轻点|点此)?(?:查看|进入|打开)(?:订单)?(?:详情|进度|物流|状态)?[！!。.]*$");
 
-    private static boolean isClickActionNoise(String value) {
+    static boolean isClickActionNoise(String value) {
         final String trimmed = safe(value).trim();
         return !trimmed.isEmpty() && CLICK_ACTION_NOISE.matcher(trimmed).matches();
     }
@@ -120,7 +120,7 @@ final class TaobaoSeedlingData {
                 || (publicFocus != null && publicFocus.isFoodDelivery());
     }
 
-    private static String allText(FocusData focus) {
+    static String allText(FocusData focus) {
         return safe(focus.title) + "|" + safe(focus.subTitle) + "|"
                 + safe(focus.content) + "|" + safe(focus.subContent) + "|"
                 + safe(focus.desc1) + "|" + safe(focus.highlightTitle) + "|"
@@ -165,7 +165,7 @@ final class TaobaoSeedlingData {
      * Wording that still belongs to a live after-sales / cancellation request.
      * Even a delivery progress value of 100 must not end these states.
      */
-    private static boolean isProtectedLiveText(String text) {
+    static boolean isProtectedLiveText(String text) {
         final String value = safe(text);
         return value.contains("部分退款") || value.contains("取消申请")
                 || value.contains("退款申请") || value.contains("申请退款");
@@ -183,7 +183,7 @@ final class TaobaoSeedlingData {
         return !isProtectedLiveText(value) && isRefundTerminalText(value);
     }
 
-    private static boolean isDeliveredText(String text) {
+    static boolean isDeliveredText(String text) {
         final String value = safe(text);
         final boolean conditionalCompletion = value.contains("完成后可")
                 || value.contains("完成后才能");
@@ -194,20 +194,20 @@ final class TaobaoSeedlingData {
                 || value.contains("配送完成")));
     }
 
-    private static boolean isCancelTerminalText(String text) {
+    static boolean isCancelTerminalText(String text) {
         final String value = safe(text);
         return value.contains("已结束")
                 || value.contains("订单已取消")
                 || value.contains("取消成功") || value.contains("已关闭");
     }
 
-    private static boolean isRefundTerminalText(String text) {
+    static boolean isRefundTerminalText(String text) {
         final String value = safe(text);
         return value.contains("已全额退款") || value.contains("全额退款成功")
                 || value.contains("订单退款成功") || value.contains("退款已完成");
     }
 
-    private static int clampProgress(int progress) {
+    static int clampProgress(int progress) {
         if (progress < 0) {
             return -1;
         }
@@ -227,7 +227,7 @@ final class TaobaoSeedlingData {
     }
 
     /** 小岛右侧允许纯时钟，正文只接受明确标为送达的时间。 */
-    private static Eta arrivalTime(FocusData focus) {
+    static Eta arrivalTime(FocusData focus) {
         String[] fields = {focus.islandRightText, focus.islandText, focus.title,
                 focus.subTitle, focus.content, focus.subContent, focus.desc1, focus.highlightContent};
         for (int i = 0; i < fields.length; i++) {
@@ -342,7 +342,7 @@ final class TaobaoSeedlingData {
         }
     }
 
-    private static String firstNonEmpty(String... values) {
+    static String firstNonEmpty(String... values) {
         if (values == null) {
             return "";
         }
@@ -354,7 +354,7 @@ final class TaobaoSeedlingData {
         return "";
     }
 
-    private static String firstNonNoise(String... values) {
+    static String firstNonNoise(String... values) {
         if (values == null) {
             return "";
         }
@@ -367,7 +367,7 @@ final class TaobaoSeedlingData {
     }
 
     /** Join distinct raw detail fields in priority order, skipping the title. */
-    private static String joinDetails(String exclude, String... values) {
+    static String joinDetails(String exclude, String... values) {
         if (values == null) {
             return "";
         }
@@ -401,11 +401,11 @@ final class TaobaoSeedlingData {
         return out.toString();
     }
 
-    private static String safe(String value) {
+    static String safe(String value) {
         return value == null ? "" : value;
     }
 
-    private static final class Eta {
+    static final class Eta {
         final String shortText;
         final String fullText;
         static final Eta EMPTY = new Eta("", "");

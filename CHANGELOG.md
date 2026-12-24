@@ -1,5 +1,19 @@
 # 变更记录
 
+## 2.106.0（251，9 款官方 WATCH Lite UPK 升级、兼容卡片统一接入 MiUMS、流体云二级设置页）
+
+- **9 款应用升级为官方已签名 OPPO WATCH Lite UPK**（保留原始 `META-INF/*.RSA` 签名字节不变）：美团 / 美团外卖（`536878029`，`pages/index2`）、饿了么（`536878973`）、京东外卖（`536878631`）、朴朴生鲜（`536878835`，5 节点 4 步进度）、滴滴出行（`536879187`）、高德打车（`536879321`，13 色官方车型图）、哈啰单车（`536878855`）、淘票票（`536878360`）、大麦（`536878300`）。
+- **兼容卡片统一接入 MiUMS**：
+  - 10 款双模式应用（上述 9 款 + 淘宝闪购 `536878642`）在切换为「兼容卡」后不再走旧 `doInject`，改由 `MiumsCompatBridge` 在 `SeedlingUIData` 节点树内渲染并统一走 MiUMS 生命周期。
+  - 新增 4 槽位 `CompatFluidBusiness`（`536878999`）与 `CompatFluidChannel`，在原生引擎开启时承接其余通用焦点通知。
+- **新增 Miuix「多应用流体云」二级设置页**：仅展示本地已安装且接入 MiUMS 的流体云应用（未安装自动隐藏），左侧显示系统真实应用图标；点击应用进入第 3 级对比详情页，原生绘制「官方原生卡 | 兼容卡片」手表预览并支持点击切换，自动保存并通过 `RemoteSettings` / `ohealth_bridge_cfg.xml` 跨进程同步。
+- **修复 4 处 MiUMS 生命周期与传输问题**：补充转换器 `center:text-highlight`/`multi-texts`/`progress` 与 `custom:travel` 放行；高德导航与打车按 `KEY_SERVICE_ID` 严格隔离；高德打车广播帧免绑定 `notificationKey` 防 10 分钟保活误撤；`OfficialLiteSeedlingChannel.remove` 未命中时触发兜底对账。
+- **12306 / 航班（`TravelSeedlingChannel`）与取餐码图片刷新改为 100% 纯 MiUMS**：在 `onWatchOutput` / `convertFluidNew` 直接补齐 `custom:travel` 的 `KEY_TEXTS` 槽位，移除 `dispatchWatchCard` 中的 `resolveDoInject` 与 `resolveDoRemove` 依赖；`FocusFluidCards.schedulePickupImageRefresh` 在 `seedlingKind == 3` 时改为经 `CompatFluidChannel.tryPublish` 刷新。
+- **彻底移除旧 `doInject` 兼容通道**：删除 `FluidCardPayload.java` 及 `OHealthCompat.resolveDoInject`，全量流体云卡片仅保留 MiUMS 单一通道；合并单一「多应用流体云」开关。
+- **Root 后台保活与常驻绑定**：新增 `VirtualUmsKeepAliveService`（Doze 白名单、AppOps 后台/自启动免限制、`:transport` `BIND_IMPORTANT` 常驻绑定）与 `VirtualUmsBootReceiver`（开机与升级后自动拉起），`VirtualUmsProvider` 默认启用。
+- **首页右上角一键 Root 重启作用域**：在首页顶部栏右上角新增 `Miuix.ICON_RESTART` 按钮，获取 Root 权限后一键重启所有已安装作用域应用（严格跳过 `system`、`android` 与模块自身），并在重启后自动拉起 OPPO 健康与保活服务。
+- **新增权限引导开始页（`WelcomePageBuilder`）与独立 `:ums` 精简常驻进程**：首次启动展示柔光极光品牌舞台（动态矢量 `OmiLogoView`）、实时权限就绪进度与 4 项检测/一键获取（Root、电池优化白名单、HyperOS 自启动、OPPO 健康勿扰访问），首页顶部提供「权限检测」入口随时复查；`VirtualUmsProvider` 与 `VirtualUmsKeepAliveService` 隔离运行于 `:ums` 进程（`BridgeApp` 短路跳过初始化），消除权限日志刷屏与空闲 CPU 占用。
+
 ## 2.105.5（250，过滤淘宝闪购手表卡中的「点击查看详情」文案）
 
 - 过滤淘宝闪购焦点通知中的手机端跳转提示语（如「点击查看详情」「查看详情」等），避免出现在手表卡片的标题或副标题中，并将 `buttonText` 置空（保持 `isShowFluidButton=false`）。

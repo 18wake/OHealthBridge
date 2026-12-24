@@ -47,6 +47,8 @@ public final class Miuix {
     public static final int ICON_CHEVRON = 15;
     public static final int ICON_CHECK = 16;
     public static final int ICON_WECHAT = 17;
+    public static final int ICON_RESTART = 18;
+    public static final int ICON_SHIELD = 19;
 
     /* ---------------- 主题 Token ---------------- */
 
@@ -882,6 +884,29 @@ public final class Miuix {
                     p.setStyle(Paint.Style.FILL);
                     canvas.drawOval(new RectF(2.5f, 5f, 15.5f, 15.5f), p);
                     canvas.drawOval(new RectF(9.5f, 10f, 21.5f, 19f), p);
+                    break;
+                case ICON_RESTART:
+                    rect.set(4.5f, 4.5f, 19.5f, 19.5f);
+                    canvas.drawArc(rect, 20f, 295f, false, p);
+                    path.moveTo(17.6f, 3.3f);
+                    path.lineTo(17.6f, 7.0f);
+                    path.lineTo(13.9f, 7.0f);
+                    canvas.drawPath(path, p);
+                    break;
+                case ICON_SHIELD:
+                    path.moveTo(12f, 2.8f);
+                    path.lineTo(19.2f, 5.8f);
+                    path.lineTo(19.2f, 11.6f);
+                    path.cubicTo(19.2f, 16.4f, 16.0f, 19.8f, 12f, 21.4f);
+                    path.cubicTo(8.0f, 19.8f, 4.8f, 16.4f, 4.8f, 11.6f);
+                    path.lineTo(4.8f, 5.8f);
+                    path.close();
+                    canvas.drawPath(path, p);
+                    path.reset();
+                    path.moveTo(8.7f, 12.1f);
+                    path.lineTo(11.1f, 14.5f);
+                    path.lineTo(15.6f, 9.7f);
+                    canvas.drawPath(path, p);
                     break;
                 default:
                     break;

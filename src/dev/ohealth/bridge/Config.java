@@ -30,6 +30,8 @@ public class Config {
     public static final String AMAP_FLUID_KEY = "amap_compat_card_sync";
     public static final String FOCUS_FLUID_KEY = "focus_fluid_sync";
     public static final String FLUID_SYNC_KEY = "fluid_sync";
+    /** 按应用切换到 MiUMS 兼容卡片（逗号分隔的 appId 或 serviceId，空字符串表示全部使用官方原生卡）。 */
+    public static final String FLUID_COMPAT_APPS_KEY = "fluid_compat_apps";
     /** 实验：由 OHealthBridge 在健康进程内模拟 UMS 环境，运行原生 Seedling 引擎。 */
     public static final String NATIVE_SEEDLING_KEY = "native_seedling";
     public static final String CAMERA_KEY = "camera_sync";
@@ -48,6 +50,7 @@ public class Config {
     public final boolean dndSync;
     public final boolean alarmSync;
     public final boolean fluidSync;
+    public final java.util.Set<String> fluidCompatApps;
     public final boolean nativeSeedling;
     public final boolean cameraSync;
     public final boolean batteryReminder;
@@ -83,11 +86,15 @@ public class Config {
                    boolean batteryReminder, boolean musicControl, String batteryGeneration,
                    boolean audioBridge, boolean audioPreferPhone, boolean watchCard,
                    boolean watchLowBattery, int watchLowBatteryThreshold,
-                   boolean hourlyCharts, boolean autoSnoreOnSleep) {
+                   boolean hourlyCharts, boolean autoSnoreOnSleep,
+                   java.util.Set<String> fluidCompatApps) {
         this.enabled = enabled;
         this.dndSync = dnd;
         this.alarmSync = alarm;
         this.fluidSync = fluidSync;
+        this.fluidCompatApps = fluidCompatApps == null
+                ? java.util.Collections.<String>emptySet()
+                : java.util.Collections.unmodifiableSet(new java.util.LinkedHashSet<String>(fluidCompatApps));
         this.nativeSeedling = nativeSeedling;
         this.cameraSync = cameraSync;
         this.batteryReminder = batteryReminder;
@@ -194,6 +201,7 @@ public class Config {
         boolean hourlyCharts = false;
         boolean autoSnoreOnSleep = false;
         String batteryGeneration = "0";
+        String fluidCompatAppsCsv = "";
         String mode = "auto", pkgs = DEFAULT_CLOCK_PKGS;
 
         // 目标 App 私有 prefs 文件(UI root 写入并 chown; hook 侧同 uid 直读)
@@ -212,6 +220,7 @@ public class Config {
                 dnd = parseBool(xml, "dnd_sync", dnd);
                 alarm = parseBool(xml, "alarm_sync", alarm);
                 fluidSync = readFluidSync(xml, fluidSync);
+                fluidCompatAppsCsv = parseString(xml, FLUID_COMPAT_APPS_KEY, "");
                 nativeSeedling = parseBool(xml, NATIVE_SEEDLING_KEY, false);
                 cameraSync = parseBool(xml, CAMERA_KEY, true);
                 batteryReminder = parseBool(xml, BATTERY_KEY, true);
@@ -236,9 +245,38 @@ public class Config {
         }
 
         return new Config(enabled, dnd, alarm, anyPkg, root, strict, dndAllProc,
-                mode, parsePkgs(pkgs), fluidSync, nativeSeedling, cameraSync,
+                mode, parsePkgs(pkgs), fluidSync, fluidSync, cameraSync,
                 batteryReminder, musicControl, batteryGeneration, audioBridge, audioPreferPhone, watchCard,
-                watchLowBattery, watchLowBatteryThreshold, hourlyCharts, autoSnoreOnSleep);
+                watchLowBattery, watchLowBatteryThreshold, hourlyCharts, autoSnoreOnSleep,
+                parseCsvSet(fluidCompatAppsCsv));
+    }
+
+    public static java.util.Set<String> parseCsvSet(String csv) {
+        java.util.Set<String> out = new java.util.LinkedHashSet<String>();
+        if (csv != null) {
+            for (String s : csv.split(",")) {
+                String trimmed = s.trim();
+                if (!trimmed.isEmpty()) {
+                    out.add(trimmed);
+                }
+            }
+        }
+        return out;
+    }
+
+    public static String joinCsvSet(java.util.Collection<String> items) {
+        if (items == null || items.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String item : items) {
+            if (item == null) continue;
+            String trimmed = item.trim();
+            if (trimmed.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(',');
+            sb.append(trimmed);
+        }
+        return sb.toString();
     }
 
     static boolean readFluidSync(String xml, boolean amapDefault) {

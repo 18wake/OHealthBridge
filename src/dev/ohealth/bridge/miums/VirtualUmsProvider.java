@@ -55,6 +55,7 @@ public final class VirtualUmsProvider extends ContentProvider {
     private static final String AUTHORITY_STATS = "com.oplus.pantanal.ums.statictis";
 
     private static final String UPK_OVERRIDE_PREFS = "virtual_ums_upk_override";
+    private static final String DISABLED_MARKER = "ums_disabled";
     private static final long SUBSCRIPTION_LEASE_MS = UmsSubscriptionLedger.DEFAULT_LEASE_MS;
 
     /** 来自交接包中真实 UMS 决策 Cursor 的完整列集合。 */
@@ -173,6 +174,14 @@ public final class VirtualUmsProvider extends ContentProvider {
             return;
         }
         try {
+            File marker = new File(context.getFilesDir(), DISABLED_MARKER);
+            if (enabled) {
+                if (marker.exists()) marker.delete();
+            } else {
+                File dir = marker.getParentFile();
+                if (dir != null && !dir.exists()) dir.mkdirs();
+                marker.createNewFile();
+            }
             ComponentName component = new ComponentName(context, VirtualUmsProvider.class);
             int state = enabled ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
                     : PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
@@ -194,8 +203,13 @@ public final class VirtualUmsProvider extends ContentProvider {
         if (context == null) {
             return false;
         }
-        SharedPreferences prefs = context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE);
-        return prefs.getBoolean("enabled", true) && prefs.getBoolean(NATIVE_KEY, false);
+        try {
+            if (new File(context.getFilesDir(), DISABLED_MARKER).exists()) {
+                return false;
+            }
+        } catch (Throwable ignored) {
+        }
+        return true;
     }
 
     private boolean isDecisionAuthority(Uri uri) {

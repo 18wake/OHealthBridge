@@ -65,6 +65,47 @@ public final class NativeSeedlingClient {
     private static final AtomicLong NONCE = new AtomicLong();
     private static final Object SESSION_LOCK = new Object();
     private static volatile String sSessionId;
+    private static volatile android.content.ContentProviderClient sKeepAliveProviderClient;
+    private static volatile boolean sKeepAliveBound;
+    private static volatile long sBindCooldownUntil;
+    private static volatile int sBindFailCount;
+    private static volatile long sProviderCooldownUntil;
+    private static volatile int sReconnectAttempt;
+    private static final java.util.concurrent.atomic.AtomicBoolean sKeepAliveReconnectQueued =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final long[] BIND_BACKOFF_MS = {60_000L, 300_000L, 1_800_000L};
+    private static final long[] RECONNECT_BACKOFF_MS = {5_000L, 30_000L, 120_000L};
+    private static final long PROVIDER_BACKOFF_MS = 30_000L;
+    private static final android.content.ServiceConnection KEEP_ALIVE_CONN =
+            new android.content.ServiceConnection() {
+                @Override
+                public void onServiceConnected(android.content.ComponentName name, android.os.IBinder service) {
+                    sKeepAliveBound = true;
+                    sBindFailCount = 0;
+                    sBindCooldownUntil = 0L;
+                    sReconnectAttempt = 0;
+                    log("provider keep-alive service connected");
+                }
+
+                @Override
+                public void onServiceDisconnected(android.content.ComponentName name) {
+                    sKeepAliveBound = false;
+                    sKeepAliveProviderClient = null;
+                    scheduleKeepAliveReconnect();
+                }
+
+                @Override
+                public void onBindingDied(android.content.ComponentName name) {
+                    sKeepAliveBound = false;
+                    sKeepAliveProviderClient = null;
+                    scheduleKeepAliveReconnect();
+                }
+
+                @Override
+                public void onNullBinding(android.content.ComponentName name) {
+                    sKeepAliveBound = false;
+                }
+            };
 
     private static final ScheduledExecutorService WORKER = Executors.newSingleThreadScheduledExecutor(
             new java.util.concurrent.ThreadFactory() {
@@ -424,9 +465,11 @@ public final class NativeSeedlingClient {
         log("channel hook=" + channelHook);
         WORKER.scheduleWithFixedDelay(new Runnable() {
             @Override public void run() {
+                ensureProviderKeepAlive(currentApplication());
                 pump();
             }
         }, 2, 2, TimeUnit.SECONDS);
+        ensureProviderKeepAlive(currentApplication());
         installed += hookInitialData(appCl, xp);
         installed += hookReceiveAck(appCl, xp);
         log("initial-data hook installed=" + installed);
@@ -962,11 +1005,89 @@ public final class NativeSeedlingClient {
         return call(method, null, extras);
     }
 
+    private static void scheduleKeepAliveReconnect() {
+        int attempt = sReconnectAttempt;
+        if (attempt >= RECONNECT_BACKOFF_MS.length) {
+            return;
+        }
+        if (!sKeepAliveReconnectQueued.compareAndSet(false, true)) {
+            return;
+        }
+        sReconnectAttempt = attempt + 1;
+        long delay = RECONNECT_BACKOFF_MS[attempt];
+        WORKER.schedule(new Runnable() {
+            @Override public void run() {
+                sKeepAliveReconnectQueued.set(false);
+                ensureProviderKeepAlive(currentApplication());
+            }
+        }, delay, TimeUnit.MILLISECONDS);
+    }
+
+    private static synchronized void ensureProviderKeepAlive(Context context) {
+        if (context == null) return;
+        Context appCtx = context.getApplicationContext();
+        if (appCtx == null) appCtx = context;
+        long now = SystemClock.elapsedRealtime();
+
+        if (sKeepAliveProviderClient == null && now >= sProviderCooldownUntil) {
+            try {
+                android.content.ContentProviderClient client = appCtx.getContentResolver()
+                        .acquireContentProviderClient(STATE_URI);
+                if (client != null) {
+                    sKeepAliveProviderClient = client;
+                    sProviderCooldownUntil = 0L;
+                } else {
+                    sProviderCooldownUntil = now + PROVIDER_BACKOFF_MS;
+                }
+            } catch (Throwable ignored) {
+                sProviderCooldownUntil = now + PROVIDER_BACKOFF_MS;
+            }
+        }
+
+        if (!sKeepAliveBound && sBindFailCount < BIND_BACKOFF_MS.length && now >= sBindCooldownUntil) {
+            try {
+                android.content.Intent intent = new android.content.Intent();
+                intent.setClassName("dev.ohealth.bridge",
+                        "dev.ohealth.bridge.miums.VirtualUmsKeepAliveService");
+                boolean ok = appCtx.bindService(intent, KEEP_ALIVE_CONN,
+                        Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
+                if (ok) {
+                    sKeepAliveBound = true;
+                } else {
+                    long backoff = BIND_BACKOFF_MS[Math.min(sBindFailCount, BIND_BACKOFF_MS.length - 1)];
+                    sBindFailCount++;
+                    sBindCooldownUntil = now + backoff;
+                }
+            } catch (Throwable ignored) {
+                long backoff = BIND_BACKOFF_MS[Math.min(sBindFailCount, BIND_BACKOFF_MS.length - 1)];
+                sBindFailCount++;
+                sBindCooldownUntil = now + backoff;
+            }
+        }
+    }
+
     private static Bundle call(String method, String arg, Bundle extras) {
         try {
             Context c = currentApplication();
-            if (c != null) return c.getContentResolver().call(STATE_URI, method, arg, extras);
+            if (c != null) {
+                ensureProviderKeepAlive(c);
+                android.content.ContentProviderClient client = sKeepAliveProviderClient;
+                if (client != null) {
+                    return client.call(method, arg, extras);
+                }
+                return c.getContentResolver().call(STATE_URI, method, arg, extras);
+            }
         } catch (Exception t) {
+            android.content.ContentProviderClient stale = sKeepAliveProviderClient;
+            sKeepAliveProviderClient = null;
+            if (stale != null) {
+                try {
+                    stale.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            sProviderCooldownUntil = SystemClock.elapsedRealtime() + PROVIDER_BACKOFF_MS;
+            scheduleKeepAliveReconnect();
             long now = SystemClock.elapsedRealtime();
             if (now - lastProviderFailureLog >= 1000L) {
                 lastProviderFailureLog = now;

@@ -510,7 +510,7 @@ public final class ExpressPickupChannel {
     }
 
     private static boolean isExpressSeedlingBundle(Object bean, Bundle b) {
-        if (b == null || b.containsKey(FluidCardPayload.NOTIFY_LEVEL_KEY)) return false;
+        if (b == null) return false;
         if (ExpressPickupData.SERVICE_ID.equals(b.getString("KEY_SERVICE_ID", ""))) return true;
         String pkg = b.getString("KEY_DATA_SOURCE_PKG", "");
         if ((pkg == null || pkg.isEmpty()) && bean != null) {
@@ -534,7 +534,7 @@ public final class ExpressPickupChannel {
     }
 
     private static void applyWatchOutput(Bundle data, boolean fromTransport) {
-        if (data == null || data.containsKey(FluidCardPayload.NOTIFY_LEVEL_KEY)) return;
+        if (data == null) return;
         data.putString("KEY_TYPES", "center:access-code");
         data.putBoolean("KEY_NOTIFY_FORCE_SHOW", true);
         data.putInt("F1_COLOR", ExpressPickupStandardTree.BG_COLOR_START);

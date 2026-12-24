@@ -34,8 +34,6 @@ final class FocusFluidCards {
 
     private final boolean enabled;
     private final boolean nativeMode;
-    private final Object postTarget;
-    private final Method post;
     private final Object removeTarget;
     private final Method remove;
     private final Map<String, Card> cards = new HashMap<>();
@@ -44,11 +42,9 @@ final class FocusFluidCards {
     private volatile Set<String> trackedPackages;
 
     FocusFluidCards(boolean enabled, boolean nativeMode,
-                    Object postTarget, Method post, Object removeTarget, Method remove) {
+                    Object removeTarget, Method remove) {
         this.enabled = enabled;
         this.nativeMode = nativeMode;
-        this.postTarget = postTarget;
-        this.post = post;
         this.removeTarget = removeTarget;
         this.remove = remove;
     }
@@ -94,6 +90,10 @@ final class FocusFluidCards {
             return true;
         }
         if (nativeMode && ExpressPickupChannel.isConfirmedExpressPickup(context, sbn)) {
+            withdraw(prefs(context), cardId(sbn.getKey()));
+            return true;
+        }
+        if (nativeMode && OfficialLiteSeedlingChannel.isConfirmedOwned(context, sbn)) {
             withdraw(prefs(context), cardId(sbn.getKey()));
             return true;
         }
@@ -281,24 +281,27 @@ final class FocusFluidCards {
                 seedlingSlot = travelSlot;
                 sentTag = "sent travel (seedling slot=" + travelSlot + ")";
             } else {
-                if (post == null) {
-                    return false;
-                }
-                post.invoke(postTarget, FluidCardPayload.build(target, title, text, spec, cardNumId, alert));
-                prefs.edit().putString(id, target).apply();
-                seedlingKind = 0;
-                seedlingSlot = 0;
-                sentTag = "sent " + spec.sceneName;
-            }
-        } else {
-            if (post == null) {
                 return false;
             }
-            post.invoke(postTarget, FluidCardPayload.build(target, title, text, spec, cardNumId, alert));
-            prefs.edit().putString(id, target).apply();
-            seedlingKind = 0;
-            seedlingSlot = 0;
-            sentTag = "sent " + spec.sceneName;
+        } else if (nativeMode && CompatFluidChannel.isReady()) {
+            int compatSlot = CompatFluidChannel.tryPublish(
+                    sbn.getKey(), sbn.getPostTime(), target, title, text, spec, alert);
+            if (compatSlot >= 0) {
+                if (stored != null && remove != null) {
+                    final Bundle stalePayload = new Bundle();
+                    stalePayload.putString("sbn_package", stored);
+                    stalePayload.putInt("sbn_id", cardNumId);
+                    remove.invoke(removeTarget, stalePayload);
+                    prefs.edit().remove(id).apply();
+                }
+                seedlingKind = 3;
+                seedlingSlot = compatSlot;
+                sentTag = "sent " + spec.sceneName + " (miums-compat slot=" + compatSlot + ")";
+            } else {
+                return false;
+            }
+        } else {
+            return false;
         }
         Card sent = new Card(sbn.getKey(), target, connection, fingerprint, spec,
                 nextPickup1MinAlerted, nextArrivedAlerted, nextTrip3MinAlerted,
@@ -310,7 +313,7 @@ final class FocusFluidCards {
         } else {
             cancelExpiry(id);
         }
-        if (previous == null && "access-code".equals(spec.sceneName)) {
+        if (previous == null && sent.seedlingKind != 3 && "access-code".equals(spec.sceneName)) {
             schedulePickupImageRefresh(target, title, text, icon, picture, focus, id, cardNumId, sent);
         }
         record(sentTag);
@@ -564,10 +567,10 @@ final class FocusFluidCards {
                         if (cards.get(cardIdStr) != expected) return;
                         FluidTemplateSpec retrySpec = FluidTemplateRouter.route(
                                 target, title, text, icon, picture, focus, expected.pickupAssets);
-                        if (retrySpec != null) {
-                            post.invoke(postTarget,
-                                    FluidCardPayload.build(target, title, text, retrySpec, cardNumId, 0));
-                            record("pickup_image_refresh");
+                        if (retrySpec != null && expected.seedlingKind == 3) {
+                            CompatFluidChannel.tryPublish(expected.key,
+                                    System.currentTimeMillis(), target, title, text, retrySpec, 0);
+                            record("pickup_image_refresh (miums-compat)");
                         }
                     }
                 } catch (Throwable ignored) {
@@ -629,6 +632,9 @@ final class FocusFluidCards {
         } else if (removedCard != null && removedCard.seedlingKind == 2) {
             TravelSeedlingChannel.clearSlot(removedCard.seedlingSlot);
             record("removed travel-seedling slot=" + removedCard.seedlingSlot + " id=" + id);
+        } else if (removedCard != null && removedCard.seedlingKind == 3) {
+            CompatFluidChannel.clearByKey(removedCard.key);
+            record("removed miums-compat slot=" + removedCard.seedlingSlot + " id=" + id);
         }
         if (storedPkg == null && removedCard != null && removedCard.seedlingKind == 0) {
             storedPkg = removedCard.pkg;

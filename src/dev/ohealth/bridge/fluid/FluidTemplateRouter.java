@@ -311,7 +311,7 @@ final class FluidTemplateRouter {
             if (webp19 != null) {
                 webp19 = PickupCardHelper.webpWithNonce(webp19, PickupCardHelper.nextWebpNonce());
             }
-            final String md519 = (webp19 == null) ? null : (FluidCardPayload.md5Hex(webp19) + "_webp");
+            final String md519 = (webp19 == null) ? null : (PickupCardHelper.md5Hex(webp19) + "_webp");
             spec.addWebpImage("D19", pngSrc, webp19, md519, 130);
         }
 

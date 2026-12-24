@@ -9,7 +9,7 @@ import java.util.List;
 
 /**
  * 一张流体云卡片的完整渲染规格，由 {@link FluidTemplateRouter} 按应用场景生成，
- * 再由 {@link FluidCardPayload} 序列化为 OPPO 健康（6.9.40 & 6.11.10）的外部注入 Bundle。
+ * 再由 MiUMS 通道（{@link MiumsCompatBridge} / {@link CompatFluidChannel}）序列化发布。
  */
 final class FluidTemplateSpec {
 
@@ -48,7 +48,7 @@ final class FluidTemplateSpec {
     boolean countDownStart;
 
     /**
-     * 为 true 时禁止 {@link FluidCardPayload} 把 {@code A1}（应用 logo）自动补进 {@code A} 槽位，
+     * 为 true 时禁止兼容渲染层把 {@code A1}（应用 logo）自动补进 {@code A} 槽位，
      * 使顶部详细弧形视窗不显示应用 logo，仅在收起后的简略视窗里显示 {@code A1} 应用 logo。
      */
     boolean suppressArcIcon;

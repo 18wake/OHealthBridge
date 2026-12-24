@@ -20,7 +20,6 @@ public final class NavigationTransport {
     private static final ThreadLocal<String> EXTRA_SERVICE_ID = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> TRANSIT = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> FORCE_NEW_FIELDS = new ThreadLocal<>();
-    private static final ThreadLocal<Integer> LEGACY_NOTIFY = new ThreadLocal<>();
     private static final FluidFeedbackPolicy STANDARD_FEEDBACK = new FluidFeedbackPolicy();
     private static final Map<String, String> EXTRA_PACKAGES = new ConcurrentHashMap<>();
     private static final Map<String, SeedlingOutputModifier> EXTRA_MODIFIERS = new ConcurrentHashMap<>();
@@ -118,7 +117,6 @@ public final class NavigationTransport {
             });
             Xp.log(TAG, "navigation progress hook ready " + send.getDeclaringClass().getName());
             hookOutput(cl, xp);
-            hookLegacyInjector(cl, xp);
             hookTrafficClassifier(cl, xp);
             hookConverterTransitFields(cl, xp);
         } catch (Throwable e) {
@@ -186,6 +184,12 @@ public final class NavigationTransport {
 
     private static String resolveExtraServiceFromOutput(Object bean, Bundle data) {
         if (EXTRA_PACKAGES.isEmpty()) return null;
+        if (data != null) {
+            String sid = data.getString("KEY_SERVICE_ID", "");
+            if (sid != null && !sid.isEmpty() && EXTRA_PACKAGES.containsKey(sid)) {
+                return sid;
+            }
+        }
         String candidate = data == null ? null : data.getString("KEY_DATA_SOURCE_PKG", null);
         if (candidate == null || candidate.isEmpty()) {
             if (bean != null) {
@@ -196,7 +200,9 @@ public final class NavigationTransport {
                 }
             }
         }
-        if (candidate == null || candidate.isEmpty()) return null;
+        if (candidate == null || candidate.isEmpty() || "com.autonavi.minimap".equals(candidate)) {
+            return null;
+        }
         for (Map.Entry<String, String> entry : EXTRA_PACKAGES.entrySet()) {
             if (candidate.equals(entry.getValue())) return entry.getKey();
         }
@@ -223,9 +229,19 @@ public final class NavigationTransport {
             if (output == null) throw new NoSuchMethodException("notification fluid");
             xp.hook(output).intercept(new XposedInterface.Hooker() {
                 @Override public Object intercept(XposedInterface.Chain c) throws Throwable {
+                    if (c.getArg(1) instanceof Bundle) {
+                        Bundle dataCheck = (Bundle) c.getArg(1);
+                        String blockedPkg = resolveOutputPackage(c.getArg(0), dataCheck);
+                        android.content.Context ctx = dev.ohealth.bridge.fluid.OHealthCompat.appContext();
+                        if (ctx != null && blockedPkg != null && !blockedPkg.isEmpty()
+                                && !dev.ohealth.bridge.fluid.InAppFluidDetailPage.isAppEnabled(ctx, blockedPkg)) {
+                            Xp.log(TAG, "[GATE] MiUMS output blocked disabled app: " + blockedPkg);
+                            return null;
+                        }
+                    }
                     String extraSid = EXTRA_SERVICE_ID.get();
                     if (extraSid == null && !Boolean.TRUE.equals(NAVIGATION.get())
-                            && LEGACY_NOTIFY.get() == null && c.getArg(1) instanceof Bundle) {
+                            && c.getArg(1) instanceof Bundle) {
                         extraSid = resolveExtraServiceFromOutput(c.getArg(0), (Bundle) c.getArg(1));
                     }
                     if (extraSid != null && c.getArg(1) instanceof Bundle) {
@@ -266,19 +282,6 @@ public final class NavigationTransport {
                                     + " modeIcon=" + data.containsKey("KEY_D12_IMAGE")
                                     + " transitNodes=" + (transitNodes == null ? 0 : transitNodes.length)
                                     + " notify=" + original + "->" + desired);
-                        } catch (RuntimeException ignored) {}
-                    } else if (LEGACY_NOTIFY.get() != null && c.getArg(1) instanceof Bundle) {
-                        try {
-                            Bundle data = (Bundle) c.getArg(1);
-                            int original = data.getInt("KEY_NOTIFY_LEVEL", 0);
-                            int desired = LEGACY_NOTIFY.get() == 1 ? 1 : 0;
-                            data.putInt("KEY_NOTIFY_LEVEL", desired);
-                            data.putBoolean("KEY_NOTIFY_FORCE_SHOW", true);
-                            String note = "legacy notify=" + original + "->" + desired;
-                            if (!note.equals(lastFeedbackLog)) {
-                                lastFeedbackLog = note;
-                                Xp.log(TAG, note);
-                            }
                         } catch (RuntimeException ignored) {}
                     }
                     return c.proceed();
@@ -346,6 +349,10 @@ public final class NavigationTransport {
                                 || types.startsWith("center:realtime_vehicle_arrival")
                                 || types.startsWith("center:pickup-code")
                                 || types.startsWith("center:access-code")
+                                || types.startsWith("center:text-highlight")
+                                || types.startsWith("center:multi-texts")
+                                || types.startsWith("center:progress")
+                                || types.startsWith("custom:travel")
                                 || types.startsWith("center:common")));
                         if (transit) {
                             FORCE_NEW_FIELDS.set(Boolean.TRUE);
@@ -369,32 +376,16 @@ public final class NavigationTransport {
         }
     }
 
-    /** 兼容卡注入器会把档位强制改成1；在进入最终发送前恢复业务给出的首帧/静默档位。 */
-    private static void hookLegacyInjector(ClassLoader cl, XposedInterface xp) {
-        try {
-                Object[] target = dev.ohealth.bridge.fluid.OHealthCompat.resolveDoInject(cl);
-                if (target == null) throw new NoSuchMethodException("inject");
-                Method inject = (Method) target[1];
-                xp.hook(inject).intercept(new XposedInterface.Hooker() {
-                    @Override public Object intercept(XposedInterface.Chain c) throws Throwable {
-                        Object arg = c.getArg(0);
-                        Bundle fluid = arg instanceof Bundle ? ((Bundle) arg).getBundle("fluid_data") : null;
-                        if (fluid == null || !"com.autonavi.minimap".equals(
-                                fluid.getString("KEY_DATA_SOURCE_PKG"))) return c.proceed();
-                        Integer previous = LEGACY_NOTIFY.get();
-                        LEGACY_NOTIFY.set(fluid.getInt("ohealth_bridge_focus_notify_level", 1));
-                        try {
-                            return c.proceed();
-                        } finally {
-                            if (previous == null) LEGACY_NOTIFY.remove();
-                            else LEGACY_NOTIFY.set(previous);
-                        }
-                    }
-                });
-                Xp.log(TAG, "feedback legacy hook=" + inject.getDeclaringClass().getName());
-                return;
-        } catch (Throwable ignored) {}
-        Xp.log(TAG, "feedback legacy hook unavailable");
+    private static String resolveOutputPackage(Object bean, Bundle data) {
+        String pkg = data == null ? null : data.getString("KEY_DATA_SOURCE_PKG", null);
+        if ((pkg == null || pkg.isEmpty()) && bean != null) {
+            try {
+                Object pkgObj = bean.getClass().getMethod("getPackageName").invoke(bean);
+                if (pkgObj != null) pkg = String.valueOf(pkgObj);
+            } catch (Exception ignored) {
+            }
+        }
+        return pkg;
     }
 
     private static boolean isEnding(Bundle data) {

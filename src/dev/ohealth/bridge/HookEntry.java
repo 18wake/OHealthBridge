@@ -42,7 +42,7 @@ import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.105.5";
+    public static final String MODULE_VERSION = "2.106.0";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -227,29 +227,25 @@ public class HookEntry extends XposedModule {
             if (hasAlarmSettingsPage && TARGET_PKG.equals(sProcessName)) {
                 AlarmSettingsPage.install();
             }
-            boolean nativeSeedling = Config.get().nativeSeedling;
-            if (nativeSeedling) {
+            boolean fluidEnabled = Config.get().fluidSync;
+            if (fluidEnabled) {
                 dev.ohealth.bridge.miums.VirtualUmsBootstrap.install(cl, this);
-            }
-            if (Config.get().fluidSync || nativeSeedling) {
                 FluidGates.install(cl, this, isMainProcess());
-            }
-            if (Config.get().fluidSync || nativeSeedling) {
                 dev.ohealth.bridge.fluid.FluidSettingsHooks.install(cl, this, isMainProcess());
             }
             if ((TARGET_PKG + ":transport").equals(sProcessName)) {
-                Diag.record("fluid_sync_enabled", String.valueOf(Config.get().fluidSync));
-                Diag.record("native_seedling_enabled", String.valueOf(nativeSeedling));
-                if (nativeSeedling) {
+                Diag.record("fluid_sync_enabled", String.valueOf(fluidEnabled));
+                Diag.record("native_seedling_enabled", String.valueOf(fluidEnabled));
+                if (fluidEnabled) {
                     dev.ohealth.bridge.miums.NativeSeedlingClient.install(cl, this);
                     dev.ohealth.bridge.miums.NavigationDelegate.install(cl, this);
                     dev.ohealth.bridge.fluid.BaiduSeedlingChannel.install(cl, this);
                     dev.ohealth.bridge.fluid.TravelSeedlingChannel.install(cl, this);
                     dev.ohealth.bridge.fluid.TaobaoSeedlingChannel.install(cl, this);
                     dev.ohealth.bridge.fluid.ExpressPickupChannel.install(cl, this);
+                    dev.ohealth.bridge.fluid.OfficialLiteSeedlingChannel.install(cl, this);
+                    dev.ohealth.bridge.fluid.CompatFluidChannel.install(cl, this);
                     AmapFluidBridge.installNative(cl, this);
-                } else {
-                    AmapFluidBridge.install(cl, this, Config.get().fluidSync);
                 }
             }
             installInitHooks();
@@ -280,11 +276,9 @@ public class HookEntry extends XposedModule {
                     @Override protected Object after(XposedInterface.Chain chain, Object result) {
                         Context context = (Context) chain.getArg(0);
                         if (context == null) return result;
-                        boolean nativeMode = dev.ohealth.bridge.ui.CameraSettings
-                                .isNativeSeedlingEnabled(HookEntry.this, context);
-                        if (nativeMode || dev.ohealth.bridge.ui.CameraSettings
+                        if (context != null && dev.ohealth.bridge.ui.CameraSettings
                                 .isFluidEnabled(HookEntry.this, context)) {
-                            AmapRouteSource.install(HookEntry.this, nativeMode);
+                            AmapRouteSource.install(HookEntry.this, true);
                         }
                         return result;
                     }

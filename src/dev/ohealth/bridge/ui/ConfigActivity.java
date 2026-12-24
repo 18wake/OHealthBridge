@@ -24,9 +24,13 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 
 import java.io.File;
+import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
 
 import dev.ohealth.bridge.Config;
 import dev.ohealth.bridge.HookEntry;
@@ -47,6 +51,15 @@ public class ConfigActivity extends Activity {
     private static final ExecutorService CONFIG_WRITER = Executors.newSingleThreadExecutor();
 
     private static final String HEALTH_PKG = "com.heytap.health";
+    private static final String[] DEFAULT_SCOPE_APPS = {
+            "com.heytap.health",
+            "com.autonavi.minimap",
+            "com.baidu.BaiduMap",
+            "com.android.camera",
+            "com.android.incallui",
+            "com.milink.service"
+    };
+    private static final Pattern PKG_PATTERN = Pattern.compile("^[A-Za-z0-9_.]+$");
     private static final String HEALTH_CFG_XML =
             "/data/data/" + HEALTH_PKG + "/shared_prefs/ohealth_bridge_cfg.xml";
 
@@ -55,6 +68,9 @@ public class ConfigActivity extends Activity {
     private static final int PAGE_DND = 2;
     private static final int PAGE_ALARM = 3;
     private static final int PAGE_DONATE = 4;
+    private static final int PAGE_FLUID = 5;
+    private static final int PAGE_FLUID_APP_DETAIL = 6;
+    private static final int PAGE_WELCOME = 7;
 
     private static final long AUTO_SAVE_SWITCH_MS = 350L;
     private static final long AUTO_SAVE_INPUT_MS = 600L;
@@ -79,11 +95,19 @@ public class ConfigActivity extends Activity {
     private ScrollView pageDnd;
     private ScrollView pageAlarm;
     private ScrollView pageDonate;
+    private ScrollView pageFluid;
+    private ScrollView pageFluidAppDetail;
+    private ScrollView pageWelcome;
+    private WelcomePageBuilder.Controller welcomeController;
+    private boolean welcomeFromHome;
+    private String currentDetailAppTitle = "";
 
     private LinearLayout topBar;
     private View topBarDivider;
     private FrameLayout backBtn;
+    private FrameLayout restartBtn;
     private FrameLayout heartBtn;
+    private volatile boolean restartingScope;
     private TextView topBarTitle;
     private LiquidGlassNavBar navBar;
 
@@ -98,6 +122,9 @@ public class ConfigActivity extends Activity {
     private Miuix.Switch swDndDetail;
     private Miuix.Switch swAlarmMain;
     private Miuix.Switch swAlarmDetail;
+    private Miuix.Switch swFluidMain;
+    private Miuix.Switch swFluidDetail;
+    private FluidPageBuilder.Controller fluidPageController;
     private EditText clockPackagesInput;
     private EditText lowBatInput;
     private SeekBar lowBatSeekBar;
@@ -108,6 +135,7 @@ public class ConfigActivity extends Activity {
     private boolean vDnd;
     private boolean vAlarm;
     private boolean vFluid;
+    private String vFluidCompatApps = "";
     private boolean vNativeSeedling;
     private boolean vCamera;
     private boolean vBattery;
@@ -159,6 +187,8 @@ public class ConfigActivity extends Activity {
             alarmEditRevision = savedInstanceState.getInt("alarmEditRevision", 0);
             currentPage = savedInstanceState.getInt("currentPage", PAGE_HOME);
             prevMainTab = savedInstanceState.getInt("prevMainTab", PAGE_HOME);
+        } else if (!uiPrefs.getBoolean("onboarding_done", false)) {
+            currentPage = PAGE_WELCOME;
         }
 
         loadDraftValues(savedInstanceState);
@@ -190,12 +220,60 @@ public class ConfigActivity extends Activity {
                 showToast(message);
             }
         }));
+        FluidPageBuilder.BuiltPage builtFluid = FluidPageBuilder.build(
+                this, vFluid, vFluidCompatApps, new FluidPageBuilder.Callbacks() {
+                    @Override
+                    public void onFluidToggled(boolean checked) {
+                        setFluidChecked(checked, false);
+                    }
+
+                    @Override
+                    public void onCompatAppsChanged(String csv) {
+                        vFluidCompatApps = csv == null ? "" : csv;
+                        draftValues.putString(Config.FLUID_COMPAT_APPS_KEY, vFluidCompatApps);
+                        onSettingChanged(true);
+                    }
+
+                    @Override
+                    public void onOpenAppDetail(
+                            final dev.ohealth.bridge.fluid.FluidCardStyleConfig.AppEntry app,
+                            String installedPkg) {
+                        openFluidAppDetail(app, installedPkg);
+                    }
+                });
+        fluidPageController = builtFluid.controller;
+        swFluidDetail = fluidPageController.swFluid;
+        pageFluid = createScrollPage(builtFluid.root);
+        pageFluidAppDetail = createScrollPage(new LinearLayout(this));
+        WelcomePageBuilder.BuiltPage builtWelcome = WelcomePageBuilder.build(
+                this, uiPrefs, new WelcomePageBuilder.Callbacks() {
+                    @Override
+                    public void onEnterHome() {
+                        uiPrefs.edit().putBoolean("onboarding_done", true).apply();
+                        if (vEnabled && vFluid) {
+                            dev.ohealth.bridge.miums.VirtualUmsKeepAliveService
+                                    .applyRootKeepAliveAndStartAsync();
+                        }
+                        welcomeFromHome = false;
+                        switchPage(PAGE_HOME);
+                    }
+
+                    @Override
+                    public void onToast(String message) {
+                        showToast(message);
+                    }
+                });
+        welcomeController = builtWelcome.controller;
+        pageWelcome = createScrollPage(builtWelcome.root);
 
         pagesLayer.addView(pageHome, fullLp);
         pagesLayer.addView(pageAbout, fullLp);
         pagesLayer.addView(pageDnd, fullLp);
         pagesLayer.addView(pageAlarm, fullLp);
         pagesLayer.addView(pageDonate, fullLp);
+        pagesLayer.addView(pageFluid, fullLp);
+        pagesLayer.addView(pageFluidAppDetail, fullLp);
+        pagesLayer.addView(pageWelcome, fullLp);
         backdropHost.addView(pagesLayer, fullLp);
         backdropHost.setContentLayer(pagesLayer);
 
@@ -223,6 +301,9 @@ public class ConfigActivity extends Activity {
 
         switchPage(currentPage);
         isBindingUi = false;
+        if (vEnabled && vFluid) {
+            dev.ohealth.bridge.miums.VirtualUmsKeepAliveService.applyRootKeepAliveAndStartAsync();
+        }
     }
 
     private void loadDraftValues(Bundle savedInstanceState) {
@@ -234,6 +315,8 @@ public class ConfigActivity extends Activity {
         vFluid = draftValues.getBoolean(Config.FLUID_SYNC_KEY, uiPrefs.getBoolean(Config.FLUID_SYNC_KEY,
                 uiPrefs.getBoolean(Config.AMAP_FLUID_KEY, Config.defaultAmapFluidSync())
                         || uiPrefs.getBoolean(Config.FOCUS_FLUID_KEY, false)));
+        vFluidCompatApps = draftValues.getString(Config.FLUID_COMPAT_APPS_KEY,
+                uiPrefs.getString(Config.FLUID_COMPAT_APPS_KEY, ""));
         vNativeSeedling = draftValues.getBoolean(Config.NATIVE_SEEDLING_KEY,
                 uiPrefs.getBoolean(Config.NATIVE_SEEDLING_KEY, false));
         vCamera = draftValues.getBoolean(Config.CAMERA_KEY, uiPrefs.getBoolean(Config.CAMERA_KEY, true));
@@ -319,7 +402,11 @@ public class ConfigActivity extends Activity {
         backBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                switchPage(prevMainTab);
+                if (currentPage == PAGE_FLUID_APP_DETAIL) {
+                    switchPage(PAGE_FLUID);
+                } else {
+                    switchPage(prevMainTab);
+                }
             }
         });
         topBar.addView(backBtn, new LinearLayout.LayoutParams(Miuix.dp(this, 40), Miuix.dp(this, 40)));
@@ -329,6 +416,21 @@ public class ConfigActivity extends Activity {
         topBarTitle.setAlpha(0f);
         topBar.addView(topBarTitle, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        restartBtn = new FrameLayout(this);
+        restartBtn.setClickable(true);
+        restartBtn.setContentDescription("一键重启作用域应用");
+        Miuix.IconView restartIcon = new Miuix.IconView(this, Miuix.ICON_RESTART, Miuix.textMain(this), 2.0f);
+        FrameLayout.LayoutParams riLp = new FrameLayout.LayoutParams(
+                Miuix.dp(this, 20), Miuix.dp(this, 20), Gravity.CENTER);
+        restartBtn.addView(restartIcon, riLp);
+        restartBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                restartAllScopeApps();
+            }
+        });
+        topBar.addView(restartBtn, new LinearLayout.LayoutParams(Miuix.dp(this, 40), Miuix.dp(this, 40)));
 
         heartBtn = new FrameLayout(this);
         heartBtn.setClickable(true);
@@ -421,7 +523,20 @@ public class ConfigActivity extends Activity {
         meta.addView(masterDot, dLp);
         TextView mLabel = Miuix.label(this, "模块总开关", 11f, Miuix.textSub(this), true);
         meta.addView(mLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        meta.addView(Miuix.label(this, "v" + HookEntry.MODULE_VERSION, 11f, Miuix.textSub(this), true));
+        TextView permBadge = Miuix.pill(this, "权限检测 · v" + HookEntry.MODULE_VERSION,
+                Miuix.primarySoft(this), Miuix.primary(this));
+        permBadge.setTextSize(10.5f);
+        permBadge.setPadding(Miuix.dp(this, 8), Miuix.dp(this, 2),
+                Miuix.dp(this, 8), Miuix.dp(this, 2));
+        permBadge.setClickable(true);
+        permBadge.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                welcomeFromHome = true;
+                switchPage(PAGE_WELCOME);
+            }
+        });
+        meta.addView(permBadge);
         heroCard.addView(meta);
 
         LinearLayout mainRow = new LinearLayout(this);
@@ -531,32 +646,26 @@ public class ConfigActivity extends Activity {
                 }));
         featureGroups.addView(basicCard);
 
-        // 分组 2：流体云与实时活动
+        // 分组 2：流体云与实时活动（单一总开关，强制 MiUMS 统一驱动）
         featureGroups.addView(Miuix.smallTitle(this, "流体云与实时活动"));
         LinearLayout fluidCard = Miuix.card(this);
 
-        fluidCard.addView(Miuix.iconSwitchRow(this, Miuix.ICON_CLOUD, 0xFF3482FF, 0x1F3482FF,
-                "多应用流体云", null, "同步高德、百度及其他应用的实时信息", vFluid,
+        View fluidRow = Miuix.splitSwitchRow(this, Miuix.ICON_CLOUD, 0xFF3482FF, 0x1F3482FF,
+                "多应用流体云", "MiUMS 统一驱动 · 点击查看已安装应用与卡片样式", vFluid,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        switchPage(PAGE_FLUID);
+                    }
+                },
                 new Miuix.SwitchRowListener() {
                     @Override
                     public void onChanged(boolean checked) {
-                        vFluid = checked;
-                        draftValues.putBoolean(Config.FLUID_SYNC_KEY, checked);
-                        onSettingChanged(true);
+                        setFluidChecked(checked, true);
                     }
-                }));
-        Miuix.addDivider(this, fluidCard, 62);
-
-        fluidCard.addView(Miuix.iconSwitchRow(this, Miuix.ICON_SPARKLE, 0xFF0EA5E9, 0x210EA5E9,
-                "原生 Seedling 引擎", "实验", "优先读取高德行程消息，缺少导航数据时使用超级岛", vNativeSeedling,
-                new Miuix.SwitchRowListener() {
-                    @Override
-                    public void onChanged(boolean checked) {
-                        vNativeSeedling = checked;
-                        draftValues.putBoolean(Config.NATIVE_SEEDLING_KEY, checked);
-                        onSettingChanged(true);
-                    }
-                }));
+                });
+        swFluidMain = (Miuix.Switch) fluidRow.getTag();
+        fluidCard.addView(fluidRow);
         featureGroups.addView(fluidCard);
 
         // 分组 3：通话、相机与互联
@@ -910,13 +1019,44 @@ public class ConfigActivity extends Activity {
 
     /* ---------------- 页面切换与 UI 状态同步 ---------------- */
 
+    private void openFluidAppDetail(
+            final dev.ohealth.bridge.fluid.FluidCardStyleConfig.AppEntry app,
+            String installedPkg) {
+        View detailView = FluidAppDetailBuilder.build(
+                this,
+                app,
+                installedPkg,
+                fluidPageController != null && fluidPageController.isCompat(app),
+                new FluidAppDetailBuilder.OnStyleSelectedListener() {
+                    @Override
+                    public void onSelected(
+                            dev.ohealth.bridge.fluid.FluidCardStyleConfig.AppEntry selectedApp,
+                            boolean useCompat) {
+                        if (fluidPageController != null) {
+                            vFluidCompatApps = fluidPageController.setCompat(selectedApp, useCompat);
+                            draftValues.putString(Config.FLUID_COMPAT_APPS_KEY, vFluidCompatApps);
+                            onSettingChanged(true);
+                        }
+                    }
+                });
+        pageFluidAppDetail.removeAllViews();
+        pageFluidAppDetail.addView(detailView);
+        pageFluidAppDetail.scrollTo(0, 0);
+        currentDetailAppTitle = app.title;
+        switchPage(PAGE_FLUID_APP_DETAIL);
+    }
+
     private void switchPage(int page) {
-        boolean isSub = (page == PAGE_DND || page == PAGE_ALARM || page == PAGE_DONATE);
-        if (!isSub) {
+        boolean isWelcome = (page == PAGE_WELCOME);
+        boolean isSub = (page == PAGE_DND || page == PAGE_ALARM
+                || page == PAGE_DONATE || page == PAGE_FLUID
+                || page == PAGE_FLUID_APP_DETAIL);
+        if (!isSub && !isWelcome) {
             prevMainTab = page;
-        } else if (page == PAGE_DND || page == PAGE_ALARM) {
+        } else if (page == PAGE_DND || page == PAGE_ALARM
+                || page == PAGE_FLUID || page == PAGE_FLUID_APP_DETAIL) {
             prevMainTab = PAGE_HOME;
-        } else {
+        } else if (page == PAGE_DONATE) {
             prevMainTab = PAGE_ABOUT;
         }
         currentPage = page;
@@ -926,12 +1066,19 @@ public class ConfigActivity extends Activity {
         pageDnd.setVisibility(page == PAGE_DND ? View.VISIBLE : View.GONE);
         pageAlarm.setVisibility(page == PAGE_ALARM ? View.VISIBLE : View.GONE);
         pageDonate.setVisibility(page == PAGE_DONATE ? View.VISIBLE : View.GONE);
+        pageFluid.setVisibility(page == PAGE_FLUID ? View.VISIBLE : View.GONE);
+        pageFluidAppDetail.setVisibility(page == PAGE_FLUID_APP_DETAIL ? View.VISIBLE : View.GONE);
+        pageWelcome.setVisibility(isWelcome ? View.VISIBLE : View.GONE);
 
-        backBtn.setVisibility(isSub ? View.VISIBLE : View.GONE);
+        backBtn.setVisibility((isSub || (isWelcome && welcomeFromHome)) ? View.VISIBLE : View.GONE);
+        restartBtn.setVisibility(page == PAGE_HOME ? View.VISIBLE : View.GONE);
         heartBtn.setVisibility(page == PAGE_ABOUT ? View.VISIBLE : View.GONE);
 
         String title;
         switch (page) {
+            case PAGE_WELCOME:
+                title = "权限与准备";
+                break;
             case PAGE_ABOUT:
                 title = "关于";
                 break;
@@ -944,6 +1091,12 @@ public class ConfigActivity extends Activity {
             case PAGE_DONATE:
                 title = "捐赠与支持";
                 break;
+            case PAGE_FLUID:
+                title = "多应用流体云";
+                break;
+            case PAGE_FLUID_APP_DETAIL:
+                title = currentDetailAppTitle;
+                break;
             default:
                 title = "OHealthBridge";
                 break;
@@ -951,7 +1104,7 @@ public class ConfigActivity extends Activity {
         topBarTitle.setText(title);
 
         if (navBar != null) {
-            if (!isSub) {
+            if (!isSub && !isWelcome) {
                 navBar.setActiveTab(page == PAGE_ABOUT
                         ? LiquidGlassNavBar.TAB_ABOUT
                         : LiquidGlassNavBar.TAB_HOME, true);
@@ -965,8 +1118,14 @@ public class ConfigActivity extends Activity {
 
         if (toastView != null) {
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) toastView.getLayoutParams();
-            lp.bottomMargin = Miuix.dp(this, isSub ? 32 : 96);
+            lp.bottomMargin = Miuix.dp(this, (isSub || isWelcome) ? 32 : 96);
             toastView.setLayoutParams(lp);
+        }
+
+        if (isWelcome && welcomeController != null) {
+            pageWelcome.scrollTo(0, 0);
+            welcomeController.refreshAsync();
+            welcomeController.playEntranceAnimation();
         }
 
         ScrollView active = activeScrollView();
@@ -980,6 +1139,8 @@ public class ConfigActivity extends Activity {
 
     private ScrollView activeScrollView() {
         switch (currentPage) {
+            case PAGE_WELCOME:
+                return pageWelcome;
             case PAGE_ABOUT:
                 return pageAbout;
             case PAGE_DND:
@@ -988,6 +1149,10 @@ public class ConfigActivity extends Activity {
                 return pageAlarm;
             case PAGE_DONATE:
                 return pageDonate;
+            case PAGE_FLUID:
+                return pageFluid;
+            case PAGE_FLUID_APP_DETAIL:
+                return pageFluidAppDetail;
             default:
                 return pageHome;
         }
@@ -1021,6 +1186,19 @@ public class ConfigActivity extends Activity {
             swDndDetail.setCheckedImmediate(checked);
         } else if (!fromMain && swDndMain != null && swDndMain.isChecked() != checked) {
             swDndMain.setCheckedImmediate(checked);
+        }
+        onSettingChanged(true);
+    }
+
+    private void setFluidChecked(boolean checked, boolean fromMain) {
+        vFluid = checked;
+        vNativeSeedling = checked;
+        draftValues.putBoolean(Config.FLUID_SYNC_KEY, checked);
+        draftValues.putBoolean(Config.NATIVE_SEEDLING_KEY, checked);
+        if (fromMain && swFluidDetail != null && swFluidDetail.isChecked() != checked) {
+            swFluidDetail.setCheckedImmediate(checked);
+        } else if (!fromMain && swFluidMain != null && swFluidMain.isChecked() != checked) {
+            swFluidMain.setCheckedImmediate(checked);
         }
         onSettingChanged(true);
     }
@@ -1137,6 +1315,9 @@ public class ConfigActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (currentPage == PAGE_WELCOME && welcomeController != null) {
+            welcomeController.refreshAsync();
+        }
         final int revision = alarmEditRevision;
         new Thread(new Runnable() {
             @Override
@@ -1172,7 +1353,13 @@ public class ConfigActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (currentPage == PAGE_DND || currentPage == PAGE_ALARM || currentPage == PAGE_DONATE) {
+        if (currentPage == PAGE_WELCOME && welcomeFromHome) {
+            welcomeFromHome = false;
+            switchPage(PAGE_HOME);
+        } else if (currentPage == PAGE_FLUID_APP_DETAIL) {
+            switchPage(PAGE_FLUID);
+        } else if (currentPage == PAGE_DND || currentPage == PAGE_ALARM
+                || currentPage == PAGE_DONATE || currentPage == PAGE_FLUID) {
             switchPage(prevMainTab);
         } else {
             super.onBackPressed();
@@ -1202,7 +1389,8 @@ public class ConfigActivity extends Activity {
         final boolean root = vRootFallback;
         final String pkgs = (clockPackagesInput != null ? clockPackagesInput.getText().toString() : vClockPkgs).trim();
         final boolean fluidSync = vFluid;
-        final boolean nativeSeedling = vNativeSeedling;
+        final String fluidCompatApps = vFluidCompatApps == null ? "" : vFluidCompatApps.trim();
+        final boolean nativeSeedling = fluidSync;
         final boolean camera = vCamera;
         final boolean battery = vBattery;
         final boolean music = vMusic;
@@ -1223,6 +1411,9 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"dnd_sync\" value=\"").append(dnd).append("\" />\n");
         x.append("    <boolean name=\"alarm_sync\" value=\"").append(alarm).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.FLUID_SYNC_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
+        x.append("    <string name=\"").append(Config.FLUID_COMPAT_APPS_KEY).append("\">")
+                .append(fluidCompatApps.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+                .append("</string>\n");
         x.append("    <boolean name=\"").append(Config.NATIVE_SEEDLING_KEY).append("\" value=\"").append(nativeSeedling).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.AMAP_FLUID_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.FOCUS_FLUID_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
@@ -1341,7 +1532,7 @@ public class ConfigActivity extends Activity {
 
                 RemoteSettings.writeFlags(
                         cameraEnabled, fluidEnabled, audioBridgeEnabled, effectiveAudioPreferPhone,
-                        watchCardEnabled, enabled && nativeSeedling);
+                        watchCardEnabled, enabled && nativeSeedling, fluidCompatApps);
 
                 boolean cameraStopped = !cameraChanged
                         || SuShell.exec("am force-stop com.android.camera", 20L).success;
@@ -1372,6 +1563,7 @@ public class ConfigActivity extends Activity {
                         .putBoolean("enabled", enabled)
                         .putBoolean("dnd_sync", dnd)
                         .putBoolean(Config.FLUID_SYNC_KEY, fluidSync)
+                        .putString(Config.FLUID_COMPAT_APPS_KEY, fluidCompatApps)
                         .putBoolean(Config.NATIVE_SEEDLING_KEY, nativeSeedling)
                         .putBoolean(Config.AMAP_FLUID_KEY, fluidSync)
                         .putBoolean(Config.FOCUS_FLUID_KEY, fluidSync)
@@ -1393,12 +1585,109 @@ public class ConfigActivity extends Activity {
 
                 dev.ohealth.bridge.miums.VirtualUmsProvider.setEnabled(
                         getApplicationContext(), enabled && nativeSeedling);
+                if (enabled && fluidSync) {
+                    SuShell.exec(dev.ohealth.bridge.miums.VirtualUmsKeepAliveService.rootKeepAliveShellScript()
+                            + "am startservice -n dev.ohealth.bridge/dev.ohealth.bridge.miums.VirtualUmsKeepAliveService 2>/dev/null || true",
+                            10L);
+                }
                 clearModuleCache();
                 if (showSuccessToast) {
                     showToast("已自动保存 · 重启 OPPO 健康后生效");
                 }
             }
         });
+    }
+
+    /* ---------------- 首页一键 Root 重启作用域 ---------------- */
+
+    private void restartAllScopeApps() {
+        if (restartingScope) {
+            return;
+        }
+        restartingScope = true;
+        showToast("正在请求 Root 权限并重启作用域应用…");
+        final boolean keepAliveEnabled = vEnabled && vFluid;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (!SuShell.available()) {
+                        showToast("未获取到 Root 权限，无法一键重启");
+                        return;
+                    }
+                    Set<String> candidates = new LinkedHashSet<>();
+                    for (String pkg : DEFAULT_SCOPE_APPS) {
+                        candidates.add(pkg);
+                    }
+                    try {
+                        Object service = RemoteSettings.awaitService();
+                        if (service != null) {
+                            Object scope = service.getClass().getMethod("getScope").invoke(service);
+                            if (scope instanceof Collection<?>) {
+                                for (Object item : (Collection<?>) scope) {
+                                    if (item instanceof String) {
+                                        candidates.add((String) item);
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+
+                    String selfPkg = getPackageName();
+                    Set<String> targets = new LinkedHashSet<>();
+                    for (String raw : candidates) {
+                        if (raw == null) {
+                            continue;
+                        }
+                        String pkg = raw.trim();
+                        if (pkg.isEmpty() || "system".equals(pkg) || "android".equals(pkg)
+                                || pkg.equals(selfPkg) || !PKG_PATTERN.matcher(pkg).matches()) {
+                            continue;
+                        }
+                        try {
+                            getPackageManager().getPackageInfo(pkg, 0);
+                            targets.add(pkg);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+
+                    if (targets.isEmpty()) {
+                        showToast("未检测到已安装的作用域应用");
+                        return;
+                    }
+
+                    StringBuilder script = new StringBuilder();
+                    for (String pkg : targets) {
+                        script.append("am force-stop ").append(pkg).append(" 2>/dev/null || true\n");
+                        if ("com.android.incallui".equals(pkg) || "com.milink.service".equals(pkg)) {
+                            script.append("pkill -x ").append(pkg).append(" 2>/dev/null || true\n");
+                        }
+                    }
+                    if (keepAliveEnabled) {
+                        script.append(dev.ohealth.bridge.miums.VirtualUmsKeepAliveService.rootKeepAliveShellScript());
+                        script.append("am startservice -n dev.ohealth.bridge/dev.ohealth.bridge.miums.VirtualUmsKeepAliveService 2>/dev/null || true\n");
+                    }
+
+                    SuShell.Result r = SuShell.exec(script.toString(), 25L);
+                    if (!r.success) {
+                        showToast("重启失败，请确认 Root 权限");
+                        return;
+                    }
+                    clearModuleCache();
+                    try {
+                        Thread.sleep(500L);
+                    } catch (InterruptedException ignored) {
+                    }
+                    if (targets.contains(HEALTH_PKG)) {
+                        launchHealth();
+                    }
+                    showToast("已重启 " + targets.size() + " 个作用域应用（不含系统框架）");
+                } finally {
+                    restartingScope = false;
+                }
+            }
+        }).start();
     }
 
     /* ---------------- 勿扰权限操作 ---------------- */

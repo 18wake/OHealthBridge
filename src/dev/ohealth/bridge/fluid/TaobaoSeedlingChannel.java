@@ -33,6 +33,8 @@ public final class TaobaoSeedlingChannel {
     private static final String PUBLISH_LABEL = "taobao food-delivery";
     private static volatile boolean sRegistered;
     private static volatile boolean sConverterHooked;
+    private static volatile boolean sCompatActive;
+    private static volatile FluidTemplateSpec sCompatSpec;
     private static long eventEpoch;
 
     private static final TaobaoSeedlingPolicy<Result> POLICY =
@@ -166,9 +168,16 @@ public final class TaobaoSeedlingChannel {
             if (privateData == null) {
                 return POLICY.handleLost(key, postTime);
             }
+            boolean compat = FluidCardStyleConfig.useCompatCard(context, TaobaoSeedlingData.SERVICE_ID);
+            sCompatActive = compat;
+            sCompatSpec = compat
+                    ? MiumsCompatBridge.buildCompatSpec(context, TaobaoSeedlingData.PACKAGE_NAME,
+                            TaobaoSeedlingData.SERVICE_ID, notification,
+                            privateFocus != null ? privateFocus : publicFocus)
+                    : null;
+            String fp = privateData.fingerprint + "|mode=" + (compat ? "compat" : "official");
             return POLICY.handleFlash(key, postTime,
-                    new TaobaoSeedlingPolicy.Frame<Result>(
-                            privateData, privateData.fingerprint, privateData.ended));
+                    new TaobaoSeedlingPolicy.Frame<Result>(privateData, fp, privateData.ended));
         }
 
         final FocusData focus;
@@ -187,8 +196,15 @@ public final class TaobaoSeedlingChannel {
         if (data == null) {
             return POLICY.handleLost(key, postTime);
         }
+        boolean compat = FluidCardStyleConfig.useCompatCard(context, TaobaoSeedlingData.SERVICE_ID);
+        sCompatActive = compat;
+        sCompatSpec = compat
+                ? MiumsCompatBridge.buildCompatSpec(context, TaobaoSeedlingData.PACKAGE_NAME,
+                        TaobaoSeedlingData.SERVICE_ID, notification, focus)
+                : null;
+        String fp = data.fingerprint + "|mode=" + (compat ? "compat" : "official");
         return POLICY.handleFlash(key, postTime,
-                new TaobaoSeedlingPolicy.Frame<Result>(data, data.fingerprint, data.ended));
+                new TaobaoSeedlingPolicy.Frame<Result>(data, fp, data.ended));
     }
 
     /** Outcome of one captured active-notification snapshot. */
@@ -294,6 +310,13 @@ public final class TaobaoSeedlingChannel {
                     TaobaoSeedlingData.SERVICE_ID,
                     TaobaoSeedlingData.PACKAGE_NAME,
                     new SeedlingOutputModifier() {
+                        @Override public void onSeedlingTree(Object seedlingUiData, boolean isTransit) {
+                            FluidTemplateSpec compat = sCompatSpec;
+                            if (sCompatActive && compat != null) {
+                                MiumsCompatBridge.attachToSeedling(seedlingUiData, compat);
+                            }
+                        }
+
                         @Override public void onWatchOutput(Bundle data, boolean isTransit) {
                             applyWatchGradient(data, true);
                         }
@@ -353,12 +376,17 @@ public final class TaobaoSeedlingChannel {
         }
         String types = b.getString("KEY_TYPES", "");
         boolean hasProgressKeys = b.containsKey("KEY_D13_NODES") || b.containsKey("PERCENT");
-        boolean hasCompatNotifyLevel = b.containsKey(FluidCardPayload.NOTIFY_LEVEL_KEY);
+        boolean hasCompatNotifyLevel = false;
         return shouldApplyWatchGradient(serviceId, pkg, types, hasProgressKeys, hasCompatNotifyLevel);
     }
 
     private static void applyWatchGradient(Bundle data, boolean fromTransport) {
-        if (data == null || data.containsKey(FluidCardPayload.NOTIFY_LEVEL_KEY)) return;
+        if (data == null) return;
+        FluidTemplateSpec compat = sCompatSpec;
+        if (sCompatActive && compat != null) {
+            MiumsCompatBridge.applyWatchBundle(data, compat);
+            return;
+        }
         data.putInt("F1_COLOR", TaobaoStandardTree.BG_COLOR_START);
         data.putInt("F1_COLOR_START", TaobaoStandardTree.BG_COLOR_START);
         data.putInt("F1_COLOR_END", TaobaoStandardTree.BG_COLOR_END);

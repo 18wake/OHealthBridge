@@ -154,8 +154,7 @@ public final class BaiduSeedlingChannel {
                     final Object arg1 = chain.getArg(1);
                     if (arg1 instanceof Bundle) {
                         final Bundle b = (Bundle) arg1;
-                        if (!b.containsKey(FluidCardPayload.NOTIFY_LEVEL_KEY)
-                                && isBaiduSeedlingBundle(chain.getArg(0), b)) {
+                        if (isBaiduSeedlingBundle(chain.getArg(0), b)) {
                             applyWatchBundle(b, "converter");
                         }
                     }
@@ -203,7 +202,6 @@ public final class BaiduSeedlingChannel {
         BaiduSeedlingData.IndicatorOverride ov = sOverride;
         int level = sPendingVibrate.getAndSet(false) ? 1 : 0;
         data.putInt("KEY_NOTIFY_LEVEL", level);
-        data.putInt(FluidCardPayload.NOTIFY_LEVEL_KEY, level);
         data.putBoolean("KEY_NOTIFY_FORCE_SHOW", true);
         if (level == 1) {
             Xp.log(TAG, "seedling vibrate dispatched src=" + source

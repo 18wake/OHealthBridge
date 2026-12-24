@@ -594,6 +594,7 @@ public final class VirtualUmsBootstrap {
             boolean navigation = NavigationBusiness.isNavigationSource(root.optJSONObject("options"));
             boolean taobaoFlash = TaobaoStandardTree.isFlashFrame(root);
             boolean expressPickup = ExpressPickupStandardTree.isExpressFrame(root);
+            boolean genericCompat = dev.ohealth.bridge.fluid.MiumsCompatBridge.isGenericCompatFrame(root);
             final String des = navigation && secondary.isEmpty() ? "高德导航中" : secondary;
             Object pantanal = null;
             for (Field field : targetCallback.getClass().getDeclaredFields()) {
@@ -632,6 +633,9 @@ public final class VirtualUmsBootstrap {
                         + ExpressPickupStandardTree.attach(updated, ui, fallbackLogo)
                         + " logo=" + (fallbackLogo != null)
                         + " d19=" + (ui.has("productWebpB64") || ui.has("productPngB64")));
+            } else if (genericCompat) {
+                log("standard compat tree="
+                        + dev.ohealth.bridge.fluid.MiumsCompatBridge.attachGenericCompat(updated, ui));
             }
             Runnable task = new Runnable() {
                 @Override
