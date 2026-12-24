@@ -896,6 +896,36 @@ public final class TaobaoSeedlingTest {
         check(uDel.getBoolean("isShowFluidProgress")
                 && uDel.getInt("currentStep") == 2 && uDel.getInt("fluidProgress") == 100);
 
+        FocusData deliveredCta = new FocusData();
+        deliveredCta.scene = "foodDelivery";
+        deliveredCta.title = "订单已送达";
+        deliveredCta.content = "点击查看详情";
+        deliveredCta.subContent = "台式卤肉饭(林涛餐厅店)";
+        deliveredCta.progress = 100;
+        deliveredCta.islandRightText = "已送达";
+        TaobaoSeedlingData.Result rDelCta = TaobaoSeedlingData.build(deliveredCta, "tb-3b", 100L);
+        check(rDelCta != null && !rDelCta.ended);
+        JSONObject uDelCta = new JSONObject(rDelCta.json).getJSONObject("ui_data");
+        check("订单已送达".equals(uDelCta.getString("fluidTitle")));
+        check("台式卤肉饭(林涛餐厅店)".equals(uDelCta.getString("fluidContent")));
+        check(!uDelCta.getString("fluidContent").contains("点击查看详情"));
+        check(!uDelCta.getString("subtitle").contains("点击查看详情"));
+        check("".equals(uDelCta.getString("buttonText")));
+        check(!uDelCta.getBoolean("isShowFluidButton"));
+
+        FocusData deliveredCtaNoShop = new FocusData();
+        deliveredCtaNoShop.scene = "foodDelivery";
+        deliveredCtaNoShop.title = "订单已送达";
+        deliveredCtaNoShop.content = "点击查看详情";
+        deliveredCtaNoShop.subContent = "";
+        deliveredCtaNoShop.progress = 100;
+        deliveredCtaNoShop.islandRightText = "已送达";
+        TaobaoSeedlingData.Result rDelCtaNoShop = TaobaoSeedlingData.build(deliveredCtaNoShop, "tb-3c", 100L);
+        check(rDelCtaNoShop != null && !rDelCtaNoShop.ended);
+        JSONObject uDelCtaNoShop = new JSONObject(rDelCtaNoShop.json).getJSONObject("ui_data");
+        check("".equals(uDelCtaNoShop.getString("fluidContent")));
+        check(!uDelCtaNoShop.getString("subtitle").contains("查看详情"));
+
         FocusData cancel = new FocusData();
         cancel.scene = "foodDelivery";
         cancel.title = "订单已取消";
