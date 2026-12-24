@@ -66,6 +66,8 @@ final class BaiduTransitBridge {
     private static final long CAR_TRAFFIC_TTL_MS = 15_000L;
     private static final long WALK_TRAFFIC_TTL_MS = 5_000L;
     private static final long WALK_TRAFFIC_FAR_COALESCE_MS = 2_000L;
+    private static final long STALE_WALK_TRAFFIC_DROP_MS = 4_000L;
+    private static final long STALE_CAR_TRAFFIC_DROP_MS = 4_500L;
     private static final int WALK_CLOSE_RED_DIST_M = 120;
     private static final int WALK_LIGHT_RED = 21;
     private static final int WALK_LIGHT_YELLOW = 22;
@@ -98,7 +100,25 @@ final class BaiduTransitBridge {
     private static int sDeliveryRetryAttempt = 0;
 
     private static final Object LOCK = new Object();
+    private static final Object PENDING_LOCK = new Object();
+    private static final java.util.LinkedHashMap<String, PendingFrame> PENDING_LATEST =
+            new java.util.LinkedHashMap<String, PendingFrame>();
+    private static boolean sDrainScheduled = false;
     private static long sSessionGen = 0L;
+
+    private static final class PendingFrame {
+        final String scene;
+        final int type;
+        final String json;
+        final long sentAt;
+
+        PendingFrame(String scene, int type, String json, long sentAt) {
+            this.scene = scene;
+            this.type = type;
+            this.json = json;
+            this.sentAt = sentAt;
+        }
+    }
     private static final TransitSession sBusSession = new TransitSession();
     private static final NavSession sNavSession = new NavSession();
     private static final CruiseSession sCruiseSession = new CruiseSession();
@@ -479,6 +499,7 @@ final class BaiduTransitBridge {
                         String scene = event.getStringExtra("scene");
                         int type = event.getIntExtra("type", -1);
                         String json = event.getStringExtra("json");
+                        long sentAt = event.getLongExtra("sentAt", 0L);
                         android.os.Bundle hostBundle = event.getBundleExtra("hostBundle");
                         android.os.IBinder hostToken = hostBundle != null ? hostBundle.getBinder("hostToken") : null;
                         if (hostToken != null) {
@@ -486,12 +507,46 @@ final class BaiduTransitBridge {
                         }
                         if (scene != null && json != null && !json.isEmpty()
                                 && json.length() <= BaiduTransitHook.MAX_PAYLOAD) {
-                            bridge.queueFocus(new Runnable() {
-                                @Override
-                                public void run() {
-                                    handleBroadcast(scene, type, json);
+                            if (isStaleTrafficFrame(scene, json, sentAt)) {
+                                return;
+                            }
+                            if (BaiduTransitHook.SCENE_END.equals(scene)) {
+                                clearPendingForEnd(json);
+                                bridge.queueFocus(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        handleBroadcast(scene, type, json);
+                                    }
+                                });
+                            } else {
+                                String slotKey = replaceableSlotKey(scene, type);
+                                if (slotKey != null) {
+                                    boolean scheduleDrain = false;
+                                    synchronized (PENDING_LOCK) {
+                                        PENDING_LATEST.put(slotKey,
+                                                new PendingFrame(scene, type, json, sentAt));
+                                        if (!sDrainScheduled) {
+                                            sDrainScheduled = true;
+                                            scheduleDrain = true;
+                                        }
+                                    }
+                                    if (scheduleDrain) {
+                                        bridge.queueFocus(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                drainPendingLatest();
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    bridge.queueFocus(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            handleBroadcast(scene, type, json);
+                                        }
+                                    });
                                 }
-                            });
+                            }
                         }
                     } catch (RuntimeException ignored) {
                         // 广播数据不可读。
@@ -616,6 +671,68 @@ final class BaiduTransitBridge {
         if (sWalkTrafficCoalesceTask != null) {
             MAIN_HANDLER.removeCallbacks(sWalkTrafficCoalesceTask);
             sWalkTrafficCoalesceTask = null;
+        }
+    }
+
+    private static String replaceableSlotKey(String scene, int type) {
+        if (BaiduTransitHook.SCENE_WALK.equals(scene)
+                || BaiduTransitHook.SCENE_WALK_TRAFFIC.equals(scene)
+                || BaiduTransitHook.SCENE_CAR.equals(scene)
+                || BaiduTransitHook.SCENE_CAR_TRAFFIC.equals(scene)
+                || BaiduTransitHook.SCENE_CRUISE.equals(scene)) {
+            return scene;
+        }
+        if (BaiduTransitHook.SCENE_BUS.equals(scene) && type == 4) {
+            return "bus_rt";
+        }
+        return null;
+    }
+
+    private static boolean isStaleTrafficFrame(String scene, String json, long sentAt) {
+        if (sentAt <= 0L || "{}".equals(json)) {
+            return false;
+        }
+        long age = android.os.SystemClock.elapsedRealtime() - sentAt;
+        if (BaiduTransitHook.SCENE_WALK_TRAFFIC.equals(scene)) {
+            return age > STALE_WALK_TRAFFIC_DROP_MS;
+        }
+        if (BaiduTransitHook.SCENE_CAR_TRAFFIC.equals(scene)) {
+            return age > STALE_CAR_TRAFFIC_DROP_MS;
+        }
+        return false;
+    }
+
+    private static void clearPendingForEnd(String subscribeValue) {
+        synchronized (PENDING_LOCK) {
+            if (BaiduTransitHook.END_ALL.equals(subscribeValue)) {
+                PENDING_LATEST.clear();
+            } else if (BaiduTransitHook.SUBSCRIBE_WALK.equals(subscribeValue)) {
+                PENDING_LATEST.remove(BaiduTransitHook.SCENE_WALK);
+                PENDING_LATEST.remove(BaiduTransitHook.SCENE_WALK_TRAFFIC);
+            } else if (BaiduTransitHook.SUBSCRIBE_CAR.equals(subscribeValue)) {
+                PENDING_LATEST.remove(BaiduTransitHook.SCENE_CAR);
+                PENDING_LATEST.remove(BaiduTransitHook.SCENE_CAR_TRAFFIC);
+            } else if (BaiduTransitHook.SUBSCRIBE_CRUISE.equals(subscribeValue)) {
+                PENDING_LATEST.remove(BaiduTransitHook.SCENE_CRUISE);
+            } else if (BaiduTransitHook.SUBSCRIBE_BUS.equals(subscribeValue)) {
+                PENDING_LATEST.remove("bus_rt");
+            }
+        }
+    }
+
+    private static void drainPendingLatest() {
+        final List<PendingFrame> batch;
+        synchronized (PENDING_LOCK) {
+            batch = new ArrayList<PendingFrame>(PENDING_LATEST.values());
+            PENDING_LATEST.clear();
+            sDrainScheduled = false;
+        }
+        for (int i = 0; i < batch.size(); i++) {
+            final PendingFrame f = batch.get(i);
+            if (isStaleTrafficFrame(f.scene, f.json, f.sentAt)) {
+                continue;
+            }
+            handleBroadcast(f.scene, f.type, f.json);
         }
     }
 
