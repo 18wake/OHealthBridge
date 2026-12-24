@@ -1474,9 +1474,11 @@ public final class BaiduTransitHook {
         }
         final Intent intent = new Intent(ACTION);
         intent.setPackage(OHEALTH_PKG);
+        intent.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
         intent.putExtra("scene", scene);
         intent.putExtra("type", type);
         intent.putExtra("json", payload);
+        intent.putExtra("sentAt", android.os.SystemClock.elapsedRealtime());
         final android.os.Bundle hostBundle = new android.os.Bundle();
         hostBundle.putBinder("hostToken", HOST_TOKEN);
         intent.putExtra("hostBundle", hostBundle);
