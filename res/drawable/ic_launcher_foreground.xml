@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Exact Omi 304x176 vector geometry centered inside 66dp adaptive safe zone -->
+    <group
+        android:translateX="20"
+        android:translateY="34.3"
+        android:scaleX="0.2237"
+        android:scaleY="0.2237">
+
+        <!-- Top tapered watch strap with concentric bezel gap -->
+        <path
+            android:fillColor="#181A22"
+            android:pathData="M56,14 L100,14 Q105,14 106.5,19 L110.6,43.1 A55.5,55.5 0 0,0 45.4,43.1 L49.5,19 Q51,14 56,14 Z" />
+
+        <!-- Bottom tapered watch strap with concentric bezel gap -->
+        <path
+            android:fillColor="#181A22"
+            android:pathData="M45.4,132.9 A55.5,55.5 0 0,0 110.6,132.9 L106.5,157 Q105,162 100,162 L56,162 Q51,162 49.5,157 Z" />
+
+        <!-- Right crown housing bulge -->
+        <path
+            android:fillColor="#181A22"
+            android:pathData="M125,71 C131,71 133.5,75 133.5,80 L133.5,96 C133.5,101 131,105 125,105 L118,105 L118,71 Z" />
+
+        <!-- Watch circular bezel -->
+        <path
+            android:fillColor="#181A22"
+            android:pathData="M78,38 A50,50 0 1,1 77.99,38 Z" />
+
+        <!-- Crown vertical pill cutout -->
+        <path
+            android:fillColor="#FAFBFF"
+            android:pathData="M122,77 L122,77 A3.5,3.5 0 0,1 125.5,80.5 L125.5,95.5 A3.5,3.5 0 0,1 122,99 L122,99 A3.5,3.5 0 0,1 118.5,95.5 L118.5,80.5 A3.5,3.5 0 0,1 122,77 Z" />
+
+        <!-- Inner watch dial -->
+        <path
+            android:fillColor="#FAFBFF"
+            android:pathData="M78,57 A31,31 0 1,1 77.99,57 Z" />
+
+        <!-- Delicate inner dial ring -->
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M78,57 A31,31 0 1,1 77.99,57 Z"
+            android:strokeColor="#385B7CFA"
+            android:strokeWidth="1.8" />
+
+        <!-- ECG heartbeat waveform (Miuix primary accent) -->
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M54,88 L67.5,88 L74.5,71 L82.5,104 L88.5,88 L102,88"
+            android:strokeColor="#5B7CFA"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="5.4" />
+
+        <!-- Lowercase rounded chunky 'm' -->
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M150,124 L150,86 A20.5,20.5 0 0,1 191,86 L191,124 M191,86 A20.5,20.5 0 0,1 232,86 L232,124"
+            android:strokeColor="#181A22"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="24.5" />
+
+        <!-- Lowercase rounded 'i' stem -->
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M270,79 L270,124"
+            android:strokeColor="#181A22"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="24.5" />
+
+        <!-- 'i' dot (Miuix primary accent) -->
+        <path
+            android:fillColor="#5B7CFA"
+            android:pathData="M270,29.5 A13.5,13.5 0 1,1 269.99,29.5 Z" />
+
+        <!-- Crisp specular highlight dot -->
+        <path
+            android:fillColor="#66FFFFFF"
+            android:pathData="M265.2,35 A3.2,3.2 0 1,1 265.19,35 Z" />
+    </group>
+</vector>

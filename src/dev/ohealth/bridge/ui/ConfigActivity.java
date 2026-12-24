@@ -1,69 +1,269 @@
 package dev.ohealth.bridge.ui;
 
 import android.app.Activity;
-import android.database.Cursor;
-import android.database.sqlite.SQLiteDatabase;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
-import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 
+import java.io.File;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 import dev.ohealth.bridge.Config;
+import dev.ohealth.bridge.HookEntry;
 import dev.ohealth.bridge.util.SuShell;
 
 /**
- * 模块配置界面(HyperOS 风格, 纯代码布局, 无 lambda)。
- * API 101/102 下模块无自有 Context —— 配置经 root 写入目标 App 侧。
+ * 模块配置界面（Miuix / HyperLight 风格 + AndroidLiquidGlass 底部悬浮栏，纯 Java 8）。
+ *
+ * 包含 5 个页面：
+ * - PAGE_HOME：功能页（默认启动页），变更后防抖自动保存并弹出悬浮胶囊 Toast
+ * - PAGE_ABOUT：关于页（Omi 精修图标、平铺开发者卡片、感谢名单、系统/适配信息、引用与开源组件）
+ * - PAGE_DND：勿扰同步二级页（含勿扰权限：Root 兜底、授权勿扰访问、测试开关）
+ * - PAGE_ALARM：闹钟同步二级页（含闹钟识别：按通知类别识别、应用白名单）
+ * - PAGE_DONATE：捐赠与支持二级页（微信赞赏码、保存相册、拉起微信扫一扫）
  */
 public class ConfigActivity extends Activity {
-    private static final java.util.concurrent.ExecutorService CONFIG_WRITER =
-            java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    private static final ExecutorService CONFIG_WRITER = Executors.newSingleThreadExecutor();
 
     private static final String HEALTH_PKG = "com.heytap.health";
-    private static final String HEALTH_DIAG_XML =
-            "/data/data/" + HEALTH_PKG + "/shared_prefs/ohealth_bridge.xml";
     private static final String HEALTH_CFG_XML =
             "/data/data/" + HEALTH_PKG + "/shared_prefs/ohealth_bridge_cfg.xml";
 
-    /** UI 本地镜像(供界面回显) */
+    private static final int PAGE_HOME = 0;
+    private static final int PAGE_ABOUT = 1;
+    private static final int PAGE_DND = 2;
+    private static final int PAGE_ALARM = 3;
+    private static final int PAGE_DONATE = 4;
+
+    private static final long AUTO_SAVE_SWITCH_MS = 350L;
+    private static final long AUTO_SAVE_INPUT_MS = 600L;
+    private static final long TOAST_DURATION_MS = 2000L;
+
     private SharedPreferences uiPrefs;
-    private TextView status;
-    private TextView saveFeedback;
-    private ScrollView homePage;
-    private ScrollView settingsPage;
-    private View masterRowRef;
-    private EditText clockPackagesInput;
-    private Miuix.Switch alarmSwitch;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private Bundle draftValues = new Bundle();
     private boolean alarmEdited;
     private int alarmEditRevision;
-    private Bundle draftValues = new Bundle();
+    private boolean isBindingUi;
+    private boolean hasPendingAutoSave;
+
+    private int currentPage = PAGE_HOME;
+    private int prevMainTab = PAGE_HOME;
+
+    // 视图引用
+    private BackdropHostLayout backdropHost;
+    private ScrollView pageHome;
+    private ScrollView pageAbout;
+    private ScrollView pageDnd;
+    private ScrollView pageAlarm;
+    private ScrollView pageDonate;
+
+    private LinearLayout topBar;
+    private View topBarDivider;
+    private FrameLayout backBtn;
+    private FrameLayout heartBtn;
+    private TextView topBarTitle;
+    private LiquidGlassNavBar navBar;
+
+    private LinearLayout toastView;
+    private TextView toastText;
+
+    // 状态联动引用
+    private View masterDot;
+    private TextView masterTitle;
+    private LinearLayout featureGroups;
+    private Miuix.Switch swDndMain;
+    private Miuix.Switch swDndDetail;
+    private Miuix.Switch swAlarmMain;
+    private Miuix.Switch swAlarmDetail;
+    private EditText clockPackagesInput;
+    private EditText lowBatInput;
+    private SeekBar lowBatSeekBar;
+    private TextView lowBatSubtitleView;
+
+    // 草稿字段（供自动保存统一读取）
+    private boolean vEnabled;
+    private boolean vDnd;
+    private boolean vAlarm;
+    private boolean vFluid;
+    private boolean vNativeSeedling;
+    private boolean vCamera;
+    private boolean vBattery;
+    private boolean vMusic;
+    private boolean vAudioBridge;
+    private boolean vAudioPreferPhone;
+    private boolean vWatchCard;
+    private boolean vWatchLowBattery;
+    private int vWatchLowBatteryThreshold;
+    private boolean vHourlyCharts;
+    private boolean vAutoSnore;
+    private boolean vAnyPkg;
+    private boolean vRootFallback;
+    private String vClockPkgs;
+
+    private final Runnable autoSaveRunnable = new Runnable() {
+        @Override
+        public void run() {
+            hasPendingAutoSave = false;
+            commitAutoSave(false);
+        }
+    };
+
+    private final Runnable hideToastRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (toastView != null) {
+                toastView.animate()
+                        .alpha(0f)
+                        .translationY(Miuix.dp(ConfigActivity.this, 10))
+                        .setDuration(200L)
+                        .start();
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // 隐藏系统窗口标题, 避免与页面内标题重复
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         uiPrefs = getSharedPreferences("ui_mirror", MODE_PRIVATE);
+
         if (savedInstanceState != null) {
             Bundle savedDraft = savedInstanceState.getBundle("draftValues");
-            if (savedDraft != null) draftValues = savedDraft;
+            if (savedDraft != null) {
+                draftValues = savedDraft;
+            }
             alarmEdited = savedInstanceState.getBoolean("alarmEdited", false);
             alarmEditRevision = savedInstanceState.getInt("alarmEditRevision", 0);
+            currentPage = savedInstanceState.getInt("currentPage", PAGE_HOME);
+            prevMainTab = savedInstanceState.getInt("prevMainTab", PAGE_HOME);
         }
 
+        loadDraftValues(savedInstanceState);
+        applySystemBars();
+
+        isBindingUi = true;
+        backdropHost = new BackdropHostLayout(this);
+        backdropHost.setBackgroundColor(Miuix.pageBg(this));
+        setContentView(backdropHost);
+
+        FrameLayout pagesLayer = new FrameLayout(this);
+        FrameLayout.LayoutParams fullLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT);
+
+        // 创建 5 个页面（放入 pagesLayer 供 LiquidGlass 实时折射采样）
+        pageHome = createScrollPage(buildHomePage());
+        pageAbout = createScrollPage(AboutPageBuilder.build(this, new Runnable() {
+            @Override
+            public void run() {
+                switchPage(PAGE_DONATE);
+            }
+        }));
+        pageDnd = createScrollPage(buildDndDetailPage());
+        pageAlarm = createScrollPage(buildAlarmDetailPage());
+        pageDonate = createScrollPage(DonatePageBuilder.build(this, new DonatePageBuilder.ToastCallback() {
+            @Override
+            public void show(String message) {
+                showToast(message);
+            }
+        }));
+
+        pagesLayer.addView(pageHome, fullLp);
+        pagesLayer.addView(pageAbout, fullLp);
+        pagesLayer.addView(pageDnd, fullLp);
+        pagesLayer.addView(pageAlarm, fullLp);
+        pagesLayer.addView(pageDonate, fullLp);
+        backdropHost.addView(pagesLayer, fullLp);
+        backdropHost.setContentLayer(pagesLayer);
+
+        // 顶部栏
+        buildTopBar(backdropHost);
+
+        // 悬浮 Toast
+        buildToast(backdropHost);
+
+        // 底部 LiquidGlass 悬浮胶囊栏
+        navBar = new LiquidGlassNavBar(this);
+        navBar.setOnTabSelectedListener(new LiquidGlassNavBar.OnTabSelectedListener() {
+            @Override
+            public void onTabSelected(int tabIndex) {
+                switchPage(tabIndex == LiquidGlassNavBar.TAB_ABOUT ? PAGE_ABOUT : PAGE_HOME);
+            }
+        });
+        FrameLayout.LayoutParams navLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        navLp.bottomMargin = Miuix.dp(this, 6);
+        backdropHost.addView(navBar, navLp);
+        backdropHost.setLiquidGlassNavBar(navBar);
+
+        switchPage(currentPage);
+        isBindingUi = false;
+    }
+
+    private void loadDraftValues(Bundle savedInstanceState) {
+        vEnabled = draftValues.getBoolean("enabled", uiPrefs.getBoolean("enabled", true));
+        vDnd = draftValues.getBoolean("dnd_sync", uiPrefs.getBoolean("dnd_sync", true));
+        vAlarm = (savedInstanceState != null)
+                ? savedInstanceState.getBoolean("alarmChecked", uiPrefs.getBoolean("alarm_sync", true))
+                : uiPrefs.getBoolean("alarm_sync", true);
+        vFluid = draftValues.getBoolean(Config.FLUID_SYNC_KEY, uiPrefs.getBoolean(Config.FLUID_SYNC_KEY,
+                uiPrefs.getBoolean(Config.AMAP_FLUID_KEY, Config.defaultAmapFluidSync())
+                        || uiPrefs.getBoolean(Config.FOCUS_FLUID_KEY, false)));
+        vNativeSeedling = draftValues.getBoolean(Config.NATIVE_SEEDLING_KEY,
+                uiPrefs.getBoolean(Config.NATIVE_SEEDLING_KEY, false));
+        vCamera = draftValues.getBoolean(Config.CAMERA_KEY, uiPrefs.getBoolean(Config.CAMERA_KEY, true));
+        vBattery = draftValues.getBoolean(Config.BATTERY_KEY, uiPrefs.getBoolean(Config.BATTERY_KEY, true));
+        vMusic = draftValues.getBoolean(Config.MUSIC_KEY, uiPrefs.getBoolean(Config.MUSIC_KEY, true));
+        vAudioBridge = draftValues.getBoolean(Config.AUDIO_BRIDGE_KEY,
+                uiPrefs.getBoolean(Config.AUDIO_BRIDGE_KEY, true));
+        vAudioPreferPhone = draftValues.getBoolean(Config.AUDIO_PREFER_PHONE_KEY,
+                uiPrefs.getBoolean(Config.AUDIO_PREFER_PHONE_KEY, true));
+        vWatchCard = draftValues.getBoolean(Config.WATCH_CARD_KEY,
+                uiPrefs.getBoolean(Config.WATCH_CARD_KEY, true));
+        vWatchLowBattery = draftValues.getBoolean(Config.WATCH_LOW_BATTERY_KEY,
+                uiPrefs.getBoolean(Config.WATCH_LOW_BATTERY_KEY, false));
+        vWatchLowBatteryThreshold = Config.clampWatchLowBatteryThreshold(
+                draftValues.getInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY,
+                        uiPrefs.getInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY,
+                                Config.DEFAULT_WATCH_LOW_BATTERY_THRESHOLD)));
+        vHourlyCharts = draftValues.getBoolean(Config.HOURLY_CHARTS_KEY,
+                uiPrefs.getBoolean(Config.HOURLY_CHARTS_KEY, false));
+        vAutoSnore = draftValues.getBoolean(Config.AUTO_SNORE_KEY,
+                uiPrefs.getBoolean(Config.AUTO_SNORE_KEY, false));
+        vAnyPkg = draftValues.getBoolean("any_package", uiPrefs.getBoolean("any_package", true));
+        vRootFallback = draftValues.getBoolean("root_fallback", uiPrefs.getBoolean("root_fallback", true));
+        vClockPkgs = (savedInstanceState != null)
+                ? savedInstanceState.getString("clockPackages",
+                        uiPrefs.getString("clock_pkgs", Config.DEFAULT_CLOCK_PKGS))
+                : uiPrefs.getString("clock_pkgs", Config.DEFAULT_CLOCK_PKGS);
+    }
+
+    private void applySystemBars() {
         int pageBg = Miuix.pageBg(this);
         Window w = getWindow();
         w.setStatusBarColor(pageBg);
@@ -77,265 +277,436 @@ public class ConfigActivity extends Activity {
             flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         }
         w.getDecorView().setSystemUiVisibility(flags);
+    }
 
-        LinearLayout screen = new LinearLayout(this);
-        screen.setOrientation(LinearLayout.VERTICAL);
-        screen.setBackgroundColor(pageBg);
-        setContentView(screen);
+    private ScrollView createScrollPage(View content) {
+        final ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        sv.addView(content);
+        sv.setOnScrollChangeListener(new View.OnScrollChangeListener() {
+            @Override
+            public void onScrollChange(View v, int scrollX, int scrollY, int oldScrollX, int oldScrollY) {
+                if (v == activeScrollView()) {
+                    updateTopBarScrollState(scrollY);
+                    if (backdropHost != null) {
+                        backdropHost.invalidate();
+                    }
+                }
+            }
+        });
+        return sv;
+    }
 
-        homePage = new ScrollView(this);
-        homePage.setFillViewport(true);
-        homePage.setClipToPadding(false);
-        settingsPage = new ScrollView(this);
-        settingsPage.setVisibility(View.GONE);
-        settingsPage.setFillViewport(true);
-        LinearLayout.LayoutParams pageParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        screen.addView(homePage, pageParams);
-        screen.addView(settingsPage, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+    private void buildTopBar(FrameLayout rootFrame) {
+        LinearLayout barWrap = new LinearLayout(this);
+        barWrap.setOrientation(LinearLayout.VERTICAL);
 
-        int pad = Miuix.dp(this, 24);
+        topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(Miuix.dp(this, 10), Miuix.dp(this, 8), Miuix.dp(this, 10), Miuix.dp(this, 6));
+        topBar.setMinimumHeight(Miuix.dp(this, 52));
+
+        backBtn = new FrameLayout(this);
+        backBtn.setClickable(true);
+        backBtn.setContentDescription("返回");
+        Miuix.IconView backIcon = new Miuix.IconView(this, Miuix.ICON_BACK, Miuix.textMain(this), 2.1f);
+        FrameLayout.LayoutParams biLp = new FrameLayout.LayoutParams(
+                Miuix.dp(this, 22), Miuix.dp(this, 22), Gravity.CENTER);
+        backBtn.addView(backIcon, biLp);
+        backBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchPage(prevMainTab);
+            }
+        });
+        topBar.addView(backBtn, new LinearLayout.LayoutParams(Miuix.dp(this, 40), Miuix.dp(this, 40)));
+
+        topBarTitle = Miuix.label(this, "OHealthBridge", 17f, Miuix.textMain(this), true);
+        topBarTitle.setPadding(Miuix.dp(this, 6), 0, 0, 0);
+        topBarTitle.setAlpha(0f);
+        topBar.addView(topBarTitle, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        heartBtn = new FrameLayout(this);
+        heartBtn.setClickable(true);
+        heartBtn.setContentDescription("捐赠与支持");
+        Miuix.IconView heartIcon = new Miuix.IconView(this, Miuix.ICON_HEART, Miuix.textMain(this), 1.9f);
+        FrameLayout.LayoutParams hiLp = new FrameLayout.LayoutParams(
+                Miuix.dp(this, 21), Miuix.dp(this, 21), Gravity.CENTER);
+        heartBtn.addView(heartIcon, hiLp);
+        heartBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchPage(PAGE_DONATE);
+            }
+        });
+        topBar.addView(heartBtn, new LinearLayout.LayoutParams(Miuix.dp(this, 40), Miuix.dp(this, 40)));
+
+        topBarDivider = new View(this);
+        topBarDivider.setBackgroundColor(Miuix.divider(this));
+        topBarDivider.setAlpha(0f);
+
+        barWrap.addView(topBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Miuix.dp(this, 52)));
+        barWrap.addView(topBarDivider, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, Math.round(Miuix.dpf(this, 0.75f)))));
+
+        rootFrame.addView(barWrap, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP));
+    }
+
+    private void buildToast(FrameLayout rootFrame) {
+        toastView = new LinearLayout(this);
+        toastView.setOrientation(LinearLayout.HORIZONTAL);
+        toastView.setGravity(Gravity.CENTER_VERTICAL);
+        toastView.setPadding(Miuix.dp(this, 16), Miuix.dp(this, 9), Miuix.dp(this, 16), Miuix.dp(this, 9));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Miuix.dark(this) ? 0xF02C2C30 : 0xE618181C);
+        bg.setCornerRadius(Miuix.dp(this, 99));
+        toastView.setBackground(bg);
+        toastView.setElevation(Miuix.dp(this, 6));
+        toastView.setAlpha(0f);
+
+        Miuix.IconView check = new Miuix.IconView(this, Miuix.ICON_CHECK, Miuix.statusOk(), 2.6f);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(Miuix.dp(this, 14), Miuix.dp(this, 14));
+        cLp.rightMargin = Miuix.dp(this, 7);
+        toastView.addView(check, cLp);
+
+        toastText = Miuix.label(this, "已自动保存 · 重启 OPPO 健康后生效", 12f, 0xFFF5F5F7, true);
+        toastView.addView(toastText);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        lp.bottomMargin = Miuix.dp(this, 96);
+        rootFrame.addView(toastView, lp);
+    }
+
+    /* ---------------- 页面构建：功能页 ---------------- */
+
+    private LinearLayout buildHomePage() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, Miuix.dp(this, 18), pad, Miuix.dp(this, 24));
-        homePage.addView(root);
+        root.setPadding(0, Miuix.dp(this, 58), 0, Miuix.dp(this, 116));
 
-        LinearLayout settingsRoot = new LinearLayout(this);
-        settingsRoot.setOrientation(LinearLayout.VERTICAL);
-        settingsRoot.setPadding(pad, Miuix.dp(this, 12), pad, Miuix.dp(this, 24));
-        settingsPage.addView(settingsRoot);
+        TextView largeTitle = Miuix.label(this, "OHealthBridge", 31f, Miuix.textMain(this), true);
+        largeTitle.setPadding(Miuix.dp(this, 24), Miuix.dp(this, 4), Miuix.dp(this, 24), Miuix.dp(this, 4));
+        root.addView(largeTitle);
 
-        TextView brand = new TextView(this);
-        brand.setText("↗  OHealthBridge");
-        brand.setTextSize(14);
-        brand.setTypeface(Typeface.DEFAULT_BOLD);
-        brand.setTextColor(Miuix.textMain(this));
-        root.addView(brand);
-
-        TextView title = new TextView(this);
-        title.setText("连接你的手表");
-        title.setTextSize(30);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(Miuix.textMain(this));
-        title.setPadding(0, Miuix.dp(this, 27), 0, 0);
-        root.addView(title);
-
-        TextView sub = new TextView(this);
-        sub.setText("在这里管理手机与手表的同步功能");
-        sub.setTextSize(13);
-        sub.setTextColor(Miuix.textSub(this));
-        sub.setPadding(0, Miuix.dp(this, 6), 0, Miuix.dp(this, 22));
+        TextView sub = Miuix.label(this, "管理手机与手表的同步功能", 13f, Miuix.textSub(this), false);
+        sub.setPadding(Miuix.dp(this, 24), 0, Miuix.dp(this, 24), Miuix.dp(this, 14));
         root.addView(sub);
 
-        final boolean[] vEnabled = {draftValues.getBoolean("enabled", uiPrefs.getBoolean("enabled", true))};
-        LinearLayout summary = Miuix.card(this);
-        GradientDrawable summaryBackground = new GradientDrawable();
-        summaryBackground.setColor(0xFF1C1C1C);
-        summaryBackground.setCornerRadius(Miuix.dp(this, 20));
-        summary.setBackground(summaryBackground);
-        summary.setElevation(0);
-        root.addView(summary);
+        // 顶部总开关卡片
+        LinearLayout heroCard = Miuix.card(this);
+        heroCard.setPadding(Miuix.dp(this, 18), Miuix.dp(this, 16), Miuix.dp(this, 18), Miuix.dp(this, 16));
 
-        TextView masterLabel = new TextView(this);
-        masterLabel.setText("●  模块总开关");
-        masterLabel.setTextColor(0xFFB8B8B4);
-        masterLabel.setTextSize(11);
-        masterLabel.setPadding(Miuix.dp(this, 18), Miuix.dp(this, 16), 0, 0);
-        summary.addView(masterLabel);
-        final View masterRow = Miuix.switchRow(this, vEnabled[0] ? "同步已开启" : "同步已关闭",
-                "设置保存后生效", vEnabled[0], new Miuix.SwitchRowListener() {
+        LinearLayout meta = new LinearLayout(this);
+        meta.setOrientation(LinearLayout.HORIZONTAL);
+        meta.setGravity(Gravity.CENTER_VERTICAL);
+
+        masterDot = new View(this);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(vEnabled ? Miuix.statusOk() : Miuix.statusOff());
+        masterDot.setBackground(dotBg);
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(Miuix.dp(this, 7), Miuix.dp(this, 7));
+        dLp.rightMargin = Miuix.dp(this, 6);
+        meta.addView(masterDot, dLp);
+        TextView mLabel = Miuix.label(this, "模块总开关", 11f, Miuix.textSub(this), true);
+        meta.addView(mLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        meta.addView(Miuix.label(this, "v" + HookEntry.MODULE_VERSION, 11f, Miuix.textSub(this), true));
+        heroCard.addView(meta);
+
+        LinearLayout mainRow = new LinearLayout(this);
+        mainRow.setOrientation(LinearLayout.HORIZONTAL);
+        mainRow.setGravity(Gravity.CENTER_VERTICAL);
+        mainRow.setPadding(0, Miuix.dp(this, 8), 0, 0);
+
+        LinearLayout mTexts = new LinearLayout(this);
+        mTexts.setOrientation(LinearLayout.VERTICAL);
+        masterTitle = Miuix.label(this, vEnabled ? "同步已开启" : "同步已关闭", 19f, Miuix.textMain(this), true);
+        mTexts.addView(masterTitle);
+        TextView mSub = Miuix.label(this, "开关变更自动保存 · 重启 OPPO 健康生效", 12f, Miuix.textSub(this), false);
+        mSub.setPadding(0, Miuix.dp(this, 3), 0, 0);
+        mTexts.addView(mSub);
+        mainRow.addView(mTexts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        final Miuix.Switch swMaster = new Miuix.Switch(this);
+        swMaster.setCheckedImmediate(vEnabled);
+        swMaster.setCheckedChangeListener(new Miuix.Switch.Listener() {
+            @Override
+            public void onCheckedChanged(Miuix.Switch view, boolean isChecked) {
+                vEnabled = isChecked;
+                draftValues.putBoolean("enabled", isChecked);
+                updateMasterUi(isChecked);
+                onSettingChanged(true);
+            }
+        });
+        LinearLayout.LayoutParams msLp = new LinearLayout.LayoutParams(Miuix.dp(this, 48), Miuix.dp(this, 28));
+        msLp.leftMargin = Miuix.dp(this, 12);
+        mainRow.addView(swMaster, msLp);
+        heroCard.addView(mainRow);
+        heroCard.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                swMaster.toggle();
+            }
+        });
+        root.addView(heroCard);
+
+        // 功能分组容器（总开关关闭时整体淡出）
+        featureGroups = new LinearLayout(this);
+        featureGroups.setOrientation(LinearLayout.VERTICAL);
+        featureGroups.setAlpha(vEnabled ? 1f : 0.48f);
+        root.addView(featureGroups);
+
+        // 分组 1：基础同步
+        featureGroups.addView(Miuix.smallTitle(this, "基础同步"));
+        LinearLayout basicCard = Miuix.card(this);
+
+        View dndRow = Miuix.splitSwitchRow(this, Miuix.ICON_MOON, 0xFF7C5CFC, 0x1F7C5CFC,
+                "勿扰同步", "手机与手表勿扰状态互相跟随 · 点击配置权限", vDnd,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        switchPage(PAGE_DND);
+                    }
+                },
+                new Miuix.SwitchRowListener() {
+                    @Override
                     public void onChanged(boolean checked) {
-                        vEnabled[0] = checked;
-                        draftValues.putBoolean("enabled", checked);
-                        LinearLayout texts = (LinearLayout) ((LinearLayout) masterRowRef).getChildAt(0);
-                        ((TextView) texts.getChildAt(0)).setText(checked ? "同步已开启" : "同步已关闭");
+                        setDndChecked(checked, true);
                     }
                 });
-        masterRowRef = masterRow;
-        LinearLayout masterTexts = (LinearLayout) ((LinearLayout) masterRow).getChildAt(0);
-        ((TextView) masterTexts.getChildAt(0)).setTextColor(0xFFFFFFFF);
-        ((TextView) masterTexts.getChildAt(0)).setTypeface(Typeface.DEFAULT_BOLD);
-        ((TextView) masterTexts.getChildAt(0)).setTextSize(20);
-        ((TextView) masterTexts.getChildAt(1)).setTextColor(0xFFB0B0AD);
-        ((Miuix.Switch) masterRow.getTag()).setDarkSurface(true);
-        summary.addView(masterRow);
+        swDndMain = (Miuix.Switch) dndRow.getTag();
+        basicCard.addView(dndRow);
+        Miuix.addDivider(this, basicCard, 62);
 
-        TextView featureHeading = new TextView(this);
-        featureHeading.setText("同步功能");
-        featureHeading.setTextSize(16);
-        featureHeading.setTypeface(Typeface.DEFAULT_BOLD);
-        featureHeading.setTextColor(Miuix.textMain(this));
-        featureHeading.setPadding(0, Miuix.dp(this, 28), 0, Miuix.dp(this, 12));
-        root.addView(featureHeading);
-        LinearLayout cardFn = Miuix.card(this);
-        cardFn.setElevation(0);
-        root.addView(cardFn);
-
-        final boolean[] vDnd = {draftValues.getBoolean("dnd_sync", uiPrefs.getBoolean("dnd_sync", true))};
-        cardFn.addView(homeSwitchRow("◔", "勿扰同步", "手机与手表勿扰状态互相跟随",
-                vDnd[0], new Miuix.SwitchRowListener() {
-                    public void onChanged(boolean checked) {
-                        vDnd[0] = checked;
-                        draftValues.putBoolean("dnd_sync", checked);
+        View alarmRow = Miuix.splitSwitchRow(this, Miuix.ICON_ALARM, 0xFFFF9500, 0x24FF9500,
+                "闹钟同步", "手表提醒，支持关闭和贪睡 · 点击配置识别", vAlarm,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        switchPage(PAGE_ALARM);
                     }
-                }));
-        Miuix.addDivider(this, cardFn);
-
-        View alarmRow = homeSwitchRow("◷", "闹钟同步", "手表提醒，支持关闭和贪睡",
-                savedInstanceState != null
-                        ? savedInstanceState.getBoolean("alarmChecked", uiPrefs.getBoolean("alarm_sync", true))
-                        : uiPrefs.getBoolean("alarm_sync", true), new Miuix.SwitchRowListener() {
+                },
+                new Miuix.SwitchRowListener() {
+                    @Override
                     public void onChanged(boolean checked) {
-                        alarmEdited = true;
-                        alarmEditRevision++;
+                        setAlarmChecked(checked, true);
                     }
                 });
-        alarmSwitch = (Miuix.Switch) alarmRow.getTag();
-        cardFn.addView(alarmRow);
-        Miuix.addDivider(this, cardFn);
+        swAlarmMain = (Miuix.Switch) alarmRow.getTag();
+        basicCard.addView(alarmRow);
+        Miuix.addDivider(this, basicCard, 62);
 
-        final boolean[] vFocus = {draftValues.getBoolean(Config.FLUID_SYNC_KEY, uiPrefs.getBoolean(Config.FLUID_SYNC_KEY,
-                uiPrefs.getBoolean(Config.AMAP_FLUID_KEY, Config.defaultAmapFluidSync())
-                        || uiPrefs.getBoolean(Config.FOCUS_FLUID_KEY, false)))};
-        final boolean[] vNativeSeedling = {draftValues.getBoolean(Config.NATIVE_SEEDLING_KEY,
-                uiPrefs.getBoolean(Config.NATIVE_SEEDLING_KEY, false))};
-        final boolean[] vCamera = {draftValues.getBoolean(Config.CAMERA_KEY, uiPrefs.getBoolean(Config.CAMERA_KEY, true))};
-        final boolean[] vBattery = {draftValues.getBoolean(Config.BATTERY_KEY, uiPrefs.getBoolean(Config.BATTERY_KEY, true))};
-        final boolean[] vMusic = {draftValues.getBoolean(Config.MUSIC_KEY, uiPrefs.getBoolean(Config.MUSIC_KEY, true))};
-        final boolean[] vAudioBridge = {draftValues.getBoolean(Config.AUDIO_BRIDGE_KEY, uiPrefs.getBoolean(Config.AUDIO_BRIDGE_KEY, true))};
-        final boolean[] vAudioPreferPhone = {draftValues.getBoolean(Config.AUDIO_PREFER_PHONE_KEY, uiPrefs.getBoolean(Config.AUDIO_PREFER_PHONE_KEY, true))};
-        final boolean[] vWatchCard = {draftValues.getBoolean(Config.WATCH_CARD_KEY, uiPrefs.getBoolean(Config.WATCH_CARD_KEY, true))};
-        final boolean[] vWatchLowBattery = {draftValues.getBoolean(Config.WATCH_LOW_BATTERY_KEY,
-                uiPrefs.getBoolean(Config.WATCH_LOW_BATTERY_KEY, false))};
-        final int[] vWatchLowBatteryThreshold = {Config.clampWatchLowBatteryThreshold(
-                draftValues.getInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY,
-                        uiPrefs.getInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY,
-                                Config.DEFAULT_WATCH_LOW_BATTERY_THRESHOLD)))};
-        final boolean[] vHourlyCharts = {draftValues.getBoolean(Config.HOURLY_CHARTS_KEY,
-                uiPrefs.getBoolean(Config.HOURLY_CHARTS_KEY, false))};
-        final boolean[] vAutoSnore = {draftValues.getBoolean(Config.AUTO_SNORE_KEY,
-                uiPrefs.getBoolean(Config.AUTO_SNORE_KEY, false))};
-        cardFn.addView(homeSwitchRow("◌", "多应用流体云", "同步高德、百度及其他应用的实时信息",
-                vFocus[0], new Miuix.SwitchRowListener() {
+        basicCard.addView(Miuix.iconSwitchRow(this, Miuix.ICON_BATTERY, 0xFF10B981, 0x2410B981,
+                "手机充满电提醒", null, "充满电时在手表上提醒", vBattery,
+                new Miuix.SwitchRowListener() {
+                    @Override
                     public void onChanged(boolean checked) {
-                        vFocus[0] = checked;
-                        draftValues.putBoolean(Config.FLUID_SYNC_KEY, checked);
-                    }
-                }));
-        Miuix.addDivider(this, cardFn);
-        cardFn.addView(homeSwitchRow("◇", "原生 Seedling 引擎（实验）",
-                "优先读取高德行程消息，缺少导航数据时使用超级岛。保存后重启 OPPO 健康",
-                vNativeSeedling[0], new Miuix.SwitchRowListener() {
-                    public void onChanged(boolean checked) {
-                        vNativeSeedling[0] = checked;
-                        draftValues.putBoolean(Config.NATIVE_SEEDLING_KEY, checked);
-                    }
-                }));
-        Miuix.addDivider(this, cardFn);
-        cardFn.addView(homeSwitchRow("◎", "手表相机", "在手表上取景和控制手机相机",
-                vCamera[0], new Miuix.SwitchRowListener() {
-                    public void onChanged(boolean checked) {
-                        vCamera[0] = checked;
-                        draftValues.putBoolean(Config.CAMERA_KEY, checked);
-                    }
-                }));
-        Miuix.addDivider(this, cardFn);
-        cardFn.addView(homeSwitchRow("▣", "手机充满电提醒", "充满电时在手表上提醒",
-                vBattery[0], new Miuix.SwitchRowListener() {
-                    public void onChanged(boolean checked) {
-                        vBattery[0] = checked;
+                        vBattery = checked;
                         draftValues.putBoolean(Config.BATTERY_KEY, checked);
+                        onSettingChanged(true);
                     }
                 }));
-        Miuix.addDivider(this, cardFn);
-        cardFn.addView(homeSwitchRow("♫", "音乐控制兼容", "允许手表控制更多音乐应用",
-                vMusic[0], new Miuix.SwitchRowListener() {
+        Miuix.addDivider(this, basicCard, 62);
+
+        basicCard.addView(Miuix.iconSwitchRow(this, Miuix.ICON_MUSIC, 0xFFF43F5E, 0x1FF43F5E,
+                "音乐控制兼容", null, "允许手表控制更多音乐应用", vMusic,
+                new Miuix.SwitchRowListener() {
+                    @Override
                     public void onChanged(boolean checked) {
-                        vMusic[0] = checked;
+                        vMusic = checked;
                         draftValues.putBoolean(Config.MUSIC_KEY, checked);
+                        onSettingChanged(true);
                     }
                 }));
-        final LinearLayout audioSubContainer = new LinearLayout(this);
-        audioSubContainer.setOrientation(LinearLayout.VERTICAL);
-        audioSubContainer.setVisibility(vAudioBridge[0] ? View.VISIBLE : View.GONE);
-        Miuix.addDivider(this, audioSubContainer);
-        View audioPreferRow = homeSwitchRow("🎧", "手表接听优先手机设备", "手表接听时优先用耳机，无耳机用听筒",
-                vAudioPreferPhone[0], new Miuix.SwitchRowListener() {
+        featureGroups.addView(basicCard);
+
+        // 分组 2：流体云与实时活动
+        featureGroups.addView(Miuix.smallTitle(this, "流体云与实时活动"));
+        LinearLayout fluidCard = Miuix.card(this);
+
+        fluidCard.addView(Miuix.iconSwitchRow(this, Miuix.ICON_CLOUD, 0xFF3482FF, 0x1F3482FF,
+                "多应用流体云", null, "同步高德、百度及其他应用的实时信息", vFluid,
+                new Miuix.SwitchRowListener() {
+                    @Override
                     public void onChanged(boolean checked) {
-                        vAudioPreferPhone[0] = checked;
+                        vFluid = checked;
+                        draftValues.putBoolean(Config.FLUID_SYNC_KEY, checked);
+                        onSettingChanged(true);
+                    }
+                }));
+        Miuix.addDivider(this, fluidCard, 62);
+
+        fluidCard.addView(Miuix.iconSwitchRow(this, Miuix.ICON_SPARKLE, 0xFF0EA5E9, 0x210EA5E9,
+                "原生 Seedling 引擎", "实验", "优先读取高德行程消息，缺少导航数据时使用超级岛", vNativeSeedling,
+                new Miuix.SwitchRowListener() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        vNativeSeedling = checked;
+                        draftValues.putBoolean(Config.NATIVE_SEEDLING_KEY, checked);
+                        onSettingChanged(true);
+                    }
+                }));
+        featureGroups.addView(fluidCard);
+
+        // 分组 3：通话、相机与互联
+        featureGroups.addView(Miuix.smallTitle(this, "通话、相机与互联"));
+        LinearLayout interCard = Miuix.card(this);
+
+        interCard.addView(Miuix.iconSwitchRow(this, Miuix.ICON_CAMERA, 0xFF3B82F6, 0x1F3B82F6,
+                "手表相机", null, "在手表上取景和控制手机相机", vCamera,
+                new Miuix.SwitchRowListener() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        vCamera = checked;
+                        draftValues.putBoolean(Config.CAMERA_KEY, checked);
+                        onSettingChanged(true);
+                    }
+                }));
+        Miuix.addDivider(this, interCard, 62);
+
+        final LinearLayout audioSubWrap = new LinearLayout(this);
+        audioSubWrap.setOrientation(LinearLayout.VERTICAL);
+        audioSubWrap.setVisibility(vAudioBridge ? View.VISIBLE : View.GONE);
+        Miuix.addDivider(this, audioSubWrap, 62);
+        View audioPreferRow = Miuix.switchRow(this, "手表接听优先手机设备",
+                "优先用耳机，无耳机用听筒", vAudioPreferPhone,
+                new Miuix.SwitchRowListener() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        vAudioPreferPhone = checked;
                         draftValues.putBoolean(Config.AUDIO_PREFER_PHONE_KEY, checked);
+                        onSettingChanged(true);
                     }
                 });
-        audioPreferRow.setPadding(audioPreferRow.getPaddingLeft() + Miuix.dp(this, 16),
-                audioPreferRow.getPaddingTop(), audioPreferRow.getPaddingRight(),
-                audioPreferRow.getPaddingBottom());
-        audioSubContainer.addView(audioPreferRow);
+        audioPreferRow.setPadding(Miuix.dp(this, 62), Miuix.dp(this, 12),
+                Miuix.dp(this, 16), Miuix.dp(this, 12));
+        audioSubWrap.addView(audioPreferRow);
 
-        Miuix.addDivider(this, cardFn);
-        cardFn.addView(homeSwitchRow("☏", "通话音频切换", "在手表上切换手机通话音频输出源",
-                vAudioBridge[0], new Miuix.SwitchRowListener() {
+        interCard.addView(Miuix.iconSwitchRow(this, Miuix.ICON_PHONE, 0xFF14B8A6, 0x2114B8A6,
+                "通话音频切换", null, "在手表上切换手机通话音频输出源", vAudioBridge,
+                new Miuix.SwitchRowListener() {
+                    @Override
                     public void onChanged(boolean checked) {
-                        vAudioBridge[0] = checked;
+                        vAudioBridge = checked;
                         draftValues.putBoolean(Config.AUDIO_BRIDGE_KEY, checked);
-                        audioSubContainer.setVisibility(checked ? View.VISIBLE : View.GONE);
+                        audioSubWrap.setVisibility(checked ? View.VISIBLE : View.GONE);
+                        onSettingChanged(true);
                     }
                 }));
-        cardFn.addView(audioSubContainer);
-        Miuix.addDivider(this, cardFn);
-        cardFn.addView(homeSwitchRow("◫", "融合设备中心手表卡", "在小米融合设备中心显示手表电量与查找手表",
-                vWatchCard[0], new Miuix.SwitchRowListener() {
+        interCard.addView(audioSubWrap);
+        Miuix.addDivider(this, interCard, 62);
+
+        interCard.addView(Miuix.iconSwitchRow(this, Miuix.ICON_WATCH, 0xFF6366F1, 0x1F6366F1,
+                "融合设备中心手表卡", null, "显示手表电量与查找手表", vWatchCard,
+                new Miuix.SwitchRowListener() {
+                    @Override
                     public void onChanged(boolean checked) {
-                        vWatchCard[0] = checked;
+                        vWatchCard = checked;
                         draftValues.putBoolean(Config.WATCH_CARD_KEY, checked);
+                        onSettingChanged(true);
                     }
                 }));
-        final LinearLayout lowBatSubContainer = new LinearLayout(this);
-        lowBatSubContainer.setOrientation(LinearLayout.VERTICAL);
-        lowBatSubContainer.setVisibility(vWatchLowBattery[0] ? View.VISIBLE : View.GONE);
-        Miuix.addDivider(this, lowBatSubContainer);
-        LinearLayout lowBatPanel = new LinearLayout(this);
-        lowBatPanel.setOrientation(LinearLayout.VERTICAL);
-        lowBatPanel.setPadding(Miuix.dp(this, 68), Miuix.dp(this, 10),
-                Miuix.dp(this, 18), Miuix.dp(this, 12));
-        LinearLayout lowBatHeader = new LinearLayout(this);
-        lowBatHeader.setOrientation(LinearLayout.HORIZONTAL);
-        lowBatHeader.setGravity(Gravity.CENTER_VERTICAL);
-        TextView lowBatLabel = label("提醒阈值", 13, Miuix.textMain(this), false);
-        lowBatHeader.addView(lowBatLabel, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        final EditText lowBatInput = Miuix.edit(this, String.valueOf(vWatchLowBatteryThreshold[0]));
-        lowBatInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        Miuix.addDivider(this, interCard, 62);
+
+        // 低电量提醒 + 阈值滑块子面板
+        final LinearLayout lowBatSubWrap = new LinearLayout(this);
+        lowBatSubWrap.setOrientation(LinearLayout.VERTICAL);
+        lowBatSubWrap.setVisibility(vWatchLowBattery ? View.VISIBLE : View.GONE);
+        Miuix.addDivider(this, lowBatSubWrap, 62);
+
+        LinearLayout sliderPanel = new LinearLayout(this);
+        sliderPanel.setOrientation(LinearLayout.VERTICAL);
+        sliderPanel.setPadding(Miuix.dp(this, 62), Miuix.dp(this, 10),
+                Miuix.dp(this, 16), Miuix.dp(this, 14));
+
+        LinearLayout sliderHead = new LinearLayout(this);
+        sliderHead.setOrientation(LinearLayout.HORIZONTAL);
+        sliderHead.setGravity(Gravity.CENTER_VERTICAL);
+        sliderHead.addView(Miuix.label(this, "提醒阈值", 13f, Miuix.textMain(this), true),
+                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout numWrap = new LinearLayout(this);
+        numWrap.setOrientation(LinearLayout.HORIZONTAL);
+        numWrap.setGravity(Gravity.CENTER_VERTICAL);
+        numWrap.setPadding(Miuix.dp(this, 8), Miuix.dp(this, 3), Miuix.dp(this, 8), Miuix.dp(this, 3));
+        GradientDrawable numBg = new GradientDrawable();
+        numBg.setColor(Miuix.surfaceHigh(this));
+        numBg.setCornerRadius(Miuix.dp(this, 10));
+        numWrap.setBackground(numBg);
+
+        lowBatInput = new EditText(this);
+        lowBatInput.setText(String.valueOf(vWatchLowBatteryThreshold));
+        lowBatInput.setTextSize(13f);
+        lowBatInput.setTypeface(Typeface.DEFAULT_BOLD);
+        lowBatInput.setTextColor(Miuix.textMain(this));
         lowBatInput.setGravity(Gravity.CENTER);
         lowBatInput.setSingleLine(true);
+        lowBatInput.setInputType(InputType.TYPE_CLASS_NUMBER);
         lowBatInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3)});
-        LinearLayout.LayoutParams lowBatInputLp = new LinearLayout.LayoutParams(
-                Miuix.dp(this, 72), LinearLayout.LayoutParams.WRAP_CONTENT);
-        lowBatInputLp.rightMargin = Miuix.dp(this, 6);
-        lowBatHeader.addView(lowBatInput, lowBatInputLp);
-        TextView lowBatUnit = label("%", 13, Miuix.textMain(this), true);
-        lowBatHeader.addView(lowBatUnit);
-        lowBatPanel.addView(lowBatHeader);
-        TextView lowBatNote = label(
-                "支持 1%～100% 自定义填写（默认 20%）。开启后会每 12 分钟后台轮询查询手表电量，略微增加手表耗电；关闭后仅下拉设备中心时按需刷新。",
-                11, Miuix.textSub(this), false);
-        LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        noteLp.topMargin = Miuix.dp(this, 6);
-        lowBatPanel.addView(lowBatNote, noteLp);
-        lowBatSubContainer.addView(lowBatPanel);
+        lowBatInput.setBackground(null);
+        lowBatInput.setPadding(0, 0, 0, 0);
+        numWrap.addView(lowBatInput, new LinearLayout.LayoutParams(
+                Miuix.dp(this, 38), LinearLayout.LayoutParams.WRAP_CONTENT));
+        numWrap.addView(Miuix.label(this, "%", 12f, Miuix.textSub(this), false));
+        sliderHead.addView(numWrap);
+        sliderPanel.addView(sliderHead);
 
-        Miuix.addDivider(this, cardFn);
-        final View lowBatSwitchRow = homeSwitchRow("⚡", "手表低电量提醒",
-                "电量 ≤ " + vWatchLowBatteryThreshold[0] + "% 时手机通知；每 12 分钟后台查一次电量（略微影响耗电）",
-                vWatchLowBattery[0], new Miuix.SwitchRowListener() {
+        lowBatSeekBar = new SeekBar(this);
+        lowBatSeekBar.setMax(99); // 0..99 对应 1%..100%
+        lowBatSeekBar.setProgress(vWatchLowBatteryThreshold - 1);
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        sbLp.topMargin = Miuix.dp(this, 8);
+        sliderPanel.addView(lowBatSeekBar, sbLp);
+        lowBatSubWrap.addView(sliderPanel);
+
+        View lowBatRow = Miuix.iconSwitchRow(this, Miuix.ICON_BOLT, 0xFFF59E0B, 0x24F59E0B,
+                "手表低电量提醒", null, lowBatSubtitle(vWatchLowBatteryThreshold), vWatchLowBattery,
+                new Miuix.SwitchRowListener() {
+                    @Override
                     public void onChanged(boolean checked) {
-                        vWatchLowBattery[0] = checked;
+                        vWatchLowBattery = checked;
                         draftValues.putBoolean(Config.WATCH_LOW_BATTERY_KEY, checked);
-                        lowBatSubContainer.setVisibility(checked ? View.VISIBLE : View.GONE);
+                        lowBatSubWrap.setVisibility(checked ? View.VISIBLE : View.GONE);
+                        onSettingChanged(true);
                     }
                 });
-        final TextView lowBatSubtitleView = (TextView) ((LinearLayout) ((LinearLayout) lowBatSwitchRow).getChildAt(1)).getChildAt(1);
+        lowBatSubtitleView = findSubtitleView(lowBatRow);
+        interCard.addView(lowBatRow);
+        interCard.addView(lowBatSubWrap);
+        featureGroups.addView(interCard);
+
+        lowBatSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser) {
+                    return;
+                }
+                int val = Config.clampWatchLowBatteryThreshold(progress + 1);
+                applyLowBatThreshold(val, true, false);
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                onSettingChanged(false);
+            }
+        });
+
         lowBatInput.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
@@ -347,366 +718,450 @@ public class ConfigActivity extends Activity {
 
             @Override
             public void afterTextChanged(Editable s) {
+                if (isBindingUi) {
+                    return;
+                }
                 String raw = s == null ? "" : s.toString().trim();
                 if (raw.isEmpty()) {
                     return;
                 }
                 try {
                     int val = Config.clampWatchLowBatteryThreshold(Integer.parseInt(raw));
-                    vWatchLowBatteryThreshold[0] = val;
-                    draftValues.putInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY, val);
-                    lowBatSubtitleView.setText("电量 ≤ " + val + "% 时手机通知；每 12 分钟后台查一次电量（略微影响耗电）");
+                    applyLowBatThreshold(val, false, true);
+                    onSettingChanged(false);
                 } catch (NumberFormatException ignored) {
                 }
             }
         });
-        cardFn.addView(lowBatSwitchRow);
-        cardFn.addView(lowBatSubContainer);
-        Miuix.addDivider(this, cardFn);
-        cardFn.addView(homeSwitchRow("▥", "24 小时分时图（实验）", "仅作用于图表界面；关闭时保持原样",
-                vHourlyCharts[0], new Miuix.SwitchRowListener() {
+
+        // 分组 4：健康与实验功能
+        featureGroups.addView(Miuix.smallTitle(this, "健康与实验功能"));
+        LinearLayout expCard = Miuix.card(this);
+
+        expCard.addView(Miuix.iconSwitchRow(this, Miuix.ICON_CHART, 0xFFEC4899, 0x1FEC4899,
+                "24 小时分时图", "实验", "仅作用于图表界面；关闭时保持原样", vHourlyCharts,
+                new Miuix.SwitchRowListener() {
+                    @Override
                     public void onChanged(boolean checked) {
-                        vHourlyCharts[0] = checked;
+                        vHourlyCharts = checked;
                         draftValues.putBoolean(Config.HOURLY_CHARTS_KEY, checked);
+                        onSettingChanged(true);
                     }
                 }));
-        Miuix.addDivider(this, cardFn);
-        cardFn.addView(homeSwitchRow("☾", "入睡自动鼾声监测（实验）",
-                "手表开启睡眠模式时自动启动手机鼾声监测（需授予后台弹出界面、锁屏显示和麦克风权限；默认关闭）",
-                vAutoSnore[0], new Miuix.SwitchRowListener() {
+        Miuix.addDivider(this, expCard, 62);
+
+        expCard.addView(Miuix.iconSwitchRow(this, Miuix.ICON_MIC, 0xFF8B5CF6, 0x218B5CF6,
+                "入睡自动鼾声监测", "实验", "手表开启睡眠模式时自动启动手机鼾声监测", vAutoSnore,
+                new Miuix.SwitchRowListener() {
+                    @Override
                     public void onChanged(boolean checked) {
-                        vAutoSnore[0] = checked;
+                        vAutoSnore = checked;
                         draftValues.putBoolean(Config.AUTO_SNORE_KEY, checked);
+                        onSettingChanged(true);
                     }
                 }));
+        featureGroups.addView(expCard);
 
-        LinearLayout moreCard = Miuix.card(this);
-        moreCard.setElevation(0);
-        LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        moreParams.topMargin = Miuix.dp(this, 12);
-        root.addView(moreCard, moreParams);
-        LinearLayout moreRow = Miuix.row(this);
-        moreRow.setMinimumHeight(Miuix.dp(this, 70));
-        TextView moreIcon = icon("⚙");
-        moreRow.addView(moreIcon);
-        LinearLayout moreText = new LinearLayout(this);
-        moreText.setOrientation(LinearLayout.VERTICAL);
-        TextView moreTitle = label("更多设置", 14, Miuix.textMain(this), true);
-        moreText.addView(moreTitle);
-        TextView moreSub = label("闹钟识别、权限与诊断工具", 11, Miuix.textSub(this), false);
-        moreSub.setPadding(0, Miuix.dp(this, 4), 0, 0);
-        moreText.addView(moreSub);
-        LinearLayout.LayoutParams moreTextParams = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        moreTextParams.leftMargin = Miuix.dp(this, 13);
-        moreRow.addView(moreText, moreTextParams);
-        moreRow.addView(label("›", 24, Miuix.textSub(this), false));
-        moreRow.setContentDescription("更多设置，闹钟识别、权限与诊断工具");
-        moreRow.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                showSettingsPage(true);
-            }
-        });
-        moreCard.addView(moreRow);
+        TextView autoFoot = Miuix.label(this, "所有修改将自动保存 · 重启 OPPO 健康后生效",
+                11.5f, Miuix.textTertiary(this), false);
+        autoFoot.setGravity(Gravity.CENTER);
+        autoFoot.setPadding(Miuix.dp(this, 24), Miuix.dp(this, 18), Miuix.dp(this, 24), Miuix.dp(this, 6));
+        root.addView(autoFoot);
 
-        TextView back = label("‹  返回", 16, Miuix.textMain(this), true);
-        back.setPadding(0, Miuix.dp(this, 8), 0, Miuix.dp(this, 12));
-        back.setMinHeight(Miuix.dp(this, 48));
-        back.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                showSettingsPage(false);
-            }
-        });
-        settingsRoot.addView(back);
-        TextView settingsTitle = label("更多设置", 28, Miuix.textMain(this), true);
-        settingsTitle.setPadding(0, Miuix.dp(this, 8), 0, Miuix.dp(this, 8));
-        settingsRoot.addView(settingsTitle);
+        return root;
+    }
 
-        LinearLayout footer = new LinearLayout(this);
-        footer.setOrientation(LinearLayout.VERTICAL);
-        footer.setPadding(pad, Miuix.dp(this, 10), pad, Miuix.dp(this, 12));
-        screen.addView(footer);
-        Button save = Miuix.primaryButton(this, "保存并生效");
-        footer.addView(save, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Miuix.dp(this, 52)));
-        saveFeedback = label("设置需保存后生效", 11, Miuix.textSub(this), false);
-        saveFeedback.setGravity(Gravity.CENTER);
-        saveFeedback.setMaxLines(2);
-        saveFeedback.setEllipsize(TextUtils.TruncateAt.END);
-        saveFeedback.setPadding(0, Miuix.dp(this, 7), 0, 0);
-        saveFeedback.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                showSettingsPage(true);
-            }
-        });
-        footer.addView(saveFeedback);
+    /* ---------------- 页面构建：勿扰同步二级页 ---------------- */
 
-        /* ---------- 闹钟识别 ---------- */
-        settingsRoot.addView(Miuix.sectionTitle(this, "闹钟识别"));
-        LinearLayout cardAlarm = Miuix.card(this);
-        settingsRoot.addView(cardAlarm);
+    private LinearLayout buildDndDetailPage() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(0, Miuix.dp(this, 58), 0, Miuix.dp(this, 42));
 
-        final boolean[] vAny = {draftValues.getBoolean("any_package", uiPrefs.getBoolean("any_package", true))};
-        cardAlarm.addView(Miuix.switchRow(this, "按通知类别识别", "识别所有应用的闹钟通知，兼容性最好",
-                vAny[0], new Miuix.SwitchRowListener() {
+        TextView largeTitle = Miuix.label(this, "勿扰同步", 31f, Miuix.textMain(this), true);
+        largeTitle.setPadding(Miuix.dp(this, 24), Miuix.dp(this, 4), Miuix.dp(this, 24), Miuix.dp(this, 6));
+        root.addView(largeTitle);
+
+        TextView subtitle = Miuix.label(this, "手机与手表勿扰状态双向跟随及权限配置", 13f, Miuix.textSub(this), false);
+        subtitle.setPadding(Miuix.dp(this, 24), 0, Miuix.dp(this, 24), Miuix.dp(this, 14));
+        root.addView(subtitle);
+
+        LinearLayout enableCard = Miuix.card(this);
+        View enableRow = Miuix.switchRow(this, "启用勿扰同步", "变更后自动保存并同步到主列表",
+                vDnd, new Miuix.SwitchRowListener() {
+                    @Override
                     public void onChanged(boolean checked) {
-                        vAny[0] = checked;
-                        draftValues.putBoolean("any_package", checked);
+                        setDndChecked(checked, false);
                     }
-                }));
-        Miuix.addDivider(this, cardAlarm);
+                });
+        swDndDetail = (Miuix.Switch) enableRow.getTag();
+        enableCard.addView(enableRow);
+        root.addView(enableCard);
 
-        LinearLayout pkgRow = Miuix.row(this);
-        pkgRow.setOrientation(LinearLayout.VERTICAL);
-        TextView pkgLabel = new TextView(this);
-        pkgLabel.setText("应用白名单");
-        pkgLabel.setTextSize(16);
-        pkgLabel.setTextColor(Miuix.textMain(this));
-        pkgRow.addView(pkgLabel);
-        TextView pkgHint = new TextView(this);
-        pkgHint.setText("关闭上一项后生效，多个包名用逗号分隔");
-        pkgHint.setTextSize(13);
-        pkgHint.setTextColor(Miuix.textSub(this));
-        pkgHint.setPadding(0, Miuix.dp(this, 2), 0, Miuix.dp(this, 8));
-        pkgRow.addView(pkgHint);
-        final EditText editPkgs = Miuix.edit(this,
-                savedInstanceState != null
-                        ? savedInstanceState.getString("clockPackages",
-                                uiPrefs.getString("clock_pkgs", Config.DEFAULT_CLOCK_PKGS))
-                        : uiPrefs.getString("clock_pkgs", Config.DEFAULT_CLOCK_PKGS));
-        clockPackagesInput = editPkgs;
-        pkgRow.addView(editPkgs);
-        cardAlarm.addView(pkgRow);
-
-        /* ---------- 勿扰权限 ---------- */
-        settingsRoot.addView(Miuix.sectionTitle(this, "勿扰权限"));
-        LinearLayout cardPerm = Miuix.card(this);
-        settingsRoot.addView(cardPerm);
-
-        final boolean[] vRoot = {draftValues.getBoolean("root_fallback", uiPrefs.getBoolean("root_fallback", true))};
-        cardPerm.addView(Miuix.switchRow(this, "Root 兜底",
-                "未获授权时通过 Root 命令写入勿扰状态",
-                vRoot[0], new Miuix.SwitchRowListener() {
+        root.addView(Miuix.smallTitle(this, "勿扰权限"));
+        LinearLayout permCard = Miuix.card(this);
+        permCard.addView(Miuix.switchRow(this, "Root 兜底", "未获授权时通过 Root 命令写入勿扰状态",
+                vRootFallback, new Miuix.SwitchRowListener() {
+                    @Override
                     public void onChanged(boolean checked) {
-                        vRoot[0] = checked;
+                        vRootFallback = checked;
                         draftValues.putBoolean("root_fallback", checked);
+                        onSettingChanged(true);
                     }
                 }));
+        Miuix.addDivider(this, permCard);
 
-        Button btnGrant = Miuix.button(this, "授权勿扰访问");
-        Button btnTest = Miuix.button(this, "测试开关");
-        cardPerm.addView(Miuix.buttonPair(this, btnGrant, btnTest));
+        Button btnGrant = Miuix.secondaryButton(this, "授权勿扰访问");
+        Button btnTest = Miuix.secondaryButton(this, "测试开关");
+        permCard.addView(Miuix.buttonPair(this, btnGrant, btnTest));
+        root.addView(permCard);
 
-        /* ---------- 状态 ---------- */
-        settingsRoot.addView(Miuix.sectionTitle(this, "状态"));
-        LinearLayout cardStat = Miuix.card(this);
-        settingsRoot.addView(cardStat);
-
-        status = new TextView(this);
-        status.setTextSize(12);
-        status.setTypeface(Typeface.MONOSPACE);
-        status.setTextColor(Miuix.textMain(this));
-        status.setText("暂无数据。模块初次使用请先「保存并生效」，再重启 OPPO 健康。");
-        int sh = Miuix.dp(this, 16);
-        status.setPadding(sh, Miuix.dp(this, 14), sh, Miuix.dp(this, 14));
-        cardStat.addView(status);
-
-        Button btnDiag = Miuix.button(this, "运行状态");
-        LinearLayout diagWrap = new LinearLayout(this);
-        diagWrap.setPadding(Miuix.dp(this, 16), Miuix.dp(this, 4),
-                Miuix.dp(this, 16), Miuix.dp(this, 12));
-        diagWrap.addView(btnDiag, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        cardStat.addView(diagWrap);
-
-        /* ---------- 维护 ---------- */
-        settingsRoot.addView(Miuix.sectionTitle(this, "维护"));
-        LinearLayout cardTool = Miuix.card(this);
-        settingsRoot.addView(cardTool);
-
-        cardTool.addView(Miuix.noteRow(this,
-                "模块未生效时，按顺序尝试以下操作。"));
-
-        Button btnLsp = Miuix.button(this, "检查作用域");
-        Button btnLogs = Miuix.button(this, "完整日志");
-        cardTool.addView(Miuix.buttonPair(this, btnLsp, btnLogs));
-
-        Button btnDb = Miuix.button(this, "查询作用域数据库");
-        LinearLayout dbWrap = new LinearLayout(this);
-        dbWrap.setPadding(Miuix.dp(this, 16), Miuix.dp(this, 4),
-                Miuix.dp(this, 16), Miuix.dp(this, 12));
-        dbWrap.addView(btnDb, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        cardTool.addView(dbWrap);
-
-        /* ---------- 事件 ---------- */
         btnGrant.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                autoGrantAndCheck();
+                autoGrantDndAccess();
             }
         });
-
         btnTest.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                runAsync("cmd notification set_dnd priority && sleep 3 && cmd notification set_dnd off",
-                        "勿扰应先开启 3 秒再自动关闭");
+                testDndToggle();
             }
         });
 
-        btnDiag.setOnClickListener(new View.OnClickListener() {
+        return root;
+    }
+
+    /* ---------------- 页面构建：闹钟同步二级页 ---------------- */
+
+    private LinearLayout buildAlarmDetailPage() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(0, Miuix.dp(this, 58), 0, Miuix.dp(this, 42));
+
+        TextView largeTitle = Miuix.label(this, "闹钟同步", 31f, Miuix.textMain(this), true);
+        largeTitle.setPadding(Miuix.dp(this, 24), Miuix.dp(this, 4), Miuix.dp(this, 24), Miuix.dp(this, 6));
+        root.addView(largeTitle);
+
+        TextView subtitle = Miuix.label(this, "手表闹钟提醒、贪睡与识别规则设置", 13f, Miuix.textSub(this), false);
+        subtitle.setPadding(Miuix.dp(this, 24), 0, Miuix.dp(this, 24), Miuix.dp(this, 14));
+        root.addView(subtitle);
+
+        LinearLayout enableCard = Miuix.card(this);
+        View enableRow = Miuix.switchRow(this, "启用闹钟同步", "变更后自动保存并同步到主列表",
+                vAlarm, new Miuix.SwitchRowListener() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        setAlarmChecked(checked, false);
+                    }
+                });
+        swAlarmDetail = (Miuix.Switch) enableRow.getTag();
+        enableCard.addView(enableRow);
+        root.addView(enableCard);
+
+        root.addView(Miuix.smallTitle(this, "闹钟识别"));
+        LinearLayout recogCard = Miuix.card(this);
+        recogCard.addView(Miuix.switchRow(this, "按通知类别识别", "识别所有应用的闹钟通知，兼容性最好",
+                vAnyPkg, new Miuix.SwitchRowListener() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        vAnyPkg = checked;
+                        draftValues.putBoolean("any_package", checked);
+                        onSettingChanged(true);
+                    }
+                }));
+        Miuix.addDivider(this, recogCard);
+
+        LinearLayout fieldWrap = new LinearLayout(this);
+        fieldWrap.setOrientation(LinearLayout.VERTICAL);
+        fieldWrap.setPadding(Miuix.dp(this, 16), Miuix.dp(this, 12), Miuix.dp(this, 16), Miuix.dp(this, 15));
+        fieldWrap.addView(Miuix.label(this, "应用白名单", 14.5f, Miuix.textMain(this), true));
+        TextView hint = Miuix.label(this, "关闭上一项后生效，多个包名用逗号分隔", 12f, Miuix.textSub(this), false);
+        hint.setPadding(0, Miuix.dp(this, 2), 0, Miuix.dp(this, 10));
+        fieldWrap.addView(hint);
+
+        clockPackagesInput = Miuix.edit(this, vClockPkgs);
+        clockPackagesInput.setTypeface(Typeface.MONOSPACE);
+        clockPackagesInput.setTextSize(12f);
+        clockPackagesInput.addTextChangedListener(new TextWatcher() {
             @Override
-            public void onClick(View v) {
-                showDiag();
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (isBindingUi) {
+                    return;
+                }
+                vClockPkgs = s == null ? "" : s.toString().trim();
+                onSettingChanged(false);
             }
         });
+        fieldWrap.addView(clockPackagesInput);
+        recogCard.addView(fieldWrap);
+        root.addView(recogCard);
 
-        btnLsp.setOnClickListener(new View.OnClickListener() {
+        return root;
+    }
+
+    /* ---------------- 页面切换与 UI 状态同步 ---------------- */
+
+    private void switchPage(int page) {
+        boolean isSub = (page == PAGE_DND || page == PAGE_ALARM || page == PAGE_DONATE);
+        if (!isSub) {
+            prevMainTab = page;
+        } else if (page == PAGE_DND || page == PAGE_ALARM) {
+            prevMainTab = PAGE_HOME;
+        } else {
+            prevMainTab = PAGE_ABOUT;
+        }
+        currentPage = page;
+
+        pageHome.setVisibility(page == PAGE_HOME ? View.VISIBLE : View.GONE);
+        pageAbout.setVisibility(page == PAGE_ABOUT ? View.VISIBLE : View.GONE);
+        pageDnd.setVisibility(page == PAGE_DND ? View.VISIBLE : View.GONE);
+        pageAlarm.setVisibility(page == PAGE_ALARM ? View.VISIBLE : View.GONE);
+        pageDonate.setVisibility(page == PAGE_DONATE ? View.VISIBLE : View.GONE);
+
+        backBtn.setVisibility(isSub ? View.VISIBLE : View.GONE);
+        heartBtn.setVisibility(page == PAGE_ABOUT ? View.VISIBLE : View.GONE);
+
+        String title;
+        switch (page) {
+            case PAGE_ABOUT:
+                title = "关于";
+                break;
+            case PAGE_DND:
+                title = "勿扰同步";
+                break;
+            case PAGE_ALARM:
+                title = "闹钟同步";
+                break;
+            case PAGE_DONATE:
+                title = "捐赠与支持";
+                break;
+            default:
+                title = "OHealthBridge";
+                break;
+        }
+        topBarTitle.setText(title);
+
+        if (navBar != null) {
+            if (!isSub) {
+                navBar.setActiveTab(page == PAGE_ABOUT
+                        ? LiquidGlassNavBar.TAB_ABOUT
+                        : LiquidGlassNavBar.TAB_HOME, true);
+                navBar.animate().alpha(1f).translationY(0f).setDuration(200L).start();
+                navBar.setVisibility(View.VISIBLE);
+            } else {
+                navBar.animate().alpha(0f).translationY(Miuix.dp(this, 18)).setDuration(180L).start();
+                navBar.setVisibility(View.GONE);
+            }
+        }
+
+        if (toastView != null) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) toastView.getLayoutParams();
+            lp.bottomMargin = Miuix.dp(this, isSub ? 32 : 96);
+            toastView.setLayoutParams(lp);
+        }
+
+        ScrollView active = activeScrollView();
+        if (active != null) {
+            updateTopBarScrollState(active.getScrollY());
+        }
+        if (backdropHost != null) {
+            backdropHost.invalidate();
+        }
+    }
+
+    private ScrollView activeScrollView() {
+        switch (currentPage) {
+            case PAGE_ABOUT:
+                return pageAbout;
+            case PAGE_DND:
+                return pageDnd;
+            case PAGE_ALARM:
+                return pageAlarm;
+            case PAGE_DONATE:
+                return pageDonate;
+            default:
+                return pageHome;
+        }
+    }
+
+    private void updateTopBarScrollState(int scrollY) {
+        boolean scrolled = scrollY > Miuix.dp(this, 24);
+        int bg = Miuix.dark(this) ? 0xCC000000 : 0xD1F7F7F7;
+        topBar.setBackgroundColor(scrolled ? bg : 0x00000000);
+        topBarTitle.setAlpha(scrolled ? 1f : 0f);
+        topBarDivider.setAlpha(scrolled ? 1f : 0f);
+    }
+
+    private void updateMasterUi(boolean enabled) {
+        if (masterTitle != null) {
+            masterTitle.setText(enabled ? "同步已开启" : "同步已关闭");
+        }
+        if (masterDot != null && masterDot.getBackground() instanceof GradientDrawable) {
+            ((GradientDrawable) masterDot.getBackground()).setColor(
+                    enabled ? Miuix.statusOk() : Miuix.statusOff());
+        }
+        if (featureGroups != null) {
+            featureGroups.setAlpha(enabled ? 1f : 0.48f);
+        }
+    }
+
+    private void setDndChecked(boolean checked, boolean fromMain) {
+        vDnd = checked;
+        draftValues.putBoolean("dnd_sync", checked);
+        if (fromMain && swDndDetail != null && swDndDetail.isChecked() != checked) {
+            swDndDetail.setCheckedImmediate(checked);
+        } else if (!fromMain && swDndMain != null && swDndMain.isChecked() != checked) {
+            swDndMain.setCheckedImmediate(checked);
+        }
+        onSettingChanged(true);
+    }
+
+    private void setAlarmChecked(boolean checked, boolean fromMain) {
+        vAlarm = checked;
+        alarmEdited = true;
+        alarmEditRevision++;
+        if (fromMain && swAlarmDetail != null && swAlarmDetail.isChecked() != checked) {
+            swAlarmDetail.setCheckedImmediate(checked);
+        } else if (!fromMain && swAlarmMain != null && swAlarmMain.isChecked() != checked) {
+            swAlarmMain.setCheckedImmediate(checked);
+        }
+        onSettingChanged(true);
+    }
+
+    private void applyLowBatThreshold(int val, boolean updateInput, boolean updateSeekBar) {
+        vWatchLowBatteryThreshold = val;
+        draftValues.putInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY, val);
+        if (lowBatSubtitleView != null) {
+            lowBatSubtitleView.setText(lowBatSubtitle(val));
+        }
+        boolean oldBinding = isBindingUi;
+        isBindingUi = true;
+        if (updateInput && lowBatInput != null) {
+            String text = String.valueOf(val);
+            lowBatInput.setText(text);
+            lowBatInput.setSelection(text.length());
+        }
+        if (updateSeekBar && lowBatSeekBar != null) {
+            lowBatSeekBar.setProgress(val - 1);
+        }
+        isBindingUi = oldBinding;
+    }
+
+    private static String lowBatSubtitle(int val) {
+        return "电量 ≤ " + val + "% 时手机通知；每 12 分钟后台查一次";
+    }
+
+    private static TextView findSubtitleView(View row) {
+        if (row instanceof LinearLayout) {
+            LinearLayout ll = (LinearLayout) row;
+            if (ll.getChildCount() >= 2 && ll.getChildAt(1) instanceof LinearLayout) {
+                LinearLayout texts = (LinearLayout) ll.getChildAt(1);
+                if (texts.getChildCount() >= 2 && texts.getChildAt(1) instanceof TextView) {
+                    return (TextView) texts.getChildAt(1);
+                }
+            }
+        }
+        return null;
+    }
+
+    private void showToast(final String message) {
+        runOnUiThread(new Runnable() {
             @Override
-            public void onClick(View v) {
-                runAsync("echo '== db 注册状态(出现次数) =='; "
-                        + "grep -ahoE '(" + Config.MODULE_PKG + "|com.heytap.health)' /data/adb/lspd/config/modules_config.db /data/adb/lspd/config/modules_config.db-wal 2>/dev/null | sort | uniq -c; "
-                        + "echo '== modules.log 中模块记录 =='; "
-                        + "grep -ai ohealth /data/adb/lspd/log/modules_*.log 2>/dev/null | tail -20; "
-                        + "echo '== verbose.log 中模块记录 =='; "
-                        + "grep -ai ohealth /data/adb/lspd/log/verbose_*.log 2>/dev/null | tail -20; "
-                        + "true",
-                        "出现 " + Config.MODULE_PKG + " 即已注册，日志含加载结果");
+            public void run() {
+                if (isDestroyed() || toastView == null || toastText == null) {
+                    return;
+                }
+                toastText.setText(message);
+                mainHandler.removeCallbacks(hideToastRunnable);
+                toastView.animate().cancel();
+                toastView.setTranslationY(Miuix.dp(ConfigActivity.this, 10));
+                toastView.animate()
+                        .alpha(1f)
+                        .translationY(0f)
+                        .setDuration(220L)
+                        .start();
+                mainHandler.postDelayed(hideToastRunnable, TOAST_DURATION_MS);
             }
         });
+    }
 
-        btnDb.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                queryLspDb();
-            }
-        });
+    /* ---------------- 自动保存与生命周期 ---------------- */
 
-        btnLogs.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                runAsync("echo '== modules.log 最后60行 =='; tail -60 /data/adb/lspd/log/modules_*.log 2>/dev/null; true",
-                        "框架模块日志，可复制反馈");
-            }
-        });
+    private void onSettingChanged(boolean isSwitch) {
+        if (isBindingUi) {
+            return;
+        }
+        if (isSwitch) {
+            showToast("已自动保存 · 重启 OPPO 健康后生效");
+        }
+        scheduleAutoSave(isSwitch ? AUTO_SAVE_SWITCH_MS : AUTO_SAVE_INPUT_MS, !isSwitch);
+    }
 
-        save.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                String rawTh = lowBatInput.getText().toString().trim();
-                int thVal = Config.DEFAULT_WATCH_LOW_BATTERY_THRESHOLD;
-                if (!rawTh.isEmpty()) {
-                    try {
-                        thVal = Integer.parseInt(rawTh);
-                    } catch (NumberFormatException ignored) {
+    private void scheduleAutoSave(long delayMs, final boolean toastOnCommit) {
+        hasPendingAutoSave = true;
+        mainHandler.removeCallbacks(autoSaveRunnable);
+        if (toastOnCommit) {
+            mainHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (hasPendingAutoSave) {
+                        hasPendingAutoSave = false;
+                        commitAutoSave(true);
                     }
                 }
-                thVal = Config.clampWatchLowBatteryThreshold(thVal);
-                vWatchLowBatteryThreshold[0] = thVal;
-                if (!String.valueOf(thVal).equals(rawTh)) {
-                    lowBatInput.setText(String.valueOf(thVal));
-                }
-                saveConfigToHealth(vEnabled[0], vDnd[0], alarmSwitch.isChecked(),
-                        vAny[0], vRoot[0], editPkgs.getText().toString().trim(), vFocus[0],
-                        vNativeSeedling[0], vCamera[0], vBattery[0], vMusic[0], vAudioBridge[0], vAudioPreferPhone[0],
-                        vWatchCard[0], vWatchLowBattery[0], thVal,
-                        vHourlyCharts[0], vAutoSnore[0]);
-            }
-        });
-        if (savedInstanceState != null && savedInstanceState.getBoolean("settingsPage", false)) {
-            showSettingsPage(true);
-        }
-    }
-
-    private TextView label(String text, int size, int color, boolean bold) {
-        TextView view = new TextView(this);
-        view.setText(text);
-        view.setTextSize(size);
-        view.setTextColor(color);
-        if (bold) {
-            view.setTypeface(Typeface.DEFAULT_BOLD);
-        }
-        return view;
-    }
-
-    private TextView icon(String symbol) {
-        TextView icon = label(symbol, 21, Miuix.textMain(this), false);
-        icon.setGravity(Gravity.CENTER);
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(Miuix.dark(this) ? 0xFF303030 : 0xFFF2F2EF);
-        background.setCornerRadius(Miuix.dp(this, 12));
-        icon.setBackground(background);
-        icon.setLayoutParams(new LinearLayout.LayoutParams(Miuix.dp(this, 38), Miuix.dp(this, 38)));
-        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        return icon;
-    }
-
-    private View homeSwitchRow(String symbol, String title, String subtitle, boolean checked,
-                               Miuix.SwitchRowListener listener) {
-        LinearLayout row = (LinearLayout) Miuix.switchRow(this, title, subtitle, checked, listener);
-        row.setMinimumHeight(Miuix.dp(this, 76));
-        LinearLayout texts = (LinearLayout) row.getChildAt(0);
-        TextView titleView = (TextView) texts.getChildAt(0);
-        titleView.setTextSize(14);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
-        ((TextView) texts.getChildAt(1)).setTextSize(11);
-        LinearLayout.LayoutParams textParams = (LinearLayout.LayoutParams) texts.getLayoutParams();
-        textParams.leftMargin = Miuix.dp(this, 13);
-        row.addView(icon(symbol), 0);
-        return row;
-    }
-
-    private void showSettingsPage(boolean show) {
-        homePage.setVisibility(show ? View.GONE : View.VISIBLE);
-        settingsPage.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (show) {
-            settingsPage.scrollTo(0, 0);
-        }
-    }
-
-    @Override
-    public void onBackPressed() {
-        if (settingsPage != null && settingsPage.getVisibility() == View.VISIBLE) {
-            showSettingsPage(false);
+            }, delayMs);
         } else {
-            super.onBackPressed();
+            mainHandler.postDelayed(autoSaveRunnable, delayMs);
         }
     }
 
     @Override
-    protected void onSaveInstanceState(Bundle outState) {
-        super.onSaveInstanceState(outState);
-        outState.putBoolean("settingsPage", settingsPage.getVisibility() == View.VISIBLE);
-        outState.putBundle("draftValues", new Bundle(draftValues));
-        outState.putBoolean("alarmChecked", alarmSwitch.isChecked());
-        outState.putBoolean("alarmEdited", alarmEdited);
-        outState.putInt("alarmEditRevision", alarmEditRevision);
-        outState.putString("clockPackages", clockPackagesInput.getText().toString());
+    protected void onPause() {
+        super.onPause();
+        if (hasPendingAutoSave) {
+            mainHandler.removeCallbacks(autoSaveRunnable);
+            hasPendingAutoSave = false;
+            commitAutoSave(false);
+        }
     }
-
-    /* ---------------- 配置: root 写入目标 App prefs ---------------- */
 
     @Override
     protected void onResume() {
         super.onResume();
-        int revision = alarmEditRevision;
+        final int revision = alarmEditRevision;
         new Thread(new Runnable() {
             @Override
             public void run() {
                 SuShell.Result result = SuShell.exec(
                         "if [ -f '" + Config.ALARM_SYNC_FILE + "' ]; then cat '" + Config.ALARM_SYNC_FILE
-                        + "'; elif [ -f '" + HEALTH_CFG_XML + "' ]; then cat '" + HEALTH_CFG_XML
-                        + "'; else exit 1; fi", 5L);
-                Boolean enabled = result.success ? Config.readAlarmSetting(result.output) : null;
+                                + "'; elif [ -f '" + HEALTH_CFG_XML + "' ]; then cat '" + HEALTH_CFG_XML
+                                + "'; else exit 1; fi", 5L);
+                final Boolean enabled = result.success ? Config.readAlarmSetting(result.output) : null;
                 if (enabled != null) {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
                             if (!isDestroyed() && !alarmEdited && alarmEditRevision == revision) {
-                                alarmSwitch.setCheckedImmediate(enabled);
+                                boolean old = isBindingUi;
+                                isBindingUi = true;
+                                vAlarm = enabled;
+                                if (swAlarmMain != null) {
+                                    swAlarmMain.setCheckedImmediate(enabled);
+                                }
+                                if (swAlarmDetail != null) {
+                                    swAlarmDetail.setCheckedImmediate(enabled);
+                                }
                                 uiPrefs.edit().putBoolean("alarm_sync", enabled).apply();
+                                isBindingUi = old;
                             }
                         }
                     });
@@ -715,15 +1170,53 @@ public class ConfigActivity extends Activity {
         }).start();
     }
 
-    private void saveConfigToHealth(boolean enabled, boolean dnd, boolean alarm,
-                                    boolean anyPkg, boolean root, String pkgs, boolean fluidSync,
-                                    boolean nativeSeedling, boolean camera, boolean battery, boolean music,
-                                    boolean audioBridge, boolean audioPreferPhone,
-                                    boolean watchCard, boolean watchLowBattery, int watchLowBatteryThreshold,
-                                    boolean hourlyCharts, boolean autoSnore) {
-        boolean updateAlarm = alarmEdited;
-        int revision = ++alarmEditRevision;
-        // 目标 prefs XML（SharedPreferences 格式）
+    @Override
+    public void onBackPressed() {
+        if (currentPage == PAGE_DND || currentPage == PAGE_ALARM || currentPage == PAGE_DONATE) {
+            switchPage(prevMainTab);
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt("currentPage", currentPage);
+        outState.putInt("prevMainTab", prevMainTab);
+        outState.putBundle("draftValues", new Bundle(draftValues));
+        outState.putBoolean("alarmChecked", vAlarm);
+        outState.putBoolean("alarmEdited", alarmEdited);
+        outState.putInt("alarmEditRevision", alarmEditRevision);
+        outState.putString("clockPackages",
+                clockPackagesInput != null ? clockPackagesInput.getText().toString() : vClockPkgs);
+    }
+
+    /* ---------------- 配置持久化（保持原有跨进程生效逻辑） ---------------- */
+
+    private void commitAutoSave(final boolean showSuccessToast) {
+        final boolean enabled = vEnabled;
+        final boolean dnd = vDnd;
+        final boolean alarm = vAlarm;
+        final boolean anyPkg = vAnyPkg;
+        final boolean root = vRootFallback;
+        final String pkgs = (clockPackagesInput != null ? clockPackagesInput.getText().toString() : vClockPkgs).trim();
+        final boolean fluidSync = vFluid;
+        final boolean nativeSeedling = vNativeSeedling;
+        final boolean camera = vCamera;
+        final boolean battery = vBattery;
+        final boolean music = vMusic;
+        final boolean audioBridge = vAudioBridge;
+        final boolean audioPreferPhone = vAudioPreferPhone;
+        final boolean watchCard = vWatchCard;
+        final boolean watchLowBattery = vWatchLowBattery;
+        final int watchLowBatteryThreshold = Config.clampWatchLowBatteryThreshold(vWatchLowBatteryThreshold);
+        final boolean hourlyCharts = vHourlyCharts;
+        final boolean autoSnore = vAutoSnore;
+
+        final boolean updateAlarm = alarmEdited;
+        final int revision = ++alarmEditRevision;
+
         StringBuilder x = new StringBuilder();
         x.append("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n");
         x.append("    <boolean name=\"enabled\" value=\"").append(enabled).append("\" />\n");
@@ -741,67 +1234,69 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"").append(Config.AUDIO_PREFER_PHONE_KEY).append("\" value=\"").append(audioBridge && audioPreferPhone).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.WATCH_CARD_KEY).append("\" value=\"").append(watchCard).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.WATCH_LOW_BATTERY_KEY).append("\" value=\"").append(watchLowBattery).append("\" />\n");
-        x.append("    <int name=\"").append(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY).append("\" value=\"").append(Config.clampWatchLowBatteryThreshold(watchLowBatteryThreshold)).append("\" />\n");
+        x.append("    <int name=\"").append(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY).append("\" value=\"").append(watchLowBatteryThreshold).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.HOURLY_CHARTS_KEY).append("\" value=\"").append(hourlyCharts).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.AUTO_SNORE_KEY).append("\" value=\"").append(autoSnore).append("\" />\n");
         x.append("    <boolean name=\"any_package\" value=\"").append(anyPkg).append("\" />\n");
         x.append("    <boolean name=\"root_fallback\" value=\"").append(root).append("\" />\n");
         x.append("    <string name=\"brand_mode\">auto</string>\n");
-        x.append("    <string name=\"clock_pkgs\">").append(pkgs.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")).append("</string>\n");
+        x.append("    <string name=\"clock_pkgs\">")
+                .append(pkgs.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+                .append("</string>\n");
         x.append("</map>\n");
         final String xml = x.toString();
 
-        post("正在写入配置 …");
         CONFIG_WRITER.execute(new Runnable() {
             @Override
             public void run() {
                 String generation = uiPrefs.getString("battery_generation", "0");
                 if (uiPrefs.getBoolean(Config.BATTERY_KEY, true) != battery
                         || uiPrefs.getBoolean("enabled", true) != enabled) {
-                    generation = java.util.UUID.randomUUID().toString();
+                    generation = UUID.randomUUID().toString();
                 }
                 String savedXml = xml.replace("BATTERY_GENERATION", generation);
                 if (!updateAlarm) {
                     SuShell.Result current = SuShell.exec(
                             "if [ -f '" + Config.ALARM_SYNC_FILE + "' ]; then cat '" + Config.ALARM_SYNC_FILE
-                            + "'; elif [ -f '" + HEALTH_CFG_XML + "' ]; then cat '" + HEALTH_CFG_XML
-                            + "'; else printf '%s' '" + (alarm ? "1" : "0") + "'; fi", 5L);
-                    if (!current.success) {
-                        post("无法读取闹钟设置，请确认已 Root：\n" + current.output);
-                        return;
-                    }
-                    Boolean actualAlarm = Config.readAlarmSetting(current.output);
-                    if (actualAlarm == null) {
-                        post("无法读取闹钟设置，请重试");
-                        return;
-                    }
-                    savedXml = savedXml.replace("name=\"alarm_sync\" value=\"" + alarm + "\"",
-                            "name=\"alarm_sync\" value=\"" + actualAlarm + "\"");
-                    runOnUiThread(new Runnable() {
-                        @Override public void run() {
-                            if (!isDestroyed() && !alarmEdited && alarmEditRevision == revision) {
-                                alarmSwitch.setCheckedImmediate(actualAlarm);
-                                uiPrefs.edit().putBoolean("alarm_sync", actualAlarm).apply();
-                            }
+                                    + "'; elif [ -f '" + HEALTH_CFG_XML + "' ]; then cat '" + HEALTH_CFG_XML
+                                    + "'; else printf '%s' '" + (alarm ? "1" : "0") + "'; fi", 5L);
+                    if (current.success) {
+                        final Boolean actualAlarm = Config.readAlarmSetting(current.output);
+                        if (actualAlarm != null) {
+                            savedXml = savedXml.replace("name=\"alarm_sync\" value=\"" + alarm + "\"",
+                                    "name=\"alarm_sync\" value=\"" + actualAlarm + "\"");
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (!isDestroyed() && !alarmEdited && alarmEditRevision == revision) {
+                                        boolean old = isBindingUi;
+                                        isBindingUi = true;
+                                        vAlarm = actualAlarm;
+                                        if (swAlarmMain != null) swAlarmMain.setCheckedImmediate(actualAlarm);
+                                        if (swAlarmDetail != null) swAlarmDetail.setCheckedImmediate(actualAlarm);
+                                        uiPrefs.edit().putBoolean("alarm_sync", actualAlarm).apply();
+                                        isBindingUi = old;
+                                    }
+                                }
+                            });
                         }
-                    });
+                    }
                 }
-                // ① 写入文件 + 修权限(heredoc 结束符必须独立成行)
-                String script =
-                        "set -e\n"
-                                + "mkdir -p /data/data/" + HEALTH_PKG + "/shared_prefs\n"
-                                + "pending=$(mktemp '" + HEALTH_CFG_XML + ".XXXXXX')\n"
-                                + "trap 'rm -f \"$pending\"' EXIT\n"
-                                + "cat > \"$pending\" << 'OHEOF'\n"
-                                + savedXml
-                                + "OHEOF\n"
-                                + "chown $(stat -c %u:%g /data/data/" + HEALTH_PKG + ") \"$pending\"\n"
-                                + "chmod 660 \"$pending\"\n"
-                                + "restorecon \"$pending\" 2>/dev/null || true\n"
-                                + "mv -f \"$pending\" '" + HEALTH_CFG_XML + "'";
+
+                String script = "set -e\n"
+                        + "mkdir -p /data/data/" + HEALTH_PKG + "/shared_prefs\n"
+                        + "pending=$(mktemp '" + HEALTH_CFG_XML + ".XXXXXX')\n"
+                        + "trap 'rm -f \"$pending\"' EXIT\n"
+                        + "cat > \"$pending\" << 'OHEOF'\n"
+                        + savedXml
+                        + "OHEOF\n"
+                        + "chown $(stat -c %u:%g /data/data/" + HEALTH_PKG + ") \"$pending\"\n"
+                        + "chmod 660 \"$pending\"\n"
+                        + "restorecon \"$pending\" 2>/dev/null || true\n"
+                        + "mv -f \"$pending\" '" + HEALTH_CFG_XML + "'";
                 SuShell.Result r = SuShell.exec(script, 25L);
                 if (!r.success) {
-                    post("写入失败，请确认已 Root：\n" + r.output);
+                    showToast("写入失败，请确认已授予 Root 权限");
                     return;
                 }
                 if (updateAlarm) {
@@ -815,7 +1310,7 @@ public class ConfigActivity extends Activity {
                             + "restorecon \"$pending\" 2>/dev/null || true\n"
                             + "mv -f \"$pending\" '" + target + "'");
                     if (!r.success) {
-                        post("闹钟同步设置写入失败：\n" + r.output);
+                        showToast("闹钟同步设置写入失败");
                         return;
                     }
                     runOnUiThread(new Runnable() {
@@ -828,6 +1323,7 @@ public class ConfigActivity extends Activity {
                         }
                     });
                 }
+
                 SharedPreferences cameraPrefs = getSharedPreferences(CameraSettings.PREFS, MODE_PRIVATE);
                 boolean cameraEnabled = enabled && camera;
                 boolean fluidEnabled = enabled && fluidSync;
@@ -843,9 +1339,7 @@ public class ConfigActivity extends Activity {
                         || cameraPrefs.getBoolean("audio_prefer_phone_enabled", true) != effectiveAudioPreferPhone;
                 boolean watchCardChanged = cameraPrefs.getBoolean("watch_card_enabled", true) != watchCardEnabled;
 
-                // 首选 Xposed 远端 SharedPreferences：hooked 进程只读该分组，不需要 Provider、不依赖 root，
-                // 也避开了自定义 authority 在目标进程解析不到（Unknown authority）的问题。
-                boolean remoteWritten = RemoteSettings.writeFlags(
+                RemoteSettings.writeFlags(
                         cameraEnabled, fluidEnabled, audioBridgeEnabled, effectiveAudioPreferPhone,
                         watchCardEnabled, enabled && nativeSeedling);
 
@@ -861,13 +1355,8 @@ public class ConfigActivity extends Activity {
                         "am force-stop com.milink.service && (pkill -x com.milink.service 2>/dev/null || true)",
                         20L).success;
 
-                // 无论远端是否可用都同步本地镜像，供界面回显；
-                // 但只有当对应宿主强停成功（或无需强停）时才更新 cameraPrefs，
-                // 避免某次强停失败后下次保存误判为“未变化”而跳过重试。
                 SharedPreferences.Editor camEditor = cameraPrefs.edit();
-                if (cameraStopped) {
-                    camEditor.putBoolean("enabled", cameraEnabled);
-                }
+                if (cameraStopped) camEditor.putBoolean("enabled", cameraEnabled);
                 if (mapsStopped) {
                     camEditor.putBoolean("fluid_enabled", fluidEnabled);
                     camEditor.putBoolean("native_seedling_enabled", enabled && nativeSeedling);
@@ -876,12 +1365,12 @@ public class ConfigActivity extends Activity {
                     camEditor.putBoolean("audio_bridge_enabled", audioBridgeEnabled);
                     camEditor.putBoolean("audio_prefer_phone_enabled", effectiveAudioPreferPhone);
                 }
-                if (milinkStopped) {
-                    camEditor.putBoolean("watch_card_enabled", watchCardEnabled);
-                }
+                if (milinkStopped) camEditor.putBoolean("watch_card_enabled", watchCardEnabled);
                 camEditor.apply();
 
-                uiPrefs.edit().putBoolean("enabled", enabled).putBoolean("dnd_sync", dnd)
+                uiPrefs.edit()
+                        .putBoolean("enabled", enabled)
+                        .putBoolean("dnd_sync", dnd)
                         .putBoolean(Config.FLUID_SYNC_KEY, fluidSync)
                         .putBoolean(Config.NATIVE_SEEDLING_KEY, nativeSeedling)
                         .putBoolean(Config.AMAP_FLUID_KEY, fluidSync)
@@ -894,26 +1383,59 @@ public class ConfigActivity extends Activity {
                         .putBoolean(Config.AUDIO_PREFER_PHONE_KEY, audioPreferPhone)
                         .putBoolean(Config.WATCH_CARD_KEY, watchCard)
                         .putBoolean(Config.WATCH_LOW_BATTERY_KEY, watchLowBattery)
-                        .putInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY, Config.clampWatchLowBatteryThreshold(watchLowBatteryThreshold))
+                        .putInt(Config.WATCH_LOW_BATTERY_THRESHOLD_KEY, watchLowBatteryThreshold)
                         .putBoolean(Config.HOURLY_CHARTS_KEY, hourlyCharts)
                         .putBoolean(Config.AUTO_SNORE_KEY, autoSnore)
-                        .putBoolean("any_package", anyPkg).putBoolean("root_fallback", root)
-                        .putString("clock_pkgs", pkgs).commit();
+                        .putBoolean("any_package", anyPkg)
+                        .putBoolean("root_fallback", root)
+                        .putString("clock_pkgs", pkgs)
+                        .commit();
+
                 dev.ohealth.bridge.miums.VirtualUmsProvider.setEnabled(
                         getApplicationContext(), enabled && nativeSeedling);
                 clearModuleCache();
-                String msg = (!cameraStopped || !mapsStopped || !audioStopped || !milinkStopped)
-                        ? "配置已保存并清除缓存，请到系统设置中重启相关应用及 OPPO 健康后生效"
-                        : "配置已保存并清除缓存，请到系统设置中重启 OPPO 健康后生效";
-                if (!remoteWritten) {
-                    msg += "\n注意：远端设置不可用，跨进程功能将按默认（启用）运行";
+                if (showSuccessToast) {
+                    showToast("已自动保存 · 重启 OPPO 健康后生效");
                 }
-                post(msg);
             }
         });
     }
 
-    /* ---------------- 诊断: root 回读目标侧 ---------------- */
+    /* ---------------- 勿扰权限操作 ---------------- */
+
+    private void autoGrantDndAccess() {
+        showToast("正在授权勿扰访问…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                SuShell.Result r = SuShell.exec("cmd notification allow_dnd " + HEALTH_PKG);
+                if (!r.success) {
+                    showToast("授权失败，可开启 Root 兜底开关");
+                    return;
+                }
+                SuShell.exec("am force-stop " + HEALTH_PKG);
+                try {
+                    Thread.sleep(1000L);
+                } catch (InterruptedException ignored) {
+                }
+                launchHealth();
+                showToast("勿扰访问已授权，已重启 OPPO 健康");
+            }
+        }).start();
+    }
+
+    private void testDndToggle() {
+        showToast("勿扰应先开启 3 秒再自动关闭");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                SuShell.Result r = SuShell.exec(
+                        "cmd notification set_dnd priority && sleep 3 && cmd notification set_dnd off");
+                showToast(r.success ? "勿扰测试已完成" : "测试失败，请确认 Root 权限");
+            }
+        }).start();
+    }
+
     private void launchHealth() {
         SuShell.Result r = SuShell.exec(
                 "act=$(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "
@@ -928,9 +1450,9 @@ public class ConfigActivity extends Activity {
                 @Override
                 public void run() {
                     try {
-                        android.content.Intent launch = getPackageManager().getLaunchIntentForPackage(HEALTH_PKG);
+                        Intent launch = getPackageManager().getLaunchIntentForPackage(HEALTH_PKG);
                         if (launch != null) {
-                            launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                             startActivity(launch);
                         }
                     } catch (Throwable ignored) {
@@ -944,17 +1466,6 @@ public class ConfigActivity extends Activity {
         try {
             deleteChildren(getCacheDir());
             deleteChildren(getCodeCacheDir());
-            java.io.File filesDir = getFilesDir();
-            if (filesDir != null) {
-                java.io.File[] entries = filesDir.listFiles();
-                if (entries != null) {
-                    for (java.io.File entry : entries) {
-                        if (entry != null && entry.getName().startsWith("mc.db")) {
-                            entry.delete();
-                        }
-                    }
-                }
-            }
         } catch (Throwable ignored) {
         }
         SuShell.exec(
@@ -968,15 +1479,15 @@ public class ConfigActivity extends Activity {
                 10L);
     }
 
-    private static void deleteChildren(java.io.File dir) {
+    private static void deleteChildren(File dir) {
         if (dir == null || !dir.isDirectory()) {
             return;
         }
-        java.io.File[] children = dir.listFiles();
+        File[] children = dir.listFiles();
         if (children == null) {
             return;
         }
-        for (java.io.File child : children) {
+        for (File child : children) {
             if (child == null) {
                 continue;
             }
@@ -985,187 +1496,5 @@ public class ConfigActivity extends Activity {
             }
             child.delete();
         }
-    }
-
-    private void queryLspDb() {
-        post("正在读取 LSPosed 配置库 …");
-        final String dst = getFilesDir().getAbsolutePath() + "/mc.db";
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                SuShell.exec("rm -f " + dst + " " + dst + "-wal " + dst + "-shm"
-                        + " && cp /data/adb/lspd/config/modules_config.db " + dst
-                        + " && cp /data/adb/lspd/config/modules_config.db-wal " + dst + "-wal 2>/dev/null"
-                        + " ; chown $(stat -c %u /data/data/" + Config.MODULE_PKG
-                        + "):$(stat -c %g /data/data/" + Config.MODULE_PKG + ") "
-                        + dst + " " + dst + "-wal 2>/dev/null ; chmod 600 " + dst + " ; true");
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        dumpDb(dst);
-                    }
-                });
-            }
-        }).start();
-    }
-
-    private void showDiag() {
-        post("正在读取运行状态 …");
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                SuShell.Result r = SuShell.exec("cat " + HEALTH_DIAG_XML);
-                final String out = (r.success && r.output != null && r.output.contains("module_state"))
-                        ? r.output.replace("><", ">" + (char) 10 + "<")
-                        : null;
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (out == null) {
-                            status.setText("暂无数据：模块尚未写入状态。\n请先「保存并生效」，再重启 OPPO 健康。");
-                        } else {
-                            status.setText("—— 状态原文 ——" + (char) 10 + out);
-                        }
-                    }
-                });
-            }
-        }).start();
-    }
-
-    private void dumpDb(String path) {
-        StringBuilder sb = new StringBuilder();
-        try {
-            SQLiteDatabase d = SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READWRITE);
-            sb.append("== modules（已识别模块）==\012");
-            appendRows(sb, d, "SELECT module_pkg_name, apk_path FROM modules");
-            sb.append("\012== modules_state（启用状态，1=开）==\012");
-            appendRows(sb, d, "SELECT module_pkg_name, user_id, enabled, scope_request_blocked FROM modules_state");
-            sb.append("\012== scope（作用域，应含 com.heytap.health）==\012");
-            appendRows(sb, d, "SELECT module_pkg_name, app_pkg_name, user_id FROM scope");
-            d.close();
-        } catch (Throwable t) {
-            sb.append("数据库打开失败: ").append(t);
-        }
-        final String out = sb.toString();
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                status.setText(out);
-            }
-        });
-    }
-
-    private void appendRows(StringBuilder sb, SQLiteDatabase d, String sql) {
-        try {
-            Cursor c = d.rawQuery(sql, null);
-            while (c.moveToNext()) {
-                StringBuilder row = new StringBuilder();
-                for (int i = 0; i < c.getColumnCount(); i++) {
-                    if (i > 0) {
-                        row.append(" | ");
-                    }
-                    row.append(c.getString(i));
-                }
-                sb.append(row).append('\012');
-            }
-            c.close();
-        } catch (Throwable t) {
-            sb.append("query failed: ").append(t);
-        }
-    }
-
-    private void autoGrantAndCheck() {
-        post("正在授权勿扰访问 …");
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                SuShell.Result r1 = SuShell.exec("cmd notification allow_dnd " + HEALTH_PKG);
-                if (!r1.success) {
-                    post("授权失败（Root 不可用或被系统拒绝）\n" + r1.output
-                            + "\n可开启 Root 兜底开关使用备用通道。");
-                    return;
-                }
-                post("授权命令已下发，正在重启 OPPO 健康以刷新状态 …");
-                SuShell.exec("am force-stop " + HEALTH_PKG);
-                try {
-                    Thread.sleep(1000L);
-                } catch (InterruptedException ignored) {
-                }
-                launchHealth();
-                pollPolicyAccess(15);
-            }
-        }).start();
-    }
-
-    private void pollPolicyAccess(final int waitSeconds) {
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                long deadline = System.currentTimeMillis() + waitSeconds * 1000L;
-                String access = null;
-                while (System.currentTimeMillis() < deadline) {
-                    SuShell.Result r = SuShell.exec("cat " + HEALTH_DIAG_XML);
-                    if (r.success && r.output != null && r.output.contains("policy_access")) {
-                        access = extractAttr(r.output, "policy_access");
-                        if (access != null) {
-                            break;
-                        }
-                    }
-                    try {
-                        Thread.sleep(2000);
-                    } catch (InterruptedException ignored) {
-                    }
-                }
-                if ("true".equals(access)) {
-                    post("勿扰访问权限已授权。");
-                } else {
-                    post("授权状态: " + (access == null ? "未读取到（OPPO 健康未上报）" : access)
-                            + "\n开启 Root 兜底开关即可正常使用勿扰写入。");
-                }
-            }
-        }).start();
-    }
-
-    private void runAsync(String cmd, String note) {
-        status.setText("执行中: " + cmd.substring(0, Math.min(50, cmd.length())) + "…");
-        final String c = cmd;
-        final String n = note;
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                final SuShell.Result r = SuShell.exec(c);
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        status.setText((r.success ? "完成" : "失败") + "\n" + n + "\n----\n" + r.output);
-                    }
-                });
-            }
-        }).start();
-    }
-
-    private void post(final String s) {
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                status.setText(s);
-                saveFeedback.setText(s);
-            }
-        });
-    }
-
-    /* ---------------- 工具 ---------------- */
-
-    private static String extractAttr(String xml, String name) {
-        int i = xml.indexOf("name=\"" + name + "\"");
-        if (i < 0) {
-            return null;
-        }
-        int v = xml.indexOf("value=\"", i);
-        if (v < 0) {
-            return null;
-        }
-        int e = xml.indexOf('"', v + 7);
-        return e > 0 ? xml.substring(v + 7, e) : null;
     }
 }

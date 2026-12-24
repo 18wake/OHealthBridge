@@ -1,5 +1,41 @@
 # 变更记录
 
+## 2.105.4（249，新增 Omi 自适应应用图标）
+
+- 新增 Android 自适应桌面图标（`res/mipmap-anydpi-v26/ic_launcher{,_round}.xml` + `res/drawable/ic_launcher_{background,foreground}.xml` + `res/mipmap-xxxhdpi/ic_launcher.png` 兜底），采用精修 `Omi` 矢量图标（`#181A22` 主体 + `#5B7CFA` 心电波与 `i` 圆点点缀）。
+- `AndroidManifest.xml` 配置 `android:icon="@mipmap/ic_launcher"` 与 `android:roundIcon="@mipmap/ic_launcher_round"`。
+
+## 2.105.3（248，底栏收窄并修复上滑误触）
+
+- **底栏尺寸收窄**：`LiquidGlassNavBar` 底座胶囊由 `212dp × 64dp` 收窄为 `196dp × 54dp`（内部槽位高度 `46dp`，悬浮水滴放大至 `66dp`），同步调整 `BackdropHostLayout` 折射高度（`24dp → 20dp`）与底栏外边距（`6dp`）。
+- **防上滑误触**：透明溢出区域不再拦截触摸并直接透传给 `ScrollView`；`ACTION_DOWN` 延迟 `45ms` 弹出按压水滴，纵向滑动超过阈值立即取消按压并交由页面滚动，仅横向拖动锁定底栏拦截。
+
+## 2.105.2（247，严格按 Kyant0/AndroidLiquidGlass 重构底栏 LiquidBottomTabs）
+
+- **移植官方 AGSL 着色器（`LiquidGlassShaders.java`，Apache-2.0）**：完整移植 `Kyant0/AndroidLiquidGlass` 的 `RoundedRectRefractionShaderString`（圆角 SDF + `circleMap` 曲率折射）、`RoundedRectRefractionWithDispersionShaderString`（7 波段棱镜色散）、`DefaultHighlightShaderString`（45° 方向性玻璃高光）与 `vibrancy(1.5)`。
+- **二阶阻尼弹簧物理（`LiquidGlassNavBar.java`）**：参照 `DampedDragAnimation.kt` 改用 `Choreographer` 驱动多轴弹簧——按下/长按立刻弹出 `78/56 ≈ 1.393×` 悬浮液态玻璃水滴（高于 `64dp` 底座），拖拽中随速度果冻形变并带动底座 `±4dp` 弹性偏移，松手平滑吸附回落。
+- **3 层 `RenderNode` 严格 Z 序合成（`BackdropHostLayout.java`）**：所有离屏 `RenderNode` 按各自局部尺寸执行着色器，实现底座（`vibrancy → blur(8dp) → lens(24dp, 24dp)` + `0.4` 容器底色 + `45°` 高光）、`tabsBackdropNode`（主题色 `1.2×` 放大图标折射源）、悬浮水滴（`lens(10dp*p, 14dp*p, chromaticAberration=1)` + 内阴影 + `45°` 晶莹高光边）完整效果。
+
+## 2.105.1（246，底栏真 GPU AGSL 液态玻璃折射 + Omi 矢量图标精修 + 关于页居中修复）
+
+- **真实 GPU 液态玻璃底部悬浮栏（`BackdropHostLayout` + `LiquidGlassNavBar`）**：Android 13+（API 33+）引入基于 `RenderNode` + 链式 `RenderEffect` + AGSL `RuntimeShader` 的实时背景折射管道（圆角矩形 SDF 曲率折射 + RGB 色散 + vibrancy 增艳 + 方向性 Fresnel 高光 + 指针光泽 + 轻微背景模糊），外壳与可拖拽液态透镜各自独立采样底层滚动内容；移除 `LAYER_TYPE_SOFTWARE`，全硬件加速运行，API 26–32 优雅回退高通透半透明玻璃。
+- **`OmiLogoView` 矢量感强化**：移除模糊径向光斑与锯齿 `clipOutPath`，改用精确同心圆弧构建表带内缘；新增 HyperLight 风格偏移细线矢量轮廓层、极细内表盘刻度环、表圈锐利高光弧，以及心电波动态流光高光扫描。
+- **关于页品牌文字居中修复**：为 `hero` 容器及 `OHealthBridge` / 副标题 / 版本号三行 `TextView` 补齐 `MATCH_PARENT` 宽度与 `Gravity.CENTER_HORIZONTAL`。
+
+## 2.105.0（245，Miuix + AndroidLiquidGlass 界面重构与功能精简）
+
+- **全新 Miuix / HyperLight 风格界面**：重构 `Miuix.java` 与 `ConfigActivity.java`（浅色/深色主题自动适配），将主页开关升级为带纯 Canvas 矢量图标的分组卡片，支持 `通话音频切换` 与 `手表低电量提醒`（含 1%–100% 数值输入与滑块双向联动）子面板展开。
+- **自动保存与防抖 Toast**：移除底部「保存并生效」按钮，所有开关、滑块与白名单变更后自动防抖保存并弹出悬浮胶囊 Toast（`已自动保存 · 重启 OPPO 健康后生效`），保留原有跨进程配置同步与宿主重启策略。
+- **独立二级菜单与彻底精简**：拆解原「更多设置」页，将「闹钟识别」归入「闹钟同步」二级页、「勿扰权限」归入「勿扰同步」二级页（主页行左侧进二级页、右侧直接切换开关并双向同步）；彻底移除「状态与维护」全部 UI 入口及对应后端逻辑（保留 Hook 侧 `Diag.java` 不变）。
+- **全新「关于」页与「捐赠与支持」页**：
+  - 集成精修版 `OmiLogoView` 矢量图标（保留原版手表/心电波/`mi` 轮廓，增加渐变、高光弧、底光晕与呼吸光效）。
+  - 「开发者」采用单张圆角卡片平铺展示 `18wake`、`edgeofendlessworld`、`@YumeSemi`（内嵌对应 GitHub 真实头像）。
+  - 新增「感谢名单」双标签分段卡片（「开源致谢」/「捐赠名单」）。
+  - 「适配信息」移除「作用域覆盖」；底部新增「引用与开源组件」及第三方版权声明（`OHealthBridge`、`Miuix`、`AndroidLiquidGlass`、`DexKit`、`FlatBuffers`）。
+  - 关于页右上角新增爱心按钮，进入「捐赠与支持」二级页（内嵌微信赞赏码 `assets/ui/donate_qr.jpg`，支持保存相册与拉起微信扫一扫）。
+- **可拖拽液态玻璃底部悬浮栏**：参考 `Kyant0/AndroidLiquidGlass`（`Apache-2.0`）实现 `LiquidGlassNavBar`，支持动态高光跟随、点击弹性切换与按住左右拖拽液态透镜切换「功能」/「关于」。
+- **验证状态**：本轮仅完成 JVM 单测与 `--compile-only` 未签名编译校验；尚未执行 Release 签名与实机 UI 回归测试。
+
 ## 2.104.2（244，快递取件码补齐 3D 包裹图 D19 + 驿站圆点拆分排版）
 
 - 快递取件码支持提取超级小爱（`com.miui.voiceassist`）`miui.focus.rv.island.expand` / `miui.focus.rv` 中的 3D 包裹大图（`memory_scene_focus_icon`）并透传至手表 `center:access-code` 的 **`D19`** 插图槽位（WebP + PNG 静态 `aod-static-image` 兜底，单次 `setRawDataMap` 合并挂载 `A0`/`D1`/`D19`）；加固 `PickupCardHelper`（兼容 `mBitmapCache`、`Icon`、父类字段，跳过 `action_bg`/按钮与纯色位图）及 `FluidNotificationContent.readViews`。

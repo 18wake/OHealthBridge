@@ -141,4 +141,23 @@ public final class RemoteSettings {
     public static boolean writeCameraFlags(boolean enabled, boolean fluidEnabled) {
         return writeFlags(enabled, fluidEnabled, true);
     }
+
+    /**
+     * 返回当前已绑定的 Xposed 框架名称与 API 版本；未绑定时返回通用默认值。
+     */
+    public static String getFrameworkSummary() {
+        try {
+            XposedService service = sService;
+            if (service != null) {
+                String name = service.getFrameworkName();
+                int api = service.getApiVersion();
+                if (name != null && !name.trim().isEmpty()) {
+                    return name + " (API " + api + ")";
+                }
+                return "libxposed (API " + api + ")";
+            }
+        } catch (Throwable ignored) {
+        }
+        return "LSPosed (API 102)";
+    }
 }
