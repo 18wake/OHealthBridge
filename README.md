@@ -2,13 +2,13 @@
 
 **`MiUMS` —— 自研跨厂商 UMS 实现，让非 ColorOS 手机完整驱动 OPPO / 一加手表流体云与跨端生态联动。**
 
-OPPO 健康将手表联动与流体云能力深度绑定在 ColorOS 私有系统服务（智慧建议 / Pantanal UMS）上。切换到小米 HyperOS、荣耀 MagicOS、三星 One UI 或原生 Android 后，手表不仅会丢失勿扰同步、闹钟同步、媒体控制，也无法接收原生流体云实时卡片。
+OPPO 健康将手表联动与流体云能力深度绑定在 ColorOS 私有系统服务（智慧建议 / Pantanal UMS）上。切换到小米 HyperOS后，手表不仅会丢失勿扰同步、闹钟同步、媒体控制，也无法接收原生流体云实时卡片。
 
 **OHealthBridge** 通过 LSPosed 在运行时无侵入地补齐这些跨端能力（不修改 OPPO 健康 APK），并在模块内部内置了**完全自研的跨厂商 UMS 实现 —— `MiUMS`**。
 
 > **`MiUMS` 是什么？**
 >
-> `MiUMS` 不是对 OPPO 智慧建议 APK 的移植或搬运，也不是单纯的「通知转文本」壳工具。它是 OHealthBridge 面向非 ColorOS 跨厂商互联场景**自主设计并实现的轻量级 UMS（Unified Management Service）核心**：自主实现 UMS 协议端点、业务决策中心、多实例槽位路由、UPK 模板托管、权威订阅账本与全生命周期状态机，并直接复用 OPPO 健康原厂 Seedling SDK 与手表蓝牙通信链路——**无需安装任何 OPPO 智慧建议系统组件**。
+> `MiUMS` 不是对 OPPO 智慧建议 APK 的移植或搬运，也不是单纯的「通知转文本」壳工具。它是 OHealthBridge 面向XIAOMI跨厂商互联场景**自主设计并实现的轻量级 UMS（Unified Management Service）核心**：自主实现 UMS 协议端点、业务决策中心、多实例槽位路由、UPK 模板托管、权威订阅账本与全生命周期状态机，并直接复用 OPPO 健康原厂 Seedling SDK 与手表蓝牙通信链路——**无需安装任何 OPPO 智慧建议系统组件**。
 
 | 项目 | 说明 |
 | --- | --- |
