@@ -1,5 +1,28 @@
 # 变更记录
 
+## 2.104.2（240，快递取件码补齐 3D 包裹图 D19 + 驿站圆点拆分排版）
+
+- 快递取件码支持提取超级小爱（`com.miui.voiceassist`）`miui.focus.rv.island.expand` / `miui.focus.rv` 中的 3D 包裹大图（`memory_scene_focus_icon`）并透传至手表 `center:access-code` 的 **`D19`** 插图槽位（WebP + PNG 静态 `aod-static-image` 兜底，单次 `setRawDataMap` 合并挂载 `A0`/`D1`/`D19`）；加固 `PickupCardHelper`（兼容 `mBitmapCache`、`Icon`、父类字段，跳过 `action_bg`/按钮与纯色位图）及 `FluidNotificationContent.readViews`。
+- `ExpressPickupChannel` 按槽位缓存 `SLOT_PRODUCT_RAW`/`SLOT_PRODUCT_WEBP`/`SLOT_PRODUCT_PNG`，避免同内容重放抖动指纹。
+- 卡片文案按圆点（`·`/`•`/`・`）拆分：`C1` 大标题显示点前部分（如 `菜鸟驿站`），`C2` 取件点显示点后部分（如 `取件点:西区示范公寓3栋`）；无圆点时回退原站点名与 `pickupLabel`。并在 `ExpressPickupChannel.applyWatchOutput` 中通过 `restoreC2Text` 还原真实 `C2`（绕过 OPPO 健康 `g0#j` 对 `536878933` 将 `C2` 硬编码覆盖为 `"取件点:" + C1` 的逻辑）。
+- `AmapFluidBridge.onListenerConnected` 在 `nativeMode` 下同样触发 `replayFocusCards`，确保重启 OPPO 健康后主动重放活跃的快递取件码超级岛通知。
+- `ExpressPickupChannel.remove` 改为返回是否命中内存槽位；未命中时 `AmapFluidBridge.bridgeRemoved` 立即回退执行 `scheduleRemovedReconcile`（`reconcileSeedlingNotifications(active, false)`），确保进程重启或通知 ID 变更后手机岛消失也能及时撤掉手表卡片。
+
+## 2.104.1（239，快递取件码切原生大码模板 center:access-code + 首帧弹卡）
+
+- 快递取件码 Standard 节点树（`ExpressPickupStandardTree`）从通用 `center:common` 切换至手表原生 48sp 彩色大码模板 **`center:access-code`**（背景 `#FF2B2B2E → #FF141416`）：`B1` 显示彩色大号取件码、`C1` 显示驿站/取件点（`#FFE7E7E7`）、`C2` 显示承运商与标签（`#FF8F8F8F`）、胶囊采用 `[A0][B0]`（省略 `B` 并仅发 `A0` + `D1` 避免双图）。
+- `ExpressPickupData` 补齐主流快递承运商识别（申通/圆通/中通/韵达/极兔/EMS/邮政/德邦/顺丰/京东及 `ic_logo_*` 标识），透传超级岛 `param_island.highlightColor` 主题色（如申通 `#FD6802`、圆通 `#B16AFF`），并保留 `菜鸟驿站·西区示范公寓3栋` 等 `·` 后缀完整站点名。
+- `ExpressPickupChannel` 提取正文时合入 `Notification.EXTRA_SUB_TEXT`，图标提取新增源包上下文 `getSmallIcon()` 兜底（覆盖超级小爱 `com.miui.voiceassist` 66×66 资源图标），并实现新卡/换码首帧 `KEY_NOTIFY_LEVEL=1` 弹卡提醒、后续更新 `0` 静默刷新。
+- `NavigationTransport` 转换器钩子新增放行 `center:access-code`；补充真实超级岛载荷单测。
+
+## 2.104.0（238，淘宝闪购切官方 UPK 536878642 + 快递取件码 Standard 多实例）
+
+- 淘宝闪购切换至 OPPO 官方签名 Lite UPK `assets/miums/upk/536878642_taobao_flash.upk`（`serviceId=536878642`、`versionCode=1004017`、`domain=takeout`、`action=pantanal.intent.takeout.VIEW_ORDER_PROGRESS_V3`），按官方 `pages/index.json` 与 `seedling.js` 对齐全部字段（`fluidTitle`/`fluidContent`/`capsuleTitle`/`capsuleContent`/`showCapsuleIcon`/`currentStep`/`fluidProgress`/`isShowFluidProgress`/`progressTabContent`/`isShowFluidButton`）。
+- 快递取件码（`serviceId=536878933`）改用自建 Standard 手表模板 `assets/miums/upk/536878933_express_pickup_standard.upk`（`versionCode=1000100`、`lite=false`）与 `ExpressPickupStandardTree`（`center:common` + `F1` 深蓝渐变 `#FF162236 → #FF0B111C`），避免被缓存的旧 Lite 版本号（`1000016`）覆盖。
+- 快递取件码支持最多 **4 张** 超级岛同时显示（`ExpressPickupBusiness.instanceCount()=4`），`ExpressPickupChannel` 维护 4 个独立槽位（`slot 0..3`）按通知 key 隔离，撤销单张不影响其余卡片；并经 `ui_data.islandIconB64` 跨进程透传超级岛图标至手表 `A`/`A1`/`D1`（缺图回退 `assets/images/express_pickup_logo.png`）。
+- 扩展 `NavigationTransport` 转换器钩子放行 `center:common` 与 `center:pickup-code` 新字段标记，保留待取件误判防护与业务边界隔离。
+- 新增 `ExpressPickupTest`，更新 `UmsBusinessTest` 与 `TaobaoSeedlingTest`；实际手表端渲染效果待真机验证。
+
 ## 2.103.7（237，淘宝闪购深橙渐变背景色与送达留存）
 
 - 淘宝闪购原生 Standard 手表树新增 `expanded` / `F1` 背景色节点（`bgColor` / `bg-color` 设为 `#FF451E05`）。

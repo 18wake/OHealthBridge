@@ -457,7 +457,7 @@ final class HyperOsFocusParser {
 
             // 8b) 从超级岛 RemoteViews 提取大尺寸商品实拍图（原始分辨率 PNG，供 D19 WebP 分片）
             if (!data.isFoodDelivery() && notification != null) {
-                data.productRawPng = PickupCardHelper.extractIslandProductRawPng(extras, notification);
+                data.productRawPng = PickupCardHelper.extractIslandProductRawPng(extras, notification, ctx);
             }
 
             // 9) 只要存在自定义焦点 RemoteViews（miui.focus.rv / rv.island.expand / rvBar），
@@ -471,7 +471,10 @@ final class HyperOsFocusParser {
                     && data.isFoodDelivery() && (!data.islandLeftText.isEmpty()
                     || !data.islandRightText.isEmpty() || !data.islandText.isEmpty()
                     || !data.subTitle.isEmpty() || !data.subContent.isEmpty() || !data.desc1.isEmpty());
-            return (data.hasText() || flashText || data.hasProgress() || data.mainIconPng != null) ? data : null;
+            boolean islandText = !data.islandLeftText.isEmpty()
+                    || !data.islandRightText.isEmpty() || !data.islandText.isEmpty();
+            return (data.hasText() || flashText || islandText || data.hasProgress()
+                    || data.mainIconPng != null) ? data : null;
         } catch (Throwable t) {
             Log.w(TAG, "[FOCUS] parse failed for " + packageName + ": " + t.getClass().getSimpleName());
             return null;
@@ -576,11 +579,23 @@ final class HyperOsFocusParser {
     }
 
     private static int parseColorSafe(String s) {
-        if (s == null || s.trim().isEmpty()) {
+        if (s == null) {
+            return 0;
+        }
+        String t = s.trim();
+        if (t.isEmpty()) {
             return 0;
         }
         try {
-            return Color.parseColor(s.trim());
+            if (t.charAt(0) == '#') {
+                if (t.length() == 7) {
+                    return 0xFF000000 | (int) Long.parseLong(t.substring(1), 16);
+                }
+                if (t.length() == 9) {
+                    return (int) Long.parseLong(t.substring(1), 16);
+                }
+            }
+            return Color.parseColor(t);
         } catch (Throwable ignored) {
             return 0;
         }

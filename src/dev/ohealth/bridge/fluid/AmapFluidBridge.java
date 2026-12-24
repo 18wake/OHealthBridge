@@ -157,6 +157,8 @@ public final class AmapFluidBridge {
     private final Map<Integer, TripCard> tripCards = new HashMap<>();
     private Runnable taobaoSeedlingRetryTask;
     private long taobaoSeedlingRetryVersion;
+    private Runnable expressPickupRetryTask;
+    private long expressPickupRetryVersion;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile int listenerGeneration;
 
@@ -246,6 +248,16 @@ public final class AmapFluidBridge {
                                         || (nativeMode && isNativeHandledAmap(sbn))
                                         ? null : PROCEED;
                             }
+                            if (bridge.nativeMode && ExpressPickupData.isCandidatePackage(sbn.getPackageName())) {
+                                try {
+                                    if (ExpressPickupChannel.handle(service, sbn)) {
+                                        bridge.scheduleExpressPickupRetry();
+                                        return null;
+                                    }
+                                } catch (Throwable t) {
+                                    recordExpressPickupFailure(t);
+                                }
+                            }
                             if (bridge.focusCards.accepts(sbn)) {
                                 try {
                                     if (bridge.focusCards.tryHandlePosted(
@@ -277,7 +289,9 @@ public final class AmapFluidBridge {
                             if (bridge.enabled) {
                                 BaiduTransitBridge.install(service, bridge);
                             }
-                            if (bridge.focusCards.needsReplay(service) || bridge.hasBaiduGuide(service)) {
+                            if ((bridge.enabled && bridge.nativeMode)
+                                    || bridge.focusCards.needsReplay(service)
+                                    || bridge.hasBaiduGuide(service)) {
                                 bridge.replayFocusCards(service, generation, 0);
                             }
                             return result;
@@ -331,6 +345,15 @@ public final class AmapFluidBridge {
                     TaobaoSeedlingChannel.remove(service, sbn.getKey());
                 } catch (Throwable t) {
                     recordTaobaoFailure(t);
+                }
+            }
+            if (nativeMode && ExpressPickupData.isCandidatePackage(sbn.getPackageName())) {
+                try {
+                    if (!ExpressPickupChannel.remove(service, sbn.getKey())) {
+                        scheduleRemovedReconcile(service);
+                    }
+                } catch (Throwable t) {
+                    recordExpressPickupFailure(t);
                 }
             }
             if (focusCards.accepts(sbn)) {
@@ -811,8 +834,10 @@ public final class AmapFluidBridge {
                             StatusBarNotification[] active = null;
                             Set<String> taobaoHandled = Collections.emptySet();
                             long taobaoEpochAfter = 0L;
+                            long expressEpochAfter = 0L;
                             if (nativeMode) {
                                 long taobaoEpoch = TaobaoSeedlingChannel.eventEpoch();
+                                long expressEpoch = ExpressPickupChannel.eventEpoch();
                                 active = service.getActiveNotifications();
                                 if (active == null) {
                                     if (attempt < 14) {
@@ -831,8 +856,19 @@ public final class AmapFluidBridge {
                                     }
                                     return;
                                 }
-                                taobaoHandled = replay.handled;
+                                ExpressPickupChannel.ReplayResult expressReplay =
+                                        replayExpressPickups(service, active, expressEpoch);
+                                if (expressReplay == null) {
+                                    if (attempt < 14) {
+                                        replayFocusCards(service, generation, attempt + 1);
+                                    }
+                                    return;
+                                }
+                                Set<String> combined = new HashSet<String>(replay.handled);
+                                combined.addAll(expressReplay.handled);
+                                taobaoHandled = combined;
                                 taobaoEpochAfter = replay.epoch;
+                                expressEpochAfter = expressReplay.epoch;
                             }
                             String connection = readyConnectId();
                             if (connection == null && !nativeMode) {
@@ -868,14 +904,23 @@ public final class AmapFluidBridge {
                                 if (nativeMode) {
                                     final StatusBarNotification[] reconcileSnapshot = active;
                                     final long reconcileEpoch = taobaoEpochAfter;
+                                    final long reconcileExpressEpoch = expressEpochAfter;
+                                    final boolean[] reconciled = new boolean[1];
                                     if (!TaobaoSeedlingChannel.runIfEpochCurrent(reconcileEpoch,
                                             new Runnable() {
                                                 @Override
                                                 public void run() {
-                                                    reconcileSeedlingNotifications(
-                                                            reconcileSnapshot, true);
+                                                    reconciled[0] = ExpressPickupChannel.runIfEpochCurrent(
+                                                            reconcileExpressEpoch,
+                                                            new Runnable() {
+                                                                @Override
+                                                                public void run() {
+                                                                    reconcileSeedlingNotifications(
+                                                                            reconcileSnapshot, true);
+                                                                }
+                                                            });
                                                 }
-                                            })) {
+                                            }) || !reconciled[0]) {
                                         if (attempt < 14) {
                                             replayFocusCards(service, generation, attempt + 1);
                                         }
@@ -984,6 +1029,42 @@ public final class AmapFluidBridge {
         }, 1500L);
     }
 
+    private void scheduleRemovedReconcile(final NotificationListenerService service) {
+        if (!nativeMode || service == null) {
+            return;
+        }
+        queueFocus(new Runnable() {
+            @Override
+            public void run() {
+                if (!nativeMode) {
+                    return;
+                }
+                try {
+                    final long capturedEpoch = TaobaoSeedlingChannel.eventEpoch();
+                    final long capturedExpressEpoch = ExpressPickupChannel.eventEpoch();
+                    final StatusBarNotification[] active = service.getActiveNotifications();
+                    if (active == null) {
+                        return;
+                    }
+                    runKeepaliveReconcile(capturedEpoch, nativeMode, new Runnable() {
+                        @Override
+                        public void run() {
+                            ExpressPickupChannel.runIfEpochCurrent(
+                                    capturedExpressEpoch,
+                                    new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            reconcileSeedlingNotifications(active, false);
+                                        }
+                                    });
+                        }
+                    });
+                } catch (RuntimeException ignored) {
+                }
+            }
+        });
+    }
+
     private void scheduleNotificationKeepalive(final NotificationListenerService service, final int generation) {
         if (notificationKeepaliveTask != null) {
             mainHandler.removeCallbacks(notificationKeepaliveTask);
@@ -1003,17 +1084,33 @@ public final class AmapFluidBridge {
                         try {
                             final long capturedEpoch = nativeMode
                                     ? TaobaoSeedlingChannel.eventEpoch() : 0L;
+                            final long capturedExpressEpoch = nativeMode
+                                    ? ExpressPickupChannel.eventEpoch() : 0L;
                             StatusBarNotification[] active = service.getActiveNotifications();
                             if (active != null) {
                                 final StatusBarNotification[] reconcileActive = active;
+                                final boolean[] ranExpress = new boolean[1];
                                 if (runKeepaliveReconcile(capturedEpoch, nativeMode,
                                         new Runnable() {
                                             @Override
                                             public void run() {
-                                                reconcileSeedlingNotifications(
-                                                        reconcileActive, true);
+                                                if (nativeMode) {
+                                                    ranExpress[0] = ExpressPickupChannel.runIfEpochCurrent(
+                                                            capturedExpressEpoch,
+                                                            new Runnable() {
+                                                                @Override
+                                                                public void run() {
+                                                                    reconcileSeedlingNotifications(
+                                                                            reconcileActive, true);
+                                                                }
+                                                            });
+                                                } else {
+                                                    ranExpress[0] = true;
+                                                    reconcileSeedlingNotifications(
+                                                            reconcileActive, true);
+                                                }
                                             }
-                                        })) {
+                                        }) && ranExpress[0]) {
                                     if (nativeMode && BaiduSeedlingChannel.isReady()
                                             && !BaiduTransitBridge.isActive()
                                             && !hasActiveBaiduNavNotification(active)) {
@@ -1358,6 +1455,66 @@ public final class AmapFluidBridge {
         return result;
     }
 
+    private synchronized void scheduleExpressPickupRetry() {
+        scheduleExpressPickupRetry(false);
+    }
+
+    private synchronized void scheduleExpressPickupRetry(boolean afterAttempt) {
+        final long version = ExpressPickupChannel.pendingVersion();
+        if (version == 0L) {
+            return;
+        }
+        if (!afterAttempt && expressPickupRetryTask != null
+                && expressPickupRetryVersion == version) {
+            return;
+        }
+        if (expressPickupRetryTask != null) {
+            mainHandler.removeCallbacks(expressPickupRetryTask);
+        }
+        final Runnable task = new Runnable() {
+            @Override public void run() {
+                queueFocus(new Runnable() {
+                    @Override public void run() {
+                        if (!nativeMode) {
+                            return;
+                        }
+                        if (ExpressPickupChannel.retryPending(version)) {
+                            scheduleExpressPickupRetry(true);
+                        }
+                    }
+                });
+            }
+        };
+        expressPickupRetryTask = task;
+        expressPickupRetryVersion = version;
+        mainHandler.postDelayed(task, ExpressPickupChannel.RETRY_DELAY_MS);
+    }
+
+    private ExpressPickupChannel.ReplayResult replayExpressPickups(
+            NotificationListenerService service, StatusBarNotification[] active,
+            long capturedEpoch) {
+        if (!nativeMode || active == null) {
+            return null;
+        }
+        ExpressPickupChannel.ReplayResult result =
+                ExpressPickupChannel.replaySnapshot(service, active, capturedEpoch);
+        if (result == null) {
+            return null;
+        }
+        if (result.failure != null) {
+            recordExpressPickupFailure(result.failure);
+        }
+        scheduleExpressPickupRetry();
+        return result;
+    }
+
+    private static void recordExpressPickupFailure(Throwable error) {
+        try {
+            record("express_pickup_failed " + error.getClass().getSimpleName());
+        } catch (Throwable ignored) {
+        }
+    }
+
     static boolean excludeFromCompatibilityReplay(boolean nativeMode,
                                                   boolean previouslyHandled,
                                                   boolean currentNotificationFlash) {
@@ -1376,8 +1533,10 @@ public final class AmapFluidBridge {
                     && handled.contains(sbn.getKey());
             boolean currentNotificationFlash = nativeMode && sbn != null
                     && TaobaoSeedlingChannel.isConfirmedFlash(context, sbn);
+            boolean currentExpressPickup = nativeMode && sbn != null
+                    && ExpressPickupChannel.isConfirmedExpressPickup(context, sbn);
             if (excludeFromCompatibilityReplay(nativeMode, previouslyHandled,
-                    currentNotificationFlash)) {
+                    currentNotificationFlash) || (nativeMode && currentExpressPickup)) {
                 continue;
             }
             remaining.add(sbn);

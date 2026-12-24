@@ -1,18 +1,20 @@
 package dev.ohealth.bridge.fluid;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.Arrays;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import dev.ohealth.bridge.fluid.HyperOsFocusParser.FocusData;
 
 /**
- * Native Taobao flash-buy card payload.  The custom Standard UPK consumes a
- * small, stable ui_data contract instead of the legacy rice/travel templates.
+ * Native Taobao flash-buy card payload mapped to the official OPPO Lite UPK
+ * ({@code 536878642}, {@code 淘宝闪购履约卡 1.4.17}).
  */
 final class TaobaoSeedlingData {
-    static final String SERVICE_ID = "536899035";
+    static final String SERVICE_ID = "536878642";
     static final String PACKAGE_NAME = "com.taobao.taobao";
     static final String PAGE_INDEX = "pages/index";
     private static final Pattern CLOCK = Pattern.compile("(?<!\\d)([01]?\\d|2[0-3])[:：]([0-5]\\d)(?!\\d)");
@@ -248,7 +250,32 @@ final class TaobaoSeedlingData {
                                  int progress, boolean ended, String detail, String primaryInfo,
                                  String secondaryInfo) {
         try {
+            final boolean genericTitle = title.isEmpty() || "淘宝闪购".equals(title);
+            final String fluidTitle = (!genericTitle || status.isEmpty()) ? title : status;
+            String fluidContent = subtitle.equals(fluidTitle) ? "" : subtitle;
+            if (fluidContent.isEmpty() && !etaText.isEmpty() && !fluidTitle.contains(etaText)) {
+                fluidContent = etaText;
+            }
+            if (fluidContent.isEmpty() && !status.isEmpty() && !fluidTitle.contains(status)) {
+                fluidContent = status;
+            }
+            if (!brandName.isEmpty() && !fluidContent.contains(brandName)
+                    && !fluidTitle.contains(brandName)) {
+                fluidContent = fluidContent.isEmpty()
+                        ? brandName : (fluidContent + " · " + brandName);
+            }
+            final String capsuleTitle = status.isEmpty() ? fluidTitle : status;
+            final boolean showCapsuleIcon = eta.isEmpty();
+            final String capsuleContent = showCapsuleIcon ? capsuleTitle : eta;
+            final boolean showProgress = !ended && progress >= 0 && progress <= 100;
+            final int currentProgress = showProgress ? progress : 0;
+            final int currentStep = currentProgress >= 50 ? 2 : 1;
+            final int fluidProgress = currentProgress >= 50
+                    ? (currentProgress - 50) * 2
+                    : currentProgress * 2;
+
             final JSONObject ui = new JSONObject();
+            // 保留诊断与兼容字段
             ui.put("title", title);
             ui.put("subtitle", subtitle);
             ui.put("brandName", brandName);
@@ -262,10 +289,31 @@ final class TaobaoSeedlingData {
             ui.put("primaryInfo", primaryInfo);
             ui.put("secondaryInfo", secondaryInfo);
             ui.put("scene", "foodDelivery");
+            // 官方 536878642 pages/index.json 与 seedling.js 字段映射
+            ui.put("fluidTitle", fluidTitle);
+            ui.put("fluidContent", fluidContent);
+            ui.put("cardTitle", fluidTitle);
+            ui.put("cardContent", fluidContent);
+            ui.put("cardStatus", fluidTitle);
+            ui.put("cardStatusDesc", fluidContent);
+            ui.put("capsuleTitle", capsuleTitle);
+            ui.put("capsuleContent", capsuleContent);
+            ui.put("showCapsuleIcon", showCapsuleIcon);
+            ui.put("isShowFluidProgress", showProgress);
+            ui.put("currentProgress", currentProgress);
+            ui.put("middleCardProgress", currentProgress);
+            ui.put("currentStep", currentStep);
+            ui.put("fluidProgress", fluidProgress);
+            ui.put("progressTabContent", new JSONArray(Arrays.asList("接单", "取货", "送达")));
+            ui.put("isShowFluidButton", false);
+            ui.put("goodsImage", "");
+            ui.put("buttonText", "查看详情");
+            ui.put("voiceLabel", "");
 
             final JSONObject options = new JSONObject();
             options.put("pageId", PAGE_INDEX);
             options.put("isMilestone", true);
+            options.put("grade", 4);
             options.put("requestHideStatusBar", false);
             options.put("importance", 4);
             options.put("dataSourcePkgName", PACKAGE_NAME);

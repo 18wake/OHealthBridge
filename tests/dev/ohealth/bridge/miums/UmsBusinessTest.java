@@ -31,7 +31,7 @@ public final class UmsBusinessTest {
         check("nav-".equals(NAV.instancePrefix()));
         check("navigation".equals(NAV.domain()));
         check("pantanal.intent.prompt.NAVIGATION_PROMPT_V6".equals(NAV.action()));
-        check(SeedlingBusinesses.all().size() == 5);
+        check(SeedlingBusinesses.all().size() == 6);
         check(SeedlingBusinesses.forService(SID) == NAV);
         check(SeedlingBusinesses.forService("536879239") == BaiduBusiness.INSTANCE);
         check(SeedlingBusinesses.forCard("536879239", 0) == BaiduBusiness.INSTANCE);
@@ -42,16 +42,39 @@ public final class UmsBusinessTest {
         check(TrainBusiness.INSTANCE.upk("pages/index").lite);
         check(SeedlingBusinesses.forService("536872751") == FlightBusiness.INSTANCE);
         check(FlightBusiness.INSTANCE.upk("pages/index").lite);
-        check(SeedlingBusinesses.forService("536899035") == TaobaoBusiness.INSTANCE);
-        check(SeedlingBusinesses.slot("536899035", 0).business == TaobaoBusiness.INSTANCE);
+        check(SeedlingBusinesses.forService("536878642") == TaobaoBusiness.INSTANCE);
+        check(SeedlingBusinesses.slot("536878642", 0).business == TaobaoBusiness.INSTANCE);
+        check("takeout".equals(TaobaoBusiness.INSTANCE.domain()));
+        check("pantanal.intent.takeout.VIEW_ORDER_PROGRESS_V3".equals(TaobaoBusiness.INSTANCE.action()));
         UmsBusiness.Upk taobaoUpk = TaobaoBusiness.INSTANCE.upk("pages/index");
-        check(!taobaoUpk.lite && taobaoUpk.version == 1000001L
-                && "536899035_taobao.upk".equals(taobaoUpk.file));
+        check(taobaoUpk.lite && taobaoUpk.version == 1004017L
+                && "536878642_taobao_flash.upk".equals(taobaoUpk.file));
         UmsBusiness.Frame taobaoEnded = TaobaoBusiness.INSTANCE.accept(
                 "{\"options\":{\"pageId\":\"pages/index\",\"dataSourcePkgName\":\"com.taobao.taobao\"},"
-                + "\"ui_data\":{\"title\":\"已送达\",\"primaryInfo\":\"已结束\","
-                + "\"secondaryInfo\":\"订单已结束\",\"ended\":true}}");
+                + "\"ui_data\":{\"fluidTitle\":\"已取消\",\"title\":\"已取消\",\"ended\":true}}");
         check(taobaoEnded.terminal && taobaoEnded.ttlMs == 3000L);
+        check(SeedlingBusinesses.forService("536878933") == ExpressPickupBusiness.INSTANCE);
+        check(SeedlingBusinesses.forCard("", 536878933) == ExpressPickupBusiness.INSTANCE);
+        check(ExpressPickupBusiness.INSTANCE.instanceCount() == 4);
+        for (int i = 0; i < 4; i++) {
+            check(SeedlingBusinesses.slot("536878933", i).business == ExpressPickupBusiness.INSTANCE);
+        }
+        check(SeedlingBusinesses.slot("536878933", 4) == null);
+        UmsBusiness.Upk expressUpk = ExpressPickupBusiness.INSTANCE.upk("pages/index");
+        check(!expressUpk.lite && expressUpk.version == 1000100L
+                && "536878933_express_pickup_standard.upk".equals(expressUpk.file));
+        check("delivery".equals(ExpressPickupBusiness.INSTANCE.domain()));
+        check("pantanal.intent.delivery.FLUID_v3".equals(ExpressPickupBusiness.INSTANCE.action()));
+        UmsBusiness.Frame expressLive = ExpressPickupBusiness.INSTANCE.accept(
+                "{\"options\":{\"pageId\":\"pages/index\",\"dataSourcePkgName\":\"com.heytap.health:express\"},"
+                + "\"ui_data\":{\"title\":\"3-2-1045\",\"primaryInfo\":\"3-2-1045\","
+                + "\"secondaryInfo\":\"菜鸟驿站\",\"ended\":false}}");
+        check(!expressLive.terminal && expressLive.ttlMs == 1800000L);
+        UmsBusiness.Frame expressEnded = ExpressPickupBusiness.INSTANCE.accept(
+                "{\"options\":{\"pageId\":\"pages/index\",\"dataSourcePkgName\":\"com.heytap.health:express\"},"
+                + "\"ui_data\":{\"title\":\"已取件\",\"primaryInfo\":\"已取件\","
+                + "\"secondaryInfo\":\"菜鸟驿站\",\"ended\":true}}");
+        check(expressEnded.terminal && expressEnded.ttlMs == 3000L);
         check(!UmsBusiness.canRenew(true, true));
         check(UmsBusiness.canRenew(true, false));
         check(!UmsBusiness.canRenew(false, false));

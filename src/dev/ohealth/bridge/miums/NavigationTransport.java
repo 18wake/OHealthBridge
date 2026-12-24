@@ -343,7 +343,10 @@ public final class NavigationTransport {
                                 && types.startsWith("center:public-transit"))
                                 || (EXTRA_PACKAGES.containsValue(pkg)
                                 && (types.startsWith("center:public-transit")
-                                || types.startsWith("center:realtime_vehicle_arrival")));
+                                || types.startsWith("center:realtime_vehicle_arrival")
+                                || types.startsWith("center:pickup-code")
+                                || types.startsWith("center:access-code")
+                                || types.startsWith("center:common")));
                         if (transit) {
                             FORCE_NEW_FIELDS.set(Boolean.TRUE);
                             changed = true;

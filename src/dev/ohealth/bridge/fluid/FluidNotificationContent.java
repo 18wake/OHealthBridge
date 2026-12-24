@@ -202,10 +202,30 @@ final class FluidNotificationContent {
             if (!progress.isIndeterminate() && progress.getMax() > 0) {
                 data.progress = 100 * progress.getProgress() / progress.getMax();
             }
-        } else if (view instanceof ImageView && data.mainIconPng == null) {
+        } else if (view instanceof ImageView) {
+            String idName = entryName(pkgCtx, view.getId());
             Drawable image = ((ImageView) view).getDrawable();
-            if (image instanceof BitmapDrawable && image.getIntrinsicWidth() >= 32) {
-                data.mainIconPng = bitmapToPng(((BitmapDrawable) image).getBitmap());
+            if (image instanceof BitmapDrawable) {
+                Bitmap bmp = ((BitmapDrawable) image).getBitmap();
+                if (bmp != null && !bmp.isRecycled()) {
+                    if (data.mainIconPng == null && image.getIntrinsicWidth() >= 32) {
+                        data.mainIconPng = bitmapToPng(bmp);
+                    }
+                    if (data.productRawPng == null && !PickupCardHelper.isIgnoredProductViewId(idName)) {
+                        int minSide = Math.min(bmp.getWidth(), bmp.getHeight());
+                        float ratio = (float) Math.max(bmp.getWidth(), bmp.getHeight()) / Math.max(1, minSide);
+                        boolean preferred = PickupCardHelper.isPreferredProductViewId(idName);
+                        if (minSide >= 64 && (preferred || (ratio < 2.2f && !PickupCardHelper.isSolidColorBitmap(bmp)))) {
+                            ByteArrayOutputStream out = new ByteArrayOutputStream();
+                            if (bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                                byte[] raw = out.toByteArray();
+                                if (raw.length > 0) {
+                                    data.productRawPng = raw;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         } else if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;

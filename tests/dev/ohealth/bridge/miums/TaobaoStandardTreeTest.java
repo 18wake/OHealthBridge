@@ -66,11 +66,10 @@ public final class TaobaoStandardTreeTest {
     }
 
     public static EngineTreeNodeData render(String json) throws Exception {
-        UmsBusiness.Frame frame = TaobaoBusiness.INSTANCE.accept(json);
+        TaobaoBusiness.INSTANCE.accept(json);
         JSONObject data = new JSONObject(json);
         FakeSeedling seedling = new FakeSeedling();
-        if (TaobaoBusiness.INSTANCE.upk(frame.variant).lite
-                || !TaobaoStandardTree.isFlashFrame(data)
+        if (!TaobaoStandardTree.isFlashFrame(data)
                 || !TaobaoStandardTree.attach(seedling, data.getJSONObject("ui_data"), riderPng())) {
             throw new AssertionError("Taobao Standard frame rejected");
         }

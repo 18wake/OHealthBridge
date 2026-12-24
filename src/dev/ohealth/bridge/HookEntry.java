@@ -42,7 +42,7 @@ import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.103.7";
+    public static final String MODULE_VERSION = "2.104.2";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -246,6 +246,7 @@ public class HookEntry extends XposedModule {
                     dev.ohealth.bridge.fluid.BaiduSeedlingChannel.install(cl, this);
                     dev.ohealth.bridge.fluid.TravelSeedlingChannel.install(cl, this);
                     dev.ohealth.bridge.fluid.TaobaoSeedlingChannel.install(cl, this);
+                    dev.ohealth.bridge.fluid.ExpressPickupChannel.install(cl, this);
                     AmapFluidBridge.installNative(cl, this);
                 } else {
                     AmapFluidBridge.install(cl, this, Config.get().fluidSync);
