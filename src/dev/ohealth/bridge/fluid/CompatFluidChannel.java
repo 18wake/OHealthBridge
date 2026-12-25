@@ -4,13 +4,12 @@ import android.os.Bundle;
 
 import org.json.JSONObject;
 
-import java.lang.reflect.Method;
-import java.util.concurrent.atomic.AtomicInteger;
-
 import dev.ohealth.bridge.Xp;
-import dev.ohealth.bridge.miums.NativeSeedlingClient;
 import dev.ohealth.bridge.miums.NavigationTransport;
-import dev.ohealth.bridge.miums.SeedlingOutputModifier;
+import dev.ohealth.bridge.miums.StandardTreeBuilder;
+import dev.ohealth.bridge.miums.UmsChannel;
+import dev.ohealth.bridge.miums.UmsRenderHook;
+import dev.ohealth.bridge.miums.VirtualUmsBootstrap;
 import io.github.libxposed.api.XposedInterface;
 
 /**
@@ -24,20 +23,18 @@ public final class CompatFluidChannel {
     static final String DATA_SOURCE_PKG = MiumsCompatBridge.GENERIC_DATA_SOURCE_PKG;
     static final int SLOT_COUNT = 4;
 
+    private static final UmsChannel CHANNEL = UmsChannel.of(SERVICE_ID);
     private static final ExpressPickupChannel.SlotTable SLOTS =
             new ExpressPickupChannel.SlotTable(SLOT_COUNT);
-    private static final AtomicInteger PENDING_VIBRATE = new AtomicInteger(0);
     private static final String[] SLOT_FINGERPRINTS = new String[SLOT_COUNT];
     private static volatile boolean sRegistered;
-    private static volatile boolean sConverterHooked;
     private static volatile int sLastSlot = 0;
 
     private CompatFluidChannel() {
     }
 
     static boolean isReady() {
-        return NativeSeedlingClient.isReady()
-                && NativeSeedlingClient.forSlot(SERVICE_ID, 0) != null;
+        return CHANNEL.isReady();
     }
 
     static int tryPublish(String notificationKey, long postTime, String targetPkg,
@@ -52,8 +49,7 @@ public final class CompatFluidChannel {
         if (slot < 0) {
             return -1;
         }
-        NativeSeedlingClient client = clientForSlot(slot);
-        if (client == null) {
+        if (!CHANNEL.isReady(slot)) {
             return -1;
         }
         try {
@@ -85,11 +81,9 @@ public final class CompatFluidChannel {
                     + spec.keyTypes + "|" + title + "|" + body + "|" + spec.stateFingerprint;
             MiumsCompatBridge.putGenericSlotSpec(slot, spec);
             sLastSlot = slot;
-            if (alert == 1) {
-                PENDING_VIBRATE.incrementAndGet();
-            }
-            client.setNotificationKey(notificationKey);
-            boolean accepted = client.publish(root.toString(), fp, "compat-fluid slot=" + slot);
+            CHANNEL.setNotificationKey(slot, notificationKey);
+            boolean accepted = CHANNEL.publish(slot, root.toString(), fp,
+                    "compat-fluid slot=" + slot, alert == 1);
             if (accepted) {
                 SLOT_FINGERPRINTS[slot] = fp;
                 return slot;
@@ -117,19 +111,27 @@ public final class CompatFluidChannel {
             return;
         }
         MiumsCompatBridge.putGenericSlotSpec(slot, null);
-        NativeSeedlingClient client = clientForSlot(slot);
-        if (client != null) {
-            client.clear();
-        }
+        CHANNEL.clear(slot);
     }
 
     public static synchronized void install(ClassLoader cl, XposedInterface xp) {
         if (!sRegistered) {
             sRegistered = true;
-            NavigationTransport.registerModifier(
+            VirtualUmsBootstrap.registerStandardTreeBuilder(new StandardTreeBuilder() {
+                @Override
+                public boolean matches(JSONObject root) {
+                    return MiumsCompatBridge.isGenericCompatFrame(root);
+                }
+
+                @Override
+                public boolean attach(Object seedlingUiData, JSONObject ui) {
+                    return MiumsCompatBridge.attachGenericCompat(seedlingUiData, ui);
+                }
+            });
+            NavigationTransport.registerHook(
                     SERVICE_ID,
                     DATA_SOURCE_PKG,
-                    new SeedlingOutputModifier() {
+                    new UmsRenderHook.Adapter() {
                         @Override
                         public void onSeedlingTree(Object seedlingUiData, boolean isTransit) {
                             if (seedlingUiData != null) {
@@ -150,63 +152,22 @@ public final class CompatFluidChannel {
 
                         @Override
                         public void onWatchOutput(Bundle data, boolean isTransit) {
-                            applyWatchBundle(data, true);
+                            applyWatchBundle(data);
                         }
-                    });
-        }
-        if (sConverterHooked || cl == null || xp == null) {
-            return;
-        }
-        try {
-            Method convM = OHealthCompat.resolveConvertFluidNew(cl);
-            if (convM == null) {
-                return;
-            }
-            convM.setAccessible(true);
-            xp.hook(convM).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    Object arg1 = chain.getArg(1);
-                    if (arg1 instanceof Bundle) {
-                        Bundle b = (Bundle) arg1;
-                        if (SERVICE_ID.equals(b.getString("KEY_SERVICE_ID", ""))) {
-                            applyWatchBundle(b, false);
+
+                        @Override
+                        public void onConvertBundle(Bundle data) {
+                            applyWatchBundle(data);
                         }
-                    }
-                    return chain.proceed();
-                }
-            });
-            sConverterHooked = true;
-            Xp.log(TAG, "compat fluid converter hook ready");
-        } catch (Throwable t) {
-            Xp.log(TAG, "compat fluid converter hook failed " + t.getClass().getSimpleName());
+                    }, true);
         }
     }
 
-    private static void applyWatchBundle(Bundle data, boolean fromTransport) {
+    private static void applyWatchBundle(Bundle data) {
         if (data == null) return;
         FluidTemplateSpec spec = MiumsCompatBridge.findGenericSpecForBundle(data, sLastSlot);
         if (spec != null) {
             MiumsCompatBridge.applyWatchBundle(data, spec);
-        }
-        if (fromTransport) {
-            data.putInt("KEY_NOTIFY_LEVEL", consumePendingVibrate() ? 1 : 0);
-        }
-    }
-
-    private static boolean consumePendingVibrate() {
-        while (true) {
-            int cur = PENDING_VIBRATE.get();
-            if (cur <= 0) return false;
-            if (PENDING_VIBRATE.compareAndSet(cur, cur - 1)) return true;
-        }
-    }
-
-    private static NativeSeedlingClient clientForSlot(int slot) {
-        try {
-            return NativeSeedlingClient.forSlot(SERVICE_ID, slot);
-        } catch (Throwable ignored) {
-            return null;
         }
     }
 }

@@ -119,7 +119,93 @@ public final class BaiduTransitHook {
             "com.baidu.walknavi.WNavigator";
 
     static final int MAX_PAYLOAD = 380_000;
-    private static final android.os.Binder HOST_TOKEN = new android.os.Binder();
+    private static final Object PROBE_LOCK = new Object();
+
+    private static final class ActiveSession {
+        final String mainScene;
+        final String navSessionId;
+        String scene = "";
+        int type = -1;
+        String payload = "";
+        String proc = "";
+        XposedInterface xp;
+
+        ActiveSession(String mainScene, String navSessionId) {
+            this.mainScene = mainScene;
+            this.navSessionId = navSessionId;
+        }
+    }
+
+    private static final Map<String, ActiveSession> ACTIVE_SESSIONS =
+            new java.util.LinkedHashMap<String, ActiveSession>();
+    private static final AtomicBoolean sSyncReceiverRegistered = new AtomicBoolean(false);
+    private static final android.os.Handler PROBE_HANDLER =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
+    private static final android.os.Binder HOST_TOKEN = new android.os.Binder() {
+        @Override
+        protected boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply,
+                                     int flags) throws android.os.RemoteException {
+            if (dev.ohealth.bridge.miums.NavProbeProtocol.dispatchProbeTransact(
+                    code, data, reply, new dev.ohealth.bridge.miums.NavProbeProtocol.ProbeHandler() {
+                        @Override
+                        public String onProbe(String expectedSessionId) {
+                            final String matchedMainScene;
+                            final String matchedSessionId;
+                            synchronized (PROBE_LOCK) {
+                                ActiveSession matched = findActiveSessionLocked(expectedSessionId);
+                                if (matched != null) {
+                                    matchedMainScene = matched.mainScene;
+                                    matchedSessionId = matched.navSessionId;
+                                } else {
+                                    matchedMainScene = "";
+                                    matchedSessionId = "";
+                                }
+                            }
+                            if (!matchedSessionId.isEmpty()) {
+                                PROBE_HANDLER.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        repushSession(matchedMainScene, "probe");
+                                    }
+                                });
+                            }
+                            return matchedSessionId;
+                        }
+                    })) {
+                return true;
+            }
+            return super.onTransact(code, data, reply, flags);
+        }
+    };
+
+    private static ActiveSession findActiveSessionLocked(String expectedSessionId) {
+        if (ACTIVE_SESSIONS.isEmpty()) {
+            return null;
+        }
+        if (expectedSessionId != null && !expectedSessionId.isEmpty()) {
+            for (ActiveSession s : ACTIVE_SESSIONS.values()) {
+                if (expectedSessionId.equals(s.navSessionId)) {
+                    return s;
+                }
+            }
+            return null;
+        }
+        for (ActiveSession s : ACTIVE_SESSIONS.values()) {
+            return s;
+        }
+        return null;
+    }
+
+    private static String mainSceneFor(String scene) {
+        if (SCENE_WALK_TRAFFIC.equals(scene)) {
+            return SCENE_WALK;
+        }
+        if (SCENE_CAR_TRAFFIC.equals(scene)) {
+            return SCENE_CAR;
+        }
+        return (scene == null || scene.isEmpty()) ? "unknown" : scene;
+    }
 
     private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
     private static volatile Context sAppContext;
@@ -1466,11 +1552,115 @@ public final class BaiduTransitHook {
         return json;
     }
 
+    private static void ensureSyncReceiver(Context ctx) {
+        if (ctx == null || !sSyncReceiverRegistered.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            final android.content.BroadcastReceiver receiver = new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null
+                            || !dev.ohealth.bridge.miums.NavProbeProtocol.ACTION_REQUEST_SYNC
+                                    .equals(intent.getAction())) {
+                        return;
+                    }
+                    repushAllSessions("request_sync");
+                }
+            };
+            final android.content.IntentFilter filter = new android.content.IntentFilter(
+                    dev.ohealth.bridge.miums.NavProbeProtocol.ACTION_REQUEST_SYNC);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ctx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                ctx.registerReceiver(receiver, filter);
+            }
+        } catch (Throwable ignored) {
+            sSyncReceiverRegistered.set(false);
+        }
+    }
+
+    private static void repushSession(String mainScene, String reason) {
+        final String scene;
+        final int type;
+        final String payload;
+        final String proc;
+        final XposedInterface xp;
+        final String sessionId;
+        synchronized (PROBE_LOCK) {
+            ActiveSession s = ACTIVE_SESSIONS.get(mainScene);
+            if (s == null || s.payload.isEmpty()) {
+                return;
+            }
+            scene = s.scene;
+            type = s.type;
+            payload = s.payload;
+            proc = s.proc;
+            xp = s.xp;
+            sessionId = s.navSessionId;
+        }
+        if (xp != null) {
+            xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] repush session reason=" + reason
+                    + " scene=" + scene + " session=" + sessionId);
+            sendToOHealth(scene, type, payload, proc, xp);
+        }
+    }
+
+    private static void repushAllSessions(String reason) {
+        final List<String> keys;
+        synchronized (PROBE_LOCK) {
+            keys = new ArrayList<String>(ACTIVE_SESSIONS.keySet());
+        }
+        for (String key : keys) {
+            repushSession(key, reason);
+        }
+    }
+
     private static void sendToOHealth(String scene, int type, String payload,
                                       String proc, XposedInterface xp) {
         final Context ctx = resolveContext();
         if (ctx == null) {
             return;
+        }
+        ensureSyncReceiver(ctx);
+        final String sessionId;
+        synchronized (PROBE_LOCK) {
+            if (SCENE_END.equals(scene)) {
+                boolean endAll = END_ALL.equals(payload)
+                        || (payload != null && payload.contains("\"scene\":\"*\""));
+                String endedSession = "";
+                if (endAll) {
+                    ACTIVE_SESSIONS.clear();
+                } else if (payload != null) {
+                    java.util.Iterator<Map.Entry<String, ActiveSession>> it =
+                            ACTIVE_SESSIONS.entrySet().iterator();
+                    while (it.hasNext()) {
+                        Map.Entry<String, ActiveSession> entry = it.next();
+                        if (payload.contains("\"scene\":\"" + entry.getKey() + "\"")) {
+                            endedSession = entry.getValue().navSessionId;
+                            it.remove();
+                        }
+                    }
+                }
+                sessionId = endedSession;
+            } else {
+                String mainScene = mainSceneFor(scene);
+                ActiveSession s = ACTIVE_SESSIONS.get(mainScene);
+                if (s == null) {
+                    s = new ActiveSession(mainScene, java.util.UUID.randomUUID().toString());
+                    ACTIVE_SESSIONS.put(mainScene, s);
+                }
+                boolean isTrafficSub = SCENE_WALK_TRAFFIC.equals(scene)
+                        || SCENE_CAR_TRAFFIC.equals(scene);
+                if (!isTrafficSub || s.payload.isEmpty()) {
+                    s.scene = scene == null ? "" : scene;
+                    s.type = type;
+                    s.payload = payload == null ? "" : payload;
+                    s.proc = proc == null ? "" : proc;
+                    s.xp = xp;
+                }
+                sessionId = s.navSessionId;
+            }
         }
         final Intent intent = new Intent(ACTION);
         intent.setPackage(OHEALTH_PKG);
@@ -1479,6 +1669,7 @@ public final class BaiduTransitHook {
         intent.putExtra("type", type);
         intent.putExtra("json", payload);
         intent.putExtra("sentAt", android.os.SystemClock.elapsedRealtime());
+        intent.putExtra("navSessionId", sessionId);
         final android.os.Bundle hostBundle = new android.os.Bundle();
         hostBundle.putBinder("hostToken", HOST_TOKEN);
         intent.putExtra("hostBundle", hostBundle);

@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
+import android.os.Parcelable;
 
 import org.json.JSONObject;
 
@@ -12,9 +13,11 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import dev.ohealth.bridge.fluid.HyperOsFocusParser.FocusData;
@@ -257,11 +260,13 @@ public final class MiumsCompatBridge {
 
             boolean hasB = false;
             boolean hasB0 = false;
+            boolean hasB1 = false;
             String mainTitle = spec.legacyB1;
             String mainBody = spec.legacyC1;
             for (FluidTemplateSpec.TextItem item : spec.texts) {
                 if ("B".equals(item.level)) hasB = true;
                 if ("B0".equals(item.level)) hasB0 = true;
+                if ("B1".equals(item.level)) hasB1 = true;
                 if ((mainTitle == null || mainTitle.isEmpty()) && "B1".equals(item.level)) {
                     mainTitle = item.text;
                 }
@@ -272,6 +277,10 @@ public final class MiumsCompatBridge {
                 children.add(node(ctor, "text", item.level,
                         "text", item.text,
                         "color", toHexArgb(item.color != 0 ? item.color : 0xFFFFFFFF)));
+            }
+            if (!hasB1 && spec.legacyB1 != null && !spec.legacyB1.trim().isEmpty()) {
+                children.add(node(ctor, "text", "B1",
+                        "text", spec.legacyB1.trim(), "color", "#FFFFFFFF"));
             }
             if (!hasB && spec.indicatorText != null && !spec.indicatorText.isEmpty()) {
                 children.add(node(ctor, "text", "B",
@@ -384,7 +393,19 @@ public final class MiumsCompatBridge {
     static void applyWatchBundle(Bundle data, FluidTemplateSpec spec) {
         if (data == null || spec == null) return;
         boolean isAccessCode = spec.keyTypes != null && spec.keyTypes.contains("access-code");
-        data.putString("KEY_TYPES", spec.keyTypes);
+        boolean isCustomTravel = "custom:travel".equals(spec.keyTypes);
+        if (isCustomTravel) {
+            if (spec.indicatorText != null && !spec.indicatorText.isEmpty()) {
+                data.putString("compatLeftText", spec.indicatorText);
+            }
+            if (spec.indicatorRightText != null && !spec.indicatorRightText.isEmpty()) {
+                data.putString("compatRightText", spec.indicatorRightText);
+            }
+            boolean hasTravelTexts = populateCustomTravelTexts(data, spec);
+            data.putString("KEY_TYPES", hasTravelTexts ? "custom:travel" : "center:common");
+        } else {
+            data.putString("KEY_TYPES", spec.keyTypes);
+        }
         data.putBoolean("KEY_NOTIFY_FORCE_SHOW", true);
         int bgStart = spec.bgColorStart != 0 ? spec.bgColorStart : 0xFF25334A;
         int bgEnd = spec.bgColorEnd != 0 ? spec.bgColorEnd : 0xFF0C1016;
@@ -425,6 +446,81 @@ public final class MiumsCompatBridge {
             data.putInt("key_process_transit_cur_index", tp.curIndex);
             data.putBoolean("key_process_transit_is_current", tp.isCurrent);
             data.putBoolean("key_process_transit_is_transfer_line", tp.isTransferLine);
+        }
+    }
+
+    private static boolean populateCustomTravelTexts(Bundle data, FluidTemplateSpec spec) {
+        try {
+            ArrayList<Parcelable> texts = data.getParcelableArrayList("KEY_TEXTS");
+            if (texts == null || texts.isEmpty()) {
+                return false;
+            }
+            Set<String> existingLevels = new HashSet<String>();
+            Class<?> textInfoClass = null;
+            for (Object item : texts) {
+                if (item == null) continue;
+                if (textInfoClass == null) {
+                    textInfoClass = item.getClass();
+                }
+                Object lvl = item.getClass().getMethod("getLevel").invoke(item);
+                if (lvl != null) {
+                    existingLevels.add(String.valueOf(lvl));
+                }
+            }
+            if (textInfoClass == null) {
+                return false;
+            }
+            Constructor<?> ctor;
+            try {
+                ctor = textInfoClass.getConstructor(
+                        String.class, String.class, int.class, long.class,
+                        boolean.class, int.class, int.class, ArrayList.class);
+            } catch (NoSuchMethodException ignored) {
+                ctor = textInfoClass.getConstructor(
+                        String.class, String.class, int.class, long.class,
+                        boolean.class, int.class, int.class, List.class);
+            }
+            for (FluidTemplateSpec.TextItem item : spec.texts) {
+                if (item == null || item.level == null || item.text == null || item.text.isEmpty()) {
+                    continue;
+                }
+                if (existingLevels.contains(item.level)) {
+                    continue;
+                }
+                Object created = ctor.newInstance(
+                        item.text, item.level,
+                        item.color != 0 ? item.color : 0xFFFFFFFF,
+                        0L, false, 0, 0, new ArrayList<Object>());
+                if (created instanceof Parcelable) {
+                    texts.add((Parcelable) created);
+                    existingLevels.add(item.level);
+                }
+            }
+            if (spec.indicatorText != null && !spec.indicatorText.isEmpty()
+                    && !existingLevels.contains("compatLeftText")) {
+                Object left = ctor.newInstance(spec.indicatorText, "compatLeftText",
+                        0xFFFFFFFF, 0L, false, 0, 0, new ArrayList<Object>());
+                if (left instanceof Parcelable) {
+                    texts.add((Parcelable) left);
+                    existingLevels.add("compatLeftText");
+                }
+            }
+            if (spec.indicatorRightText != null && !spec.indicatorRightText.isEmpty()
+                    && !existingLevels.contains("compatRightText")) {
+                int rightColor = spec.indicatorRightColor != 0
+                        ? spec.indicatorRightColor : 0xFFFFD166;
+                Object right = ctor.newInstance(spec.indicatorRightText, "compatRightText",
+                        rightColor, 0L, false, 0, 0, new ArrayList<Object>());
+                if (right instanceof Parcelable) {
+                    texts.add((Parcelable) right);
+                    existingLevels.add("compatRightText");
+                }
+            }
+            return existingLevels.contains("departureStation")
+                    || existingLevels.contains("arrivalStation")
+                    || existingLevels.contains("title");
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 

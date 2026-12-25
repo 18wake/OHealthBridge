@@ -5,22 +5,18 @@ import android.content.Context;
 import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
 
-import java.lang.reflect.Method;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-import dev.ohealth.bridge.Xp;
 import dev.ohealth.bridge.fluid.HyperOsFocusParser.FocusData;
 import dev.ohealth.bridge.fluid.OfficialLiteSeedlingData.Result;
 import dev.ohealth.bridge.fluid.OfficialLiteSeedlingData.ServiceSpec;
-import dev.ohealth.bridge.miums.NativeSeedlingClient;
 import dev.ohealth.bridge.miums.NavigationTransport;
-import dev.ohealth.bridge.miums.SeedlingOutputModifier;
+import dev.ohealth.bridge.miums.UmsChannel;
+import dev.ohealth.bridge.miums.UmsRenderHook;
 import io.github.libxposed.api.XposedInterface;
 
 /**
@@ -40,45 +36,38 @@ public final class OfficialLiteSeedlingChannel {
     private static final Map<String, FluidTemplateSpec> COMPAT_SPECS =
             new ConcurrentHashMap<String, FluidTemplateSpec>();
     private static final Set<String> COMPAT_ACTIVE =
-            Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private static volatile boolean sRegistered;
-    private static volatile boolean sConverterHooked;
     private static long eventEpoch;
     private static String lastAmapTaxiKey;
 
     static {
-        Map<String, TaobaoSeedlingPolicy<Result>> map =
-                new LinkedHashMap<String, TaobaoSeedlingPolicy<Result>>();
+        java.util.Map<String, TaobaoSeedlingPolicy<Result>> map =
+                new java.util.LinkedHashMap<String, TaobaoSeedlingPolicy<Result>>();
         for (final ServiceSpec spec : OfficialLiteSeedlingData.specsByServiceId().values()) {
+            final UmsChannel channel = UmsChannel.of(spec.serviceId);
             map.put(spec.serviceId,
                     new TaobaoSeedlingPolicy<Result>(new TaobaoSeedlingPolicy.Publisher<Result>() {
                         @Override
                         public int publish(String key, Result data, String fingerprint) {
-                            if (!NativeSeedlingClient.isReady()) {
+                            if (!channel.isReady()) {
                                 return TaobaoSeedlingPolicy.NOT_READY;
                             }
-                            NativeSeedlingClient client = clientForSlot(spec.serviceId);
-                            if (client == null) {
-                                return TaobaoSeedlingPolicy.NOT_READY;
-                            }
-                            client.setNotificationKey(BROADCAST_AMAP_TAXI_KEY.equals(key) ? null : key);
-                            boolean accepted = client.publish(
-                                    data.json, fingerprint, "official-lite-" + spec.serviceId);
-                            return accepted && !client.hasPendingWrite()
+                            channel.setNotificationKey(0, BROADCAST_AMAP_TAXI_KEY.equals(key) ? null : key);
+                            boolean accepted = channel.publish(0,
+                                    data.json, fingerprint, "official-lite-" + spec.serviceId, false);
+                            return accepted && !channel.hasPendingWrite(0)
                                     ? TaobaoSeedlingPolicy.PUBLISHED
                                     : TaobaoSeedlingPolicy.PENDING;
                         }
 
                         @Override
                         public void clear() {
-                            NativeSeedlingClient client = clientForSlot(spec.serviceId);
-                            if (client != null) {
-                                client.clear();
-                            }
+                            channel.clear(0);
                         }
                     }));
         }
-        POLICIES = Collections.unmodifiableMap(map);
+        POLICIES = java.util.Collections.unmodifiableMap(map);
     }
 
     private OfficialLiteSeedlingChannel() {
@@ -222,7 +211,7 @@ public final class OfficialLiteSeedlingChannel {
      * fall back to its legacy compatibility card.
      */
     static boolean handleAmapTaxiScene(AmapSceneData event, FocusData focus, String key) {
-        if (!NativeSeedlingClient.isReady()) {
+        if (!UmsChannel.of(OfficialLiteSeedlingData.SID_AMAP_TAXI).isReady()) {
             return false;
         }
         synchronized (OfficialLiteSeedlingChannel.class) {
@@ -394,10 +383,10 @@ public final class OfficialLiteSeedlingChannel {
         if (!sRegistered) {
             sRegistered = true;
             for (final ServiceSpec spec : OfficialLiteSeedlingData.specsByServiceId().values()) {
-                NavigationTransport.registerModifier(
+                NavigationTransport.registerHook(
                         spec.serviceId,
                         spec.primaryPkg,
-                        new SeedlingOutputModifier() {
+                        new UmsRenderHook.Adapter() {
                             @Override
                             public void onSeedlingTree(Object seedlingUiData, boolean isTransit) {
                                 if (COMPAT_ACTIVE.contains(spec.serviceId)) {
@@ -412,39 +401,13 @@ public final class OfficialLiteSeedlingChannel {
                             public void onWatchOutput(Bundle data, boolean isTransit) {
                                 applyWatchGradient(data, spec);
                             }
-                        });
+
+                            @Override
+                            public void onConvertBundle(Bundle data) {
+                                applyWatchGradient(data, spec);
+                            }
+                        }, false);
             }
-        }
-        if (sConverterHooked || cl == null || xp == null) {
-            return;
-        }
-        try {
-            final Method convM = OHealthCompat.resolveConvertFluidNew(cl);
-            if (convM == null) {
-                Xp.log(TAG, "official lite converter hook unavailable");
-                return;
-            }
-            convM.setAccessible(true);
-            xp.hook(convM).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    final Object arg1 = chain.getArg(1);
-                    if (arg1 instanceof Bundle) {
-                        final Bundle b = (Bundle) arg1;
-                        ServiceSpec spec = OfficialLiteSeedlingData.specFor(
-                                b.getString("KEY_SERVICE_ID", ""));
-                        if (spec != null) {
-                            applyWatchGradient(b, spec);
-                        }
-                    }
-                    return chain.proceed();
-                }
-            });
-            sConverterHooked = true;
-            Xp.log(TAG, "official lite converter hook ready: "
-                    + convM.getDeclaringClass().getName() + "#" + convM.getName());
-        } catch (Throwable t) {
-            Xp.log(TAG, "official lite converter hook failed " + t.getClass().getSimpleName());
         }
     }
 
@@ -466,13 +429,5 @@ public final class OfficialLiteSeedlingChannel {
         data.putInt("F1_COLOR", spec.bgColorStart);
         data.putInt("F1_COLOR_START", spec.bgColorStart);
         data.putInt("F1_COLOR_END", spec.bgColorEnd);
-    }
-
-    private static NativeSeedlingClient clientForSlot(String serviceId) {
-        try {
-            return NativeSeedlingClient.forSlot(serviceId, 0);
-        } catch (Throwable ignored) {
-            return null;
-        }
     }
 }

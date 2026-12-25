@@ -9,7 +9,7 @@ final class FlightBusiness implements UmsBusiness {
     private static final String SERVICE_ID = "536872751";
     private static final int CARD_TYPE = Integer.parseInt(SERVICE_ID);
     private static final String DEFAULT_PAGE = "pages/index";
-    private static final Upk FLIGHT_UPK = new Upk(1000008L, SERVICE_ID + "_flight.upk", true);
+    private static final Upk FLIGHT_UPK = new Upk(1000009L, SERVICE_ID + "_flight.upk");
 
     private FlightBusiness() {}
 
