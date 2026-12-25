@@ -579,7 +579,7 @@ final class BaiduTransitBridge {
     }
 
     private static boolean isTransitAlertFp(int vibFp) {
-        return vibFp == 8104 || vibFp == 8103 || vibFp == 8101 || vibFp == 8200;
+        return vibFp == 8104 || vibFp == 8103 || vibFp == 8102 || vibFp == 8101 || vibFp == 8200;
     }
 
     private static String vibCooldownKey(TransitSession s, int vibFp) {
@@ -2706,9 +2706,12 @@ final class BaiduTransitBridge {
                     : (effectiveStep != null && effectiveStep.stopNum > 0 && atStartStation
                     ? effectiveStep.stopNum : -1);
             final String remainLabel = displayRemain > 0 ? ("剩" + displayRemain + "站") : "";
-            final boolean isArrivingAtEnd = displayRemain == 0
-                    || (displayRemain < 0 && !atStartStation && sameStationName(midNode, endName))
-                    || s.bindStatus.contains("ARRIVE") || s.bindStatus.contains("到达");
+            // bindStatus == ARRIVE_STATION 仅表示停靠任意站点（含途经站），
+            // 绝不能在 remainStations > 0 时据此判为“即将到达下车站”，否则每过一站都会把 vibFp 切到 8103 触发震动。
+            final boolean isArrivingAtEnd = !atStartStation
+                    && (displayRemain == 0
+                    || (displayRemain < 0 && (atDestStation
+                            || (!s.nextStation.isEmpty() && sameStationName(s.nextStation, endName)))));
             final boolean isArrivingSoon = displayRemain == 1 || isArrivingAtEnd;
             final boolean showSubwayExit = isSubway && !subwayExitLabel.isEmpty() && !isSameStationTransfer;
             final String segArrivalClock = resolveCurrentSegmentArrivalClock(
@@ -2721,6 +2724,9 @@ final class BaiduTransitBridge {
             final String headerRight;
             if (isArrivingSoon && showSubwayExit) {
                 headerRight = "即将到站 · " + shortStr(endName, 5) + " " + subwayExitLabel
+                        + (segEtaSuffix.isEmpty() ? "" : " " + segEtaSuffix);
+            } else if (isSubway && isArrivingSoon) {
+                headerRight = "即将到站 · " + shortStr(endName, 6)
                         + (segEtaSuffix.isEmpty() ? "" : " " + segEtaSuffix);
             } else if (!remainLabel.isEmpty()) {
                 headerRight = remainLabel
@@ -2808,8 +2814,9 @@ final class BaiduTransitBridge {
                         ? segArrivalClock
                         : compactEtaLabel(!s.etaText.isEmpty() ? s.etaText : s.totalDur);
             }
-            if (!remainLabel.isEmpty()) {
-                spec.indicatorText = remainLabel;
+            final String indicatorLeft = (isSubway && isArrivingSoon) ? "即将到站" : remainLabel;
+            if (!indicatorLeft.isEmpty()) {
+                spec.indicatorText = indicatorLeft;
                 spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
                 if (!rightMetric.isEmpty() && !rightMetric.equals(spec.indicatorText)) {
                     spec.addText("B0", rightMetric, 0xFF66E0A3, 0);
@@ -2830,7 +2837,9 @@ final class BaiduTransitBridge {
             spec.legacyB1 = title;
             spec.legacyC1 = body;
             spec.defaultC = title;
-            vibFp = isArrivingAtEnd ? 8103 : (displayRemain == 1 ? 8101 : 8100);
+            vibFp = isArrivingAtEnd ? 8103
+                    : (displayRemain == 1 ? 8101
+                    : (displayRemain == 2 ? 8102 : 8100));
         }
 
         injectBusIfChanged(cl, s, title, body, spec, vibFp);
@@ -3641,6 +3650,9 @@ final class BaiduTransitBridge {
         }
         if (remainStations == 1) {
             return 8101;
+        }
+        if (remainStations == 2) {
+            return 8102;
         }
         return 8100;
     }
