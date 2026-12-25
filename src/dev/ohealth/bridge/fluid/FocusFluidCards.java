@@ -60,7 +60,6 @@ final class FocusFluidCards {
     static boolean acceptsPackage(String pkg, boolean nativeMode) {
         return pkg != null
                 && !AmapRouteSource.AMAP_PACKAGE.equals(pkg)
-                && !(nativeMode && BaiduTransitHook.BAIDU_MAP_PKG.equals(pkg))
                 && !Config.TARGET_PKG.equals(pkg)
                 && !Config.MODULE_PKG.equals(pkg);
     }
@@ -244,8 +243,6 @@ final class FocusFluidCards {
         final int cardNumId = Integer.parseInt(id);
         final boolean isBaiduTaxi = BaiduTransitHook.BAIDU_MAP_PKG.equals(target)
                 && "taxi-2step".equals(spec.sceneName);
-        final boolean isTravel = "travel".equals(spec.sceneName);
-        final int travelSlot = (isTravel && spec.travelMeta != null && spec.travelMeta.isFlight) ? 1 : 0;
         final int seedlingKind;
         final int seedlingSlot;
         final String sentTag;
@@ -266,23 +263,6 @@ final class FocusFluidCards {
             seedlingKind = 1;
             seedlingSlot = 0;
             sentTag = "sent taxi-2step (seedling)";
-        } else if (isTravel && TravelSeedlingChannel.isReady(travelSlot)) {
-            TravelSeedlingChannel.setNotificationKey(travelSlot, sbn.getKey());
-            if (TravelSeedlingChannel.tryPublish(travelSlot, target, title, text, spec, alert)
-                    == TravelSeedlingChannel.PublishResult.DELIVERED) {
-                if (stored != null && remove != null) {
-                    final Bundle stalePayload = new Bundle();
-                    stalePayload.putString("sbn_package", stored);
-                    stalePayload.putInt("sbn_id", cardNumId);
-                    remove.invoke(removeTarget, stalePayload);
-                    prefs.edit().remove(id).apply();
-                }
-                seedlingKind = 2;
-                seedlingSlot = travelSlot;
-                sentTag = "sent travel (seedling slot=" + travelSlot + ")";
-            } else {
-                return false;
-            }
         } else if (nativeMode && CompatFluidChannel.isReady()) {
             int compatSlot = CompatFluidChannel.tryPublish(
                     sbn.getKey(), sbn.getPostTime(), target, title, text, spec, alert);
@@ -313,7 +293,7 @@ final class FocusFluidCards {
         } else {
             cancelExpiry(id);
         }
-        if (previous == null && sent.seedlingKind != 3 && "access-code".equals(spec.sceneName)) {
+        if (previous == null && sent.seedlingKind == 3 && "access-code".equals(spec.sceneName)) {
             schedulePickupImageRefresh(target, title, text, icon, picture, focus, id, cardNumId, sent);
         }
         record(sentTag);

@@ -145,9 +145,17 @@ public final class NativeSeedlingClient {
     private final NativePublishPolicy.TransitRefresh transitRefresh = new NativePublishPolicy.TransitRefresh();
     private android.os.IBinder hostToken;
     private String notificationKey;
+    private String navSessionId = "";
+    private static final java.util.concurrent.atomic.AtomicBoolean sTransportHelloSent =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private NativeSeedlingClient(ServiceSlot slot) {
         this.slot = slot;
+    }
+
+    /** 记录源地图进程的导航会话 ID，供健康重启后 {@code :ums} 审查是否为同一次导航。 */
+    public synchronized void setNavSessionId(String id) {
+        this.navSessionId = id == null ? "" : id.trim();
     }
 
     /** 绑定源业务进程的匿名 Binder 令牌，供独立 UMS 进程通过 linkToDeath 监听进程存活。 */
@@ -638,7 +646,8 @@ public final class NativeSeedlingClient {
             recordActiveWatchCard(pkg, cardId);
         }
         log("channel ready " + callbackId);
-        if (slot.business == NavigationBusiness.INSTANCE && cardId >= 0) {
+        if ((slot.business == NavigationBusiness.INSTANCE
+                || slot.business == BaiduBusiness.INSTANCE) && cardId >= 0) {
             synchronized (this) {
                 if (cardId > pendingStaleCleanupCardId) pendingStaleCleanupCardId = cardId;
             }
@@ -679,20 +688,23 @@ public final class NativeSeedlingClient {
     }
 
     /**
-     * 健康每次重建卡都会拿到新的 cardId；进程被杀或升级安装后旧表项不会再被关闭。
-     * 按递增水位补发旧 ID 的逐卡移除，只处理高德包，不碰其他通知。
+     * 健康每次重建卡（如切换 UPK 页面/变体）都会拿到新的 cardId；进程被杀、升级或页面切换后
+     * 旧表项可能残留在手表上。按递增水位补发旧 ID 的逐卡移除，只处理对应地图包，不碰其他通知。
      * 窗口限制在最近 64 个 ID，避免异常大的计数一次阻塞蓝牙发送队列。
      */
-    private static void sweepStaleAmapCards(ClassLoader cl, int currentCardId) {
+    private static void sweepStaleWatchCards(final ClassLoader cl, final String pkg,
+                                             final String prefKey, final int currentCardId) {
         Context context = currentApplication();
         if (context == null || cl == null) {
             WORKER.schedule(new Runnable() {
-                @Override public void run() { sweepStaleAmapCards(cl, currentCardId); }
+                @Override public void run() {
+                    sweepStaleWatchCards(cl, pkg, prefKey, currentCardId);
+                }
             }, 500L, TimeUnit.MILLISECONDS);
             return;
         }
         SharedPreferences prefs = context.getSharedPreferences(CLEANUP_PREFS, Context.MODE_PRIVATE);
-        int last = prefs.getInt("amap_card_sweep_through", 63);
+        int last = prefs.getInt(prefKey, 63);
         int windowStart = Math.max(64, currentCardId - 64);
         if (last < windowStart - 1) last = windowStart - 1;
         int end = currentCardId - 1;
@@ -706,12 +718,14 @@ public final class NativeSeedlingClient {
             int firstRemoved = last + 1;
             for (int id = firstRemoved; id <= end; id++) {
                 Bundle bundle = new Bundle();
-                bundle.putString("sbn_package", dev.ohealth.bridge.fluid.AmapRouteSource.AMAP_PACKAGE);
+                bundle.putString("sbn_package", pkg);
                 bundle.putInt("sbn_id", id);
                 remove.invoke(instance, bundle);
+                forgetActiveWatchCard(pkg, id);
             }
-            prefs.edit().putInt("amap_card_sweep_through", end).apply();
-            log("stale cards removed=" + firstRemoved + ".." + end + " keep=" + currentCardId);
+            prefs.edit().putInt(prefKey, end).apply();
+            log("stale cards removed pkg=" + pkg + " range=" + firstRemoved + ".." + end
+                    + " keep=" + currentCardId);
         } catch (Throwable t) {
             log("stale card cleanup unavailable " + t.getClass().getSimpleName());
         }
@@ -978,6 +992,7 @@ public final class NativeSeedlingClient {
         fingerprint = null;
         hostToken = null;
         notificationKey = null;
+        navSessionId = "";
         lastProviderSyncAt = 0L;
         lastLocalHotUpdateAt = 0L;
         remember(null);
@@ -1102,6 +1117,9 @@ public final class NativeSeedlingClient {
         if (!slot.isLegacy()) input.put("serviceId", slot.serviceId).put("slot", slot.index);
         if (notificationKey != null && !notificationKey.isEmpty()) {
             input.put("notificationKey", notificationKey);
+        }
+        if (navSessionId != null && !navSessionId.isEmpty()) {
+            input.put("navSessionId", navSessionId);
         }
         Bundle extras = null;
         if (hostToken != null) {
@@ -1517,10 +1535,41 @@ public final class NativeSeedlingClient {
         }
     }
 
+    private static void sendTransportHelloIfNeeded(Context context) {
+        if (sTransportHelloSent.get() || context == null) {
+            return;
+        }
+        Bundle extras = new Bundle();
+        extras.putString("transportUuid", sessionId());
+        Bundle reply = call("miumsTransportHello", null, extras);
+        if (reply == null || !reply.getBoolean("result", false)) {
+            return;
+        }
+        sTransportHelloSent.set(true);
+        boolean restarted = reply.getBoolean("restarted", false);
+        ArrayList<String> syncPackages = reply.getStringArrayList("syncPackages");
+        log("transport hello ok restarted=" + restarted
+                + " syncPackages=" + (syncPackages == null ? 0 : syncPackages.size()));
+        if (syncPackages != null) {
+            for (String pkg : syncPackages) {
+                if (pkg == null || pkg.isEmpty()) continue;
+                try {
+                    android.content.Intent sync = new android.content.Intent(
+                            NavProbeProtocol.ACTION_REQUEST_SYNC);
+                    sync.setPackage(pkg);
+                    sync.addFlags(android.content.Intent.FLAG_RECEIVER_FOREGROUND);
+                    context.sendBroadcast(sync);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     private static void pumpAll() {
-        if (!hasWork()) return;
         Context context = currentApplication();
         if (context == null) return;
+        sendTransportHelloIfNeeded(context);
+        if (!hasWork()) return;
         boolean online = dev.ohealth.bridge.Targets.isCurrentConnected();
         boolean reconnected = online && !connected;
         connected = online;
@@ -1631,7 +1680,8 @@ public final class NativeSeedlingClient {
             umsReconnectNeeded = true;
             log("watch online, local redelivery armed");
         }
-        if (online && slot.business == NavigationBusiness.INSTANCE) {
+        if (online && (slot.business == NavigationBusiness.INSTANCE
+                || slot.business == BaiduBusiness.INSTANCE)) {
             boolean ready = watchNotificationReady(sAppCl);
             int keepCardId = -1;
             synchronized (this) {
@@ -1643,7 +1693,12 @@ public final class NativeSeedlingClient {
                 }
             }
             if (keepCardId > 0) {
-                sweepStaleAmapCards(sAppCl, keepCardId);
+                boolean isBaidu = slot.business == BaiduBusiness.INSTANCE;
+                String pkg = isBaidu
+                        ? dev.ohealth.bridge.fluid.BaiduTransitHook.BAIDU_MAP_PKG
+                        : dev.ohealth.bridge.fluid.AmapRouteSource.AMAP_PACKAGE;
+                String prefKey = isBaidu ? "baidu_card_sweep_through" : "amap_card_sweep_through";
+                sweepStaleWatchCards(sAppCl, pkg, prefKey, keepCardId);
             } else if (keepCardId == 0) {
                 schedule(500L);
             }

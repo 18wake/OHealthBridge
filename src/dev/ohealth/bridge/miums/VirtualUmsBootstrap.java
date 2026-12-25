@@ -39,6 +39,14 @@ import io.github.libxposed.api.XposedInterface;
  */
 public final class VirtualUmsBootstrap {
     private static final String TAG = "OHealthBridge.MiUms";
+    private static final java.util.concurrent.CopyOnWriteArrayList<StandardTreeBuilder> TREE_BUILDERS =
+            new java.util.concurrent.CopyOnWriteArrayList<StandardTreeBuilder>();
+
+    public static void registerStandardTreeBuilder(StandardTreeBuilder builder) {
+        if (builder != null) {
+            TREE_BUILDERS.addIfAbsent(builder);
+        }
+    }
     private static final String MODULE_PACKAGE = "dev.ohealth.bridge";
     private static final String UMS_PACKAGE = "com.oplus.pantanal.ums";
     private static final String[] PLUGIN_LOADERS = {
@@ -594,7 +602,18 @@ public final class VirtualUmsBootstrap {
             boolean navigation = NavigationBusiness.isNavigationSource(root.optJSONObject("options"));
             boolean taobaoFlash = TaobaoStandardTree.isFlashFrame(root);
             boolean expressPickup = ExpressPickupStandardTree.isExpressFrame(root);
-            boolean genericCompat = dev.ohealth.bridge.fluid.MiumsCompatBridge.isGenericCompatFrame(root);
+            StandardTreeBuilder matchedBuilder = null;
+            if (!navigation && !taobaoFlash && !expressPickup) {
+                for (StandardTreeBuilder builder : TREE_BUILDERS) {
+                    try {
+                        if (builder.matches(root)) {
+                            matchedBuilder = builder;
+                            break;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
             final String des = navigation && secondary.isEmpty() ? "高德导航中" : secondary;
             Object pantanal = null;
             for (Field field : targetCallback.getClass().getDeclaredFields()) {
@@ -633,9 +652,8 @@ public final class VirtualUmsBootstrap {
                         + ExpressPickupStandardTree.attach(updated, ui, fallbackLogo)
                         + " logo=" + (fallbackLogo != null)
                         + " d19=" + (ui.has("productWebpB64") || ui.has("productPngB64")));
-            } else if (genericCompat) {
-                log("standard compat tree="
-                        + dev.ohealth.bridge.fluid.MiumsCompatBridge.attachGenericCompat(updated, ui));
+            } else if (matchedBuilder != null) {
+                log("standard registered tree=" + matchedBuilder.attach(updated, ui));
             }
             Runnable task = new Runnable() {
                 @Override

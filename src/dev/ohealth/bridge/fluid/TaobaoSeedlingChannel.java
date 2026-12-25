@@ -5,17 +5,15 @@ import android.content.Context;
 import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
 
-import java.lang.reflect.Method;
 import java.util.HashSet;
 import java.util.Set;
 
-import dev.ohealth.bridge.Xp;
 import dev.ohealth.bridge.fluid.HyperOsFocusParser.FocusData;
 import dev.ohealth.bridge.fluid.TaobaoSeedlingData.Result;
-import dev.ohealth.bridge.miums.NativeSeedlingClient;
 import dev.ohealth.bridge.miums.NavigationTransport;
-import dev.ohealth.bridge.miums.SeedlingOutputModifier;
 import dev.ohealth.bridge.miums.TaobaoStandardTree;
+import dev.ohealth.bridge.miums.UmsChannel;
+import dev.ohealth.bridge.miums.UmsRenderHook;
 import io.github.libxposed.api.XposedInterface;
 
 /**
@@ -31,8 +29,8 @@ public final class TaobaoSeedlingChannel {
             TaobaoSeedlingPolicy.MAX_PENDING_ATTEMPTS;
     static final long RETRY_DELAY_MS = TaobaoSeedlingPolicy.RETRY_DELAY_MS;
     private static final String PUBLISH_LABEL = "taobao food-delivery";
+    private static final UmsChannel CHANNEL = UmsChannel.of(TaobaoSeedlingData.SERVICE_ID);
     private static volatile boolean sRegistered;
-    private static volatile boolean sConverterHooked;
     private static volatile boolean sCompatActive;
     private static volatile FluidTemplateSpec sCompatSpec;
     private static long eventEpoch;
@@ -40,29 +38,22 @@ public final class TaobaoSeedlingChannel {
     private static final TaobaoSeedlingPolicy<Result> POLICY =
             new TaobaoSeedlingPolicy<Result>(new TaobaoSeedlingPolicy.Publisher<Result>() {
         @Override public int publish(String key, Result data, String fingerprint) {
-            if (!NativeSeedlingClient.isReady()) {
-                return TaobaoSeedlingPolicy.NOT_READY;
-            }
-            NativeSeedlingClient client = clientForSlot();
-            if (client == null) {
+            if (!CHANNEL.isReady()) {
                 return TaobaoSeedlingPolicy.NOT_READY;
             }
             // Bind the key before publish: a false return may still have cached
             // this new order as a local pendingWrite for the native pump.
-            client.setNotificationKey(key);
-            boolean accepted = client.publish(data.json, fingerprint, PUBLISH_LABEL);
+            CHANNEL.setNotificationKey(0, key);
+            boolean accepted = CHANNEL.publish(0, data.json, fingerprint, PUBLISH_LABEL, false);
             // Provider/bind acceptance is not enough while a queued local write
             // still exists; keep bounded retry ownership until it is truly sent.
-            return accepted && !client.hasPendingWrite()
+            return accepted && !CHANNEL.hasPendingWrite(0)
                     ? TaobaoSeedlingPolicy.PUBLISHED
                     : TaobaoSeedlingPolicy.PENDING;
         }
 
         @Override public void clear() {
-            NativeSeedlingClient client = clientForSlot();
-            if (client != null) {
-                client.clear();
-            }
+            CHANNEL.clear(0);
         }
     });
 
@@ -306,10 +297,10 @@ public final class TaobaoSeedlingChannel {
     public static synchronized void install(ClassLoader cl, XposedInterface xp) {
         if (!sRegistered) {
             sRegistered = true;
-            NavigationTransport.registerModifier(
+            NavigationTransport.registerHook(
                     TaobaoSeedlingData.SERVICE_ID,
                     TaobaoSeedlingData.PACKAGE_NAME,
-                    new SeedlingOutputModifier() {
+                    new UmsRenderHook.Adapter() {
                         @Override public void onSeedlingTree(Object seedlingUiData, boolean isTransit) {
                             FluidTemplateSpec compat = sCompatSpec;
                             if (sCompatActive && compat != null) {
@@ -320,36 +311,15 @@ public final class TaobaoSeedlingChannel {
                         @Override public void onWatchOutput(Bundle data, boolean isTransit) {
                             applyWatchGradient(data, true);
                         }
-                    });
-        }
-        if (sConverterHooked || cl == null || xp == null) {
-            return;
-        }
-        try {
-            final Method convM = OHealthCompat.resolveConvertFluidNew(cl);
-            if (convM == null) {
-                Xp.log(TAG, "taobao converter hook unavailable");
-                return;
-            }
-            convM.setAccessible(true);
-            xp.hook(convM).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    final Object arg1 = chain.getArg(1);
-                    if (arg1 instanceof Bundle) {
-                        final Bundle b = (Bundle) arg1;
-                        if (isTaobaoSeedlingBundle(chain.getArg(0), b)) {
-                            applyWatchGradient(b, false);
+
+                        @Override public void onConvertBundle(Bundle data) {
+                            applyWatchGradient(data, false);
                         }
-                    }
-                    return chain.proceed();
-                }
-            });
-            sConverterHooked = true;
-            Xp.log(TAG, "taobao converter hook ready: "
-                    + convM.getDeclaringClass().getName() + "#" + convM.getName());
-        } catch (Throwable t) {
-            Xp.log(TAG, "taobao converter hook failed " + t.getClass().getSimpleName());
+
+                        @Override public boolean matchesBundle(Object bean, Bundle data) {
+                            return isTaobaoSeedlingBundle(bean, data);
+                        }
+                    }, false);
         }
     }
 
@@ -390,14 +360,6 @@ public final class TaobaoSeedlingChannel {
         data.putInt("F1_COLOR", TaobaoStandardTree.BG_COLOR_START);
         data.putInt("F1_COLOR_START", TaobaoStandardTree.BG_COLOR_START);
         data.putInt("F1_COLOR_END", TaobaoStandardTree.BG_COLOR_END);
-    }
-
-    private static NativeSeedlingClient clientForSlot() {
-        try {
-            return NativeSeedlingClient.forSlot(TaobaoSeedlingData.SERVICE_ID, 0);
-        } catch (Throwable ignored) {
-            return null;
-        }
     }
 
 }

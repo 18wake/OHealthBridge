@@ -13,9 +13,9 @@ import java.util.Map;
 import java.util.WeakHashMap;
 
 import dev.ohealth.bridge.Xp;
-import dev.ohealth.bridge.miums.NativeSeedlingClient;
 import dev.ohealth.bridge.miums.NavigationTransport;
-import dev.ohealth.bridge.miums.SeedlingOutputModifier;
+import dev.ohealth.bridge.miums.UmsChannel;
+import dev.ohealth.bridge.miums.UmsRenderHook;
 import io.github.libxposed.api.XposedInterface;
 
 /**
@@ -39,16 +39,14 @@ public final class BaiduSeedlingChannel {
 
     private static final Object CHANNEL_LOCK = new Object();
     private static final long TAXI_PRIORITY_MS = 15_000L;
+    private static final UmsChannel CHANNEL = UmsChannel.of(SERVICE_ID);
     private static volatile long sTaxiLastPublishMs = 0L;
     private static volatile BaiduSeedlingData.IndicatorOverride sOverride;
-    private static final java.util.concurrent.atomic.AtomicBoolean sPendingVibrate =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
     private static volatile String sPublishedPage = "";
     private static volatile String sConfirmedPage = "";
     private static volatile String sLastTreeLogKey = "";
     private static volatile boolean sRegistered;
     private static volatile boolean sTreeHooked;
-    private static volatile boolean sConverterHooked;
     private static final ThreadLocal<Boolean> IN_TREE_HOOK = new ThreadLocal<>();
     private static final WeakHashMap<Object, Boolean> PATCHED_TREES = new WeakHashMap<>();
 
@@ -58,7 +56,6 @@ public final class BaiduSeedlingChannel {
     public static synchronized void install(ClassLoader cl, XposedInterface xp) {
         install();
         installTreeHooks(cl, xp);
-        installConverterHook(cl, xp);
     }
 
     private static synchronized void installTreeHooks(ClassLoader cl, XposedInterface xp) {
@@ -127,8 +124,8 @@ public final class BaiduSeedlingChannel {
     static synchronized void install() {
         if (sRegistered) return;
         sRegistered = true;
-        NavigationTransport.registerModifier(SERVICE_ID, BaiduSeedlingData.DATA_SOURCE_PKG,
-                new SeedlingOutputModifier() {
+        NavigationTransport.registerHook(SERVICE_ID, BaiduSeedlingData.DATA_SOURCE_PKG,
+                new UmsRenderHook.Adapter() {
                     @Override public void onSeedlingTree(Object seedlingUiData, boolean isTransit) {
                         ensureTreePatched(seedlingUiData);
                     }
@@ -136,37 +133,15 @@ public final class BaiduSeedlingChannel {
                     @Override public void onWatchOutput(Bundle data, boolean isTransit) {
                         applyWatchBundle(data, "transport");
                     }
-                });
-    }
 
-    private static synchronized void installConverterHook(ClassLoader cl, XposedInterface xp) {
-        if (sConverterHooked || cl == null || xp == null) return;
-        try {
-            final Method convM = OHealthCompat.resolveConvertFluidNew(cl);
-            if (convM == null) {
-                Xp.log(TAG, "seedling converter hook unavailable");
-                return;
-            }
-            convM.setAccessible(true);
-            xp.hook(convM).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    final Object arg1 = chain.getArg(1);
-                    if (arg1 instanceof Bundle) {
-                        final Bundle b = (Bundle) arg1;
-                        if (isBaiduSeedlingBundle(chain.getArg(0), b)) {
-                            applyWatchBundle(b, "converter");
-                        }
+                    @Override public void onConvertBundle(Bundle data) {
+                        applyWatchBundle(data, "converter");
                     }
-                    return chain.proceed();
-                }
-            });
-            sConverterHooked = true;
-            Xp.log(TAG, "seedling converter hook ready: "
-                    + convM.getDeclaringClass().getName() + "#" + convM.getName());
-        } catch (Throwable t) {
-            Xp.log(TAG, "seedling converter hook failed " + t.getClass().getSimpleName());
-        }
+
+                    @Override public boolean matchesBundle(Object bean, Bundle data) {
+                        return isBaiduSeedlingBundle(bean, data);
+                    }
+                }, true);
     }
 
     private static boolean isBaiduSeedlingBundle(Object bean, Bundle b) {
@@ -197,25 +172,18 @@ public final class BaiduSeedlingChannel {
                     + " types=" + data.getString("KEY_TYPES", ""));
         }
         sanitizeColorString(data, "F_COLOR",
-                BaiduSeedlingData.PAGE_TAXI_PROGRESS.equals(pub) ? 0xFF53B8FF : 0xFF009DFF);
-        sanitizeColorString(data, "BG_COLOR", 0x33FFFFFF);
+                BaiduSeedlingData.PAGE_TAXI_PROGRESS.equals(pub) ? 0xFF2AD6A8 : 0xFF009DFF);
+        sanitizeColorString(data, "BG_COLOR",
+                BaiduSeedlingData.PAGE_TAXI_PROGRESS.equals(pub) ? 0x3357D9B6 : 0x33FFFFFF);
         BaiduSeedlingData.IndicatorOverride ov = sOverride;
-        int level = sPendingVibrate.getAndSet(false) ? 1 : 0;
-        data.putInt("KEY_NOTIFY_LEVEL", level);
         data.putBoolean("KEY_NOTIFY_FORCE_SHOW", true);
-        if (level == 1) {
-            Xp.log(TAG, "seedling vibrate dispatched src=" + source
-                    + " page=" + pub
-                    + " types=" + data.getString("KEY_TYPES", ""));
-        }
         if (ov != null) {
             applyBundleOverride(data, ov);
         }
     }
 
     static boolean isReady() {
-        return NativeSeedlingClient.isReady()
-                && NativeSeedlingClient.forSlot(SERVICE_ID, 0) != null;
+        return CHANNEL.isReady();
     }
 
     static boolean isTaxiPriorityActive() {
@@ -228,26 +196,25 @@ public final class BaiduSeedlingChannel {
 
     static void bindHostToken(android.os.IBinder token) {
         synchronized (CHANNEL_LOCK) {
-            NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
-            if (client != null) {
-                client.bindHostToken(token);
-            }
+            CHANNEL.bindHostToken(0, token);
+        }
+    }
+
+    static void setNavSessionId(String navSessionId) {
+        synchronized (CHANNEL_LOCK) {
+            CHANNEL.setNavSessionId(0, navSessionId);
         }
     }
 
     static void setNotificationKey(String key) {
         synchronized (CHANNEL_LOCK) {
-            NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
-            if (client != null) {
-                client.setNotificationKey(key);
-            }
+            CHANNEL.setNotificationKey(0, key);
         }
     }
 
     static PublishResult tryPublish(String title, String body, FluidTemplateSpec spec, int level) {
         synchronized (CHANNEL_LOCK) {
-            NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
-            if (!NativeSeedlingClient.isReady() || client == null) {
+            if (!CHANNEL.isReady()) {
                 return PublishResult.UNAVAILABLE;
             }
             install();
@@ -255,12 +222,9 @@ public final class BaiduSeedlingChannel {
                 BaiduSeedlingData.Result res = BaiduSeedlingAdapter.build(
                         title, body, spec, level, System.currentTimeMillis());
                 sOverride = res.override;
-                if (level == 1) {
-                    sPendingVibrate.set(true);
-                }
                 sPublishedPage = res.pageId;
-                boolean published = client.publish(res.json, res.fingerprint,
-                        "baidu snapshot page=" + res.pageId);
+                boolean published = CHANNEL.publish(0, res.json, res.fingerprint,
+                        "baidu snapshot page=" + res.pageId, level == 1);
                 if (published && BaiduSeedlingData.PAGE_TAXI_PROGRESS.equals(res.pageId)) {
                     sTaxiLastPublishMs = android.os.SystemClock.elapsedRealtime();
                 }
@@ -291,14 +255,10 @@ public final class BaiduSeedlingChannel {
     static void clear() {
         synchronized (CHANNEL_LOCK) {
             sOverride = null;
-            sPendingVibrate.set(false);
             sPublishedPage = "";
             sConfirmedPage = "";
             sTaxiLastPublishMs = 0L;
-            NativeSeedlingClient client = NativeSeedlingClient.forSlot(SERVICE_ID, 0);
-            if (client != null) {
-                client.clear();
-            }
+            CHANNEL.clear(0);
         }
     }
 
@@ -343,14 +303,17 @@ public final class BaiduSeedlingChannel {
                 d12Key = "assets/images/baidu_d12_" + md5Hex(ov.d12PngBytes).substring(0, 8) + ".png";
                 rawMap.put(d12Key, rawCtor.newInstance(d12Key, "image", ov.d12PngBytes));
             }
-            boolean lockWalkBg = BaiduSeedlingData.PAGE_WALK_AND_BIKE.equals(ov.pageId)
-                    && ov.bgColorStart != 0;
+            boolean isWalkOrTaxi = BaiduSeedlingData.PAGE_WALK_AND_BIKE.equals(ov.pageId)
+                    || BaiduSeedlingData.PAGE_TAXI_PROGRESS.equals(ov.pageId);
+            boolean lockWalkBg = isWalkOrTaxi && ov.bgColorStart != 0;
             String walkBgHex = lockWalkBg ? toHexArgb(ov.bgColorStart) : null;
-            String progressColorHex = (BaiduSeedlingData.PAGE_WALK_AND_BIKE.equals(ov.pageId)
-                    && ov.hasProcess && ov.progressColor != 0)
+            String progressColorHex = (isWalkOrTaxi && ov.hasProcess && ov.progressColor != 0)
                     ? toHexArgb(ov.progressColor) : null;
+            String progressBgHex = BaiduSeedlingData.PAGE_TAXI_PROGRESS.equals(ov.pageId)
+                    ? "#3357D9B6" : "#33FFFFFF";
 
-            Object compactNode = findAndCleanTree(root, d1Key, d12Key, walkBgHex, progressColorHex, 0);
+            Object compactNode = findAndCleanTree(root, d1Key, d12Key, walkBgHex,
+                    progressColorHex, progressBgHex, 0);
             Object targetContainer = compactNode != null ? compactNode : root;
             List<Object> containerChildren = getMutableChildren(targetContainer);
             if (containerChildren != null) {
@@ -407,7 +370,8 @@ public final class BaiduSeedlingChannel {
 
     @SuppressWarnings("unchecked")
     private static Object findAndCleanTree(Object node, String d1Key, String d12Key,
-                                           String walkBgHex, String progressColorHex, int depth) {
+                                           String walkBgHex, String progressColorHex,
+                                           String progressBgHex, int depth) {
         if (node == null || depth > 24) return null;
         Object foundCompact = null;
         try {
@@ -454,7 +418,7 @@ public final class BaiduSeedlingChannel {
                         if (props instanceof Map<?, ?>) {
                             Map<Object, Object> pm = (Map<Object, Object>) props;
                             pm.put("color", progressColorHex);
-                            pm.put("bg-color", "#33FFFFFF");
+                            pm.put("bg-color", progressBgHex);
                         }
                     } else if ("C2".equals(level)) {
                         Object props = child.getClass().getMethod("getProps").invoke(child);
@@ -466,7 +430,8 @@ public final class BaiduSeedlingChannel {
                             }
                         }
                     }
-                    Object sub = findAndCleanTree(child, d1Key, d12Key, walkBgHex, progressColorHex, depth + 1);
+                    Object sub = findAndCleanTree(child, d1Key, d12Key, walkBgHex,
+                            progressColorHex, progressBgHex, depth + 1);
                     if (foundCompact == null && sub != null) {
                         foundCompact = sub;
                     }
@@ -525,8 +490,9 @@ public final class BaiduSeedlingChannel {
                 data.remove("B0");
                 data.remove("B0_COLOR");
             }
-            if (BaiduSeedlingData.PAGE_WALK_AND_BIKE.equals(ov.pageId)
-                    && ov.bgColorStart != 0 && ov.bgColorEnd != 0) {
+            boolean isWalkOrTaxi = BaiduSeedlingData.PAGE_WALK_AND_BIKE.equals(ov.pageId)
+                    || BaiduSeedlingData.PAGE_TAXI_PROGRESS.equals(ov.pageId);
+            if (isWalkOrTaxi && ov.bgColorStart != 0 && ov.bgColorEnd != 0) {
                 data.putInt("F1_COLOR", ov.bgColor != 0 ? ov.bgColor : ov.bgColorStart);
                 data.putInt("F1_COLOR_START", ov.bgColorStart);
                 data.putInt("F1_COLOR_END", ov.bgColorEnd);
@@ -541,6 +507,8 @@ public final class BaiduSeedlingChannel {
                 data.putString("ALL_STEPS", "2");
                 data.putString("CURRENT_STEP", String.valueOf(Math.max(1, Math.min(2, ov.currentStep))));
                 data.putString("PERCENT", String.valueOf(Math.max(0, Math.min(100, ov.progress))));
+                data.putString("F_COLOR", String.valueOf(ov.progressColor != 0 ? ov.progressColor : 0xFF2AD6A8));
+                data.putString("BG_COLOR", String.valueOf(0x3357D9B6));
             }
         } catch (Throwable t) {
             Xp.log(TAG, "baidu bundle override skipped " + t.getClass().getSimpleName());

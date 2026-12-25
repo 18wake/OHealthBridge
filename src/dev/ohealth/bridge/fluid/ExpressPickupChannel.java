@@ -17,15 +17,14 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import dev.ohealth.bridge.Xp;
 import dev.ohealth.bridge.fluid.ExpressPickupData.Result;
 import dev.ohealth.bridge.fluid.HyperOsFocusParser.FocusData;
 import dev.ohealth.bridge.miums.ExpressPickupStandardTree;
-import dev.ohealth.bridge.miums.NativeSeedlingClient;
 import dev.ohealth.bridge.miums.NavigationTransport;
-import dev.ohealth.bridge.miums.SeedlingOutputModifier;
+import dev.ohealth.bridge.miums.UmsChannel;
+import dev.ohealth.bridge.miums.UmsRenderHook;
 import io.github.libxposed.api.XposedInterface;
 
 /**
@@ -48,16 +47,16 @@ public final class ExpressPickupChannel {
     private static final int MAX_PRODUCT_PNG_BYTES = 48000;
 
     private static volatile boolean sRegistered;
-    private static volatile boolean sConverterHooked;
     private static long eventEpoch;
 
+    private static final UmsChannel CHANNEL = UmsChannel.of(ExpressPickupData.SERVICE_ID);
     private static final SlotTable SLOTS = new SlotTable(SLOT_COUNT);
     private static final byte[][] SLOT_ICONS = new byte[SLOT_COUNT][];
     private static final byte[][] SLOT_PRODUCT_RAW = new byte[SLOT_COUNT][];
     private static final byte[][] SLOT_PRODUCT_WEBP = new byte[SLOT_COUNT][];
     private static final byte[][] SLOT_PRODUCT_PNG = new byte[SLOT_COUNT][];
     private static final String[] SLOT_CODES = new String[SLOT_COUNT];
-    private static final AtomicInteger PENDING_VIBRATE_COUNT = new AtomicInteger(0);
+    private static final boolean[] SLOT_PENDING_VIBRATE = new boolean[SLOT_COUNT];
     @SuppressWarnings("unchecked")
     private static final TaobaoSeedlingPolicy<Result>[] POLICIES =
             new TaobaoSeedlingPolicy[SLOT_COUNT];
@@ -67,26 +66,22 @@ public final class ExpressPickupChannel {
             final int slot = i;
             POLICIES[i] = new TaobaoSeedlingPolicy<Result>(new TaobaoSeedlingPolicy.Publisher<Result>() {
                 @Override public int publish(String key, Result data, String fingerprint) {
-                    if (!NativeSeedlingClient.isReady()) {
+                    if (!CHANNEL.isReady(slot)) {
                         return TaobaoSeedlingPolicy.NOT_READY;
                     }
-                    NativeSeedlingClient client = clientForSlot(slot);
-                    if (client == null) {
-                        return TaobaoSeedlingPolicy.NOT_READY;
-                    }
-                    client.setNotificationKey(key);
-                    boolean accepted = client.publish(
-                            data.json, fingerprint, "express pickup slot=" + slot);
-                    return accepted && !client.hasPendingWrite()
+                    CHANNEL.setNotificationKey(slot, key);
+                    boolean vibrate = SLOT_PENDING_VIBRATE[slot];
+                    SLOT_PENDING_VIBRATE[slot] = false;
+                    boolean accepted = CHANNEL.publish(slot,
+                            data.json, fingerprint, "express pickup slot=" + slot, vibrate);
+                    return accepted && !CHANNEL.hasPendingWrite(slot)
                             ? TaobaoSeedlingPolicy.PUBLISHED
                             : TaobaoSeedlingPolicy.PENDING;
                 }
 
                 @Override public void clear() {
-                    NativeSeedlingClient client = clientForSlot(slot);
-                    if (client != null) {
-                        client.clear();
-                    }
+                    SLOT_PENDING_VIBRATE[slot] = false;
+                    CHANNEL.clear(slot);
                 }
             });
         }
@@ -312,7 +307,7 @@ public final class ExpressPickupChannel {
                 || !SLOT_CODES[slot].equals(data.pickupCode));
         SLOT_CODES[slot] = data.pickupCode;
         if (newLiveCard) {
-            PENDING_VIBRATE_COUNT.incrementAndGet();
+            SLOT_PENDING_VIBRATE[slot] = true;
         }
         if (newLiveCard || productChanged) {
             Xp.log(TAG, "slot=" + slot + " icon=" + byteLen(icon)
@@ -465,10 +460,10 @@ public final class ExpressPickupChannel {
     public static synchronized void install(ClassLoader cl, XposedInterface xp) {
         if (!sRegistered) {
             sRegistered = true;
-            NavigationTransport.registerModifier(
+            NavigationTransport.registerHook(
                     ExpressPickupData.SERVICE_ID,
                     ExpressPickupData.DATA_SOURCE_PKG,
-                    new SeedlingOutputModifier() {
+                    new UmsRenderHook.Adapter() {
                         @Override public void onSeedlingTree(Object seedlingUIData, boolean isTransit) {
                             captureTreeC2(seedlingUIData);
                         }
@@ -476,36 +471,15 @@ public final class ExpressPickupChannel {
                         @Override public void onWatchOutput(Bundle data, boolean isTransit) {
                             applyWatchOutput(data, true);
                         }
-                    });
-        }
-        if (sConverterHooked || cl == null || xp == null) {
-            return;
-        }
-        try {
-            final Method convM = OHealthCompat.resolveConvertFluidNew(cl);
-            if (convM == null) {
-                Xp.log(TAG, "express converter hook unavailable");
-                return;
-            }
-            convM.setAccessible(true);
-            xp.hook(convM).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    final Object arg1 = chain.getArg(1);
-                    if (arg1 instanceof Bundle) {
-                        final Bundle b = (Bundle) arg1;
-                        if (isExpressSeedlingBundle(chain.getArg(0), b)) {
-                            applyWatchOutput(b, false);
+
+                        @Override public void onConvertBundle(Bundle data) {
+                            applyWatchOutput(data, false);
                         }
-                    }
-                    return chain.proceed();
-                }
-            });
-            sConverterHooked = true;
-            Xp.log(TAG, "express converter hook ready: "
-                    + convM.getDeclaringClass().getName() + "#" + convM.getName());
-        } catch (Throwable t) {
-            Xp.log(TAG, "express converter hook failed " + t.getClass().getSimpleName());
+
+                        @Override public boolean matchesBundle(Object bean, Bundle data) {
+                            return isExpressSeedlingBundle(bean, data);
+                        }
+                    }, true);
         }
     }
 
@@ -523,16 +497,6 @@ public final class ExpressPickupChannel {
         return ExpressPickupData.DATA_SOURCE_PKG.equals(pkg);
     }
 
-    private static boolean consumePendingVibrate() {
-        while (true) {
-            int current = PENDING_VIBRATE_COUNT.get();
-            if (current <= 0) return false;
-            if (PENDING_VIBRATE_COUNT.compareAndSet(current, current - 1)) {
-                return true;
-            }
-        }
-    }
-
     private static void applyWatchOutput(Bundle data, boolean fromTransport) {
         if (data == null) return;
         data.putString("KEY_TYPES", "center:access-code");
@@ -542,9 +506,6 @@ public final class ExpressPickupChannel {
         data.putInt("F1_COLOR_END", ExpressPickupStandardTree.BG_COLOR_END);
         data.remove("B");
         restoreC2Text(data);
-        if (fromTransport) {
-            data.putInt("KEY_NOTIFY_LEVEL", consumePendingVibrate() ? 1 : 0);
-        }
     }
 
     private static void captureTreeC2(Object seedlingUIData) {
@@ -782,14 +743,6 @@ public final class ExpressPickupChannel {
     private static FocusData parsePublicSafely(Notification n, Context context, String pkg) {
         try {
             return HyperOsFocusParser.parse(n, context, pkg, null);
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    private static NativeSeedlingClient clientForSlot(int slot) {
-        try {
-            return NativeSeedlingClient.forSlot(ExpressPickupData.SERVICE_ID, slot);
         } catch (Throwable ignored) {
             return null;
         }

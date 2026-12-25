@@ -500,6 +500,10 @@ final class BaiduTransitBridge {
                         int type = event.getIntExtra("type", -1);
                         String json = event.getStringExtra("json");
                         long sentAt = event.getLongExtra("sentAt", 0L);
+                        String navSessionId = event.getStringExtra("navSessionId");
+                        if (navSessionId != null && !navSessionId.isEmpty()) {
+                            BaiduSeedlingChannel.setNavSessionId(navSessionId);
+                        }
                         android.os.Bundle hostBundle = event.getBundleExtra("hostBundle");
                         android.os.IBinder hostToken = hostBundle != null ? hostBundle.getBinder("hostToken") : null;
                         if (hostToken != null) {
@@ -953,6 +957,9 @@ final class BaiduTransitBridge {
             boolean sent = sTransport.removeBaiduGuide(sContext, BUS_CARD_ID);
             Log.i(TAG, "remove bus submitted=" + sent + " (" + reason + ")");
         }
+        if (!sNavCardInjected) {
+            BaiduSeedlingChannel.setNavSessionId("");
+        }
     }
 
     private static void suspendBusCardForWalk() {
@@ -1002,6 +1009,9 @@ final class BaiduTransitBridge {
         if (wasInjected && cl != null) {
             boolean sent = sTransport.removeBaiduGuide(sContext, NAV_CARD_ID);
             Log.i(TAG, "remove nav submitted=" + sent + " (" + reason + ")");
+        }
+        if (!sBusCardInjected && !sBusSuspendedByWalk) {
+            BaiduSeedlingChannel.setNavSessionId("");
         }
         if (!reason.startsWith("service-destroy") && !reason.startsWith("baidu-app-closed")) {
             restoreSuspendedBusCardIfNeeded(cl);

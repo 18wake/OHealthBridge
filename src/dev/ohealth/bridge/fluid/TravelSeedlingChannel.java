@@ -14,12 +14,15 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.json.JSONObject;
 
 import dev.ohealth.bridge.Xp;
-import dev.ohealth.bridge.miums.NativeSeedlingClient;
 import dev.ohealth.bridge.miums.NavigationTransport;
-import dev.ohealth.bridge.miums.SeedlingOutputModifier;
+import dev.ohealth.bridge.miums.StandardTreeBuilder;
+import dev.ohealth.bridge.miums.UmsChannel;
+import dev.ohealth.bridge.miums.UmsRenderHook;
+import dev.ohealth.bridge.miums.VirtualUmsBootstrap;
 import io.github.libxposed.api.XposedInterface;
 
 /**
@@ -42,8 +45,9 @@ public final class TravelSeedlingChannel {
 
     private static final TravelSeedlingData.IndicatorOverride[] sOverrides =
             new TravelSeedlingData.IndicatorOverride[SLOT_COUNT];
-    private static final AtomicBoolean[] sPendingVibrate = new AtomicBoolean[]{
-            new AtomicBoolean(false), new AtomicBoolean(false)
+    private static final UmsChannel[] CHANNELS = new UmsChannel[]{
+            UmsChannel.of(TravelSeedlingData.TRAIN_SERVICE_ID),
+            UmsChannel.of(TravelSeedlingData.FLIGHT_SERVICE_ID)
     };
     private static final Map<String, Integer> sActivePkgs = new ConcurrentHashMap<>();
     private static final Map<String, Boolean> sRegisteredKeys = new ConcurrentHashMap<>();
@@ -52,7 +56,7 @@ public final class TravelSeedlingChannel {
     private static final ThreadLocal<Boolean> IN_TREE_HOOK = new ThreadLocal<>();
     private static final WeakHashMap<Object, Boolean> PATCHED_TREES = new WeakHashMap<>();
     private static volatile boolean sTreeHooked;
-    private static volatile boolean sConverterHooked;
+    private static volatile boolean sStandardRegistered;
     private static volatile String sLastTreeLogKey = "";
     private static volatile String sLastOutputLogKey = "";
     private static volatile String sLastPublishLogKey = "";
@@ -62,8 +66,56 @@ public final class TravelSeedlingChannel {
 
     public static synchronized void install(ClassLoader cl, XposedInterface xp) {
         sAppCl = cl;
-        installTreeHooks(cl, xp);
-        installConverterHook(cl, xp);
+        registerStandardTreeBuilder();
+        ensureTransportModifier(TravelSeedlingData.TRAIN_SERVICE_ID, "com.MobileTicket");
+        ensureTransportModifier(TravelSeedlingData.FLIGHT_SERVICE_ID, "com.umetrip.android.msky.app");
+    }
+
+    private static void registerStandardTreeBuilder() {
+        if (sStandardRegistered) return;
+        sStandardRegistered = true;
+        VirtualUmsBootstrap.registerStandardTreeBuilder(new StandardTreeBuilder() {
+            @Override
+            public boolean matches(JSONObject root) {
+                if (root == null) return false;
+                JSONObject ui = root.optJSONObject("ui_data");
+                if (ui == null) return false;
+                String sid = ui.optString("serviceId", "");
+                return TravelSeedlingData.TRAIN_SERVICE_ID.equals(sid)
+                        || TravelSeedlingData.FLIGHT_SERVICE_ID.equals(sid);
+            }
+
+            @Override
+            public boolean attach(Object seedlingUiData, JSONObject ui) {
+                if (seedlingUiData == null || ui == null) return false;
+                String sid = ui.optString("serviceId", "");
+                int slot = TravelSeedlingData.FLIGHT_SERVICE_ID.equals(sid) ? 1 : 0;
+                TravelSeedlingData.IndicatorOverride ov = sOverrides[slot];
+                if (ov != null && sid.equals(ov.serviceId)) {
+                    synchronized (PATCHED_TREES) {
+                        PATCHED_TREES.put(seedlingUiData, Boolean.TRUE);
+                    }
+                    IN_TREE_HOOK.set(Boolean.TRUE);
+                    try {
+                        return attachTravelTree(seedlingUiData, ov);
+                    } finally {
+                        IN_TREE_HOOK.remove();
+                    }
+                }
+                IN_TREE_HOOK.set(Boolean.TRUE);
+                try {
+                    boolean ok = attachTravelTreeFromJson(seedlingUiData, ui, sid);
+                    if (ok) {
+                        synchronized (PATCHED_TREES) {
+                            PATCHED_TREES.put(seedlingUiData, Boolean.TRUE);
+                        }
+                    }
+                    return ok;
+                } finally {
+                    IN_TREE_HOOK.remove();
+                }
+            }
+        });
     }
 
     private static synchronized void installTreeHooks(ClassLoader cl, XposedInterface xp) {
@@ -133,43 +185,12 @@ public final class TravelSeedlingChannel {
         }
     }
 
-    private static synchronized void installConverterHook(ClassLoader cl, XposedInterface xp) {
-        if (sConverterHooked || cl == null || xp == null) return;
-        try {
-            final Method convM = OHealthCompat.resolveConvertFluidNew(cl);
-            if (convM == null) {
-                Xp.log(TAG, "travel converter hook unavailable");
-                return;
-            }
-            convM.setAccessible(true);
-            xp.hook(convM).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    final Object arg1 = chain.getArg(1);
-                    if (arg1 instanceof Bundle) {
-                        final Bundle b = (Bundle) arg1;
-                        final TravelSeedlingData.IndicatorOverride ov =
-                                resolveOverrideForBundle(chain.getArg(0), b);
-                        if (ov != null) {
-                            applyWatchBundle(b, ov, "converter");
-                        }
-                    }
-                    return chain.proceed();
-                }
-            });
-            sConverterHooked = true;
-            Xp.log(TAG, "travel converter hook ready: "
-                    + convM.getDeclaringClass().getName() + "#" + convM.getName());
-        } catch (Throwable t) {
-            Xp.log(TAG, "travel converter hook failed " + t.getClass().getSimpleName());
-        }
-    }
-
     private static void ensureTransportModifier(final String serviceId, final String pkg) {
         if (serviceId == null || pkg == null || pkg.isEmpty()) return;
         final String key = serviceId + "|" + pkg;
         if (sRegisteredKeys.putIfAbsent(key, Boolean.TRUE) != null) return;
-        NavigationTransport.registerModifier(serviceId, pkg, new SeedlingOutputModifier() {
+        final int slot = TravelSeedlingData.FLIGHT_SERVICE_ID.equals(serviceId) ? 1 : 0;
+        NavigationTransport.registerHook(serviceId, pkg, new UmsRenderHook.Adapter() {
             @Override
             public void onSeedlingTree(Object seedlingUiData, boolean isTransit) {
                 ensureTreePatched(seedlingUiData);
@@ -178,30 +199,36 @@ public final class TravelSeedlingChannel {
             @Override
             public void onWatchOutput(Bundle data, boolean isTransit) {
                 if (data == null) return;
-                Integer slotObj = sActivePkgs.get(pkg);
-                if (slotObj == null) return;
-                TravelSeedlingData.IndicatorOverride ov = sOverrides[slotObj];
+                TravelSeedlingData.IndicatorOverride ov = sOverrides[slot];
                 if (ov != null && serviceId.equals(ov.serviceId)) {
                     applyWatchBundle(data, ov, "transport");
                 }
             }
-        });
+
+            @Override
+            public void onConvertBundle(Bundle data) {
+                if (data == null) return;
+                TravelSeedlingData.IndicatorOverride ov = sOverrides[slot];
+                if (ov != null && serviceId.equals(ov.serviceId)) {
+                    applyWatchBundle(data, ov, "converter");
+                }
+            }
+
+            @Override
+            public boolean matchesBundle(Object bean, Bundle data) {
+                TravelSeedlingData.IndicatorOverride ov = resolveOverrideForBundle(bean, data);
+                return ov != null && serviceId.equals(ov.serviceId);
+            }
+        }, true);
     }
 
     static boolean isReady(int slot) {
-        if (slot < 0 || slot >= SLOT_COUNT) return false;
-        String sid = TravelSeedlingData.serviceIdForSlot(slot);
-        return NativeSeedlingClient.isReady()
-                && NativeSeedlingClient.forSlot(sid, 0) != null;
+        return slot >= 0 && slot < SLOT_COUNT && CHANNELS[slot].isReady();
     }
 
     static void setNotificationKey(int slot, String key) {
         if (slot < 0 || slot >= SLOT_COUNT) return;
-        String sid = TravelSeedlingData.serviceIdForSlot(slot);
-        NativeSeedlingClient client = NativeSeedlingClient.forSlot(sid, 0);
-        if (client != null) {
-            client.setNotificationKey(key);
-        }
+        CHANNELS[slot].setNotificationKey(0, key);
     }
 
     static PublishResult tryPublish(int slot, String targetPkg, String title, String body,
@@ -210,8 +237,8 @@ public final class TravelSeedlingChannel {
             return PublishResult.UNAVAILABLE;
         }
         String sid = TravelSeedlingData.serviceIdForSlot(slot);
-        NativeSeedlingClient client = NativeSeedlingClient.forSlot(sid, 0);
-        if (!NativeSeedlingClient.isReady() || client == null) {
+        UmsChannel channel = CHANNELS[slot];
+        if (!channel.isReady()) {
             return PublishResult.UNAVAILABLE;
         }
         ensureTransportModifier(sid, targetPkg);
@@ -220,11 +247,8 @@ public final class TravelSeedlingChannel {
                     slot, targetPkg, title, body, spec, level, System.currentTimeMillis());
             sOverrides[slot] = res.override;
             sActivePkgs.put(targetPkg, slot);
-            if (level == 1) {
-                sPendingVibrate[slot].set(true);
-            }
-            boolean published = client.publish(res.json, res.fingerprint,
-                    "travel sid=" + sid + " flight=" + res.override.isFlight);
+            boolean published = channel.publish(0, res.json, res.fingerprint,
+                    "travel sid=" + sid + " flight=" + res.override.isFlight, level == 1);
             if (published) {
                 String pubKey = slot + "|" + targetPkg + "|" + res.override.statusTitle
                         + "|" + res.override.indicatorText + "|" + res.override.indicatorRightText;
@@ -247,18 +271,13 @@ public final class TravelSeedlingChannel {
         if (slot < 0 || slot >= SLOT_COUNT) return;
         TravelSeedlingData.IndicatorOverride old = sOverrides[slot];
         sOverrides[slot] = null;
-        sPendingVibrate[slot].set(false);
         if (old != null && !old.dataSourcePkg.isEmpty()) {
             Integer mapped = sActivePkgs.get(old.dataSourcePkg);
             if (mapped != null && mapped == slot) {
                 sActivePkgs.remove(old.dataSourcePkg);
             }
         }
-        String sid = TravelSeedlingData.serviceIdForSlot(slot);
-        NativeSeedlingClient client = NativeSeedlingClient.forSlot(sid, 0);
-        if (client != null) {
-            client.clear();
-        }
+        CHANNELS[slot].clear(0);
     }
 
     private static TravelSeedlingData.IndicatorOverride resolveOverrideForBundle(Object bean, Bundle b) {
@@ -290,13 +309,8 @@ public final class TravelSeedlingChannel {
     private static void applyWatchBundle(Bundle data, TravelSeedlingData.IndicatorOverride ov,
                                          String source) {
         if (data == null || ov == null) return;
-        data.putString("KEY_TYPES", "custom:travel");
         data.putBoolean("KEY_NOTIFY_FORCE_SHOW", true);
-        int level = -1;
-        if ("transport".equals(source)) {
-            level = sPendingVibrate[ov.slot].getAndSet(false) ? 1 : 0;
-            data.putInt("KEY_NOTIFY_LEVEL", level);
-        }
+        boolean hasTravelTexts = false;
         try {
             if (!ov.indicatorText.isEmpty()) {
                 data.putString("B", ov.indicatorText);
@@ -317,29 +331,54 @@ public final class TravelSeedlingChannel {
             data.putInt("F1_COLOR", ov.bgColorStart);
             data.putInt("F1_COLOR_START", ov.bgColorStart);
             data.putInt("F1_COLOR_END", ov.bgColorEnd);
-            populateTravelTexts(data, ov);
+            hasTravelTexts = populateTravelTexts(data, ov);
         } catch (Throwable t) {
             Xp.log(TAG, "travel bundle override skipped " + t.getClass().getSimpleName());
         }
-        String outKey = source + "|" + ov.serviceId + "|" + ov.indicatorText + "|" + ov.indicatorRightText + "|" + level;
-        if (level == 1 || !outKey.equals(sLastOutputLogKey)) {
+        if (hasTravelTexts || hasExistingTravelLevel(data)) {
+            data.putString("KEY_TYPES", "custom:travel");
+        } else {
+            String currentTypes = data.getString("KEY_TYPES", "");
+            if (currentTypes == null || currentTypes.isEmpty()) {
+                data.putString("KEY_TYPES", "center:common");
+            }
+        }
+        String outKey = source + "|" + ov.serviceId + "|" + ov.indicatorText
+                + "|" + ov.indicatorRightText + "|" + data.getString("KEY_TYPES", "");
+        if (!outKey.equals(sLastOutputLogKey)) {
             sLastOutputLogKey = outKey;
             Xp.log(TAG, "travel watch-output confirmed src=" + source
                     + " sid=" + ov.serviceId
                     + " types=" + data.getString("KEY_TYPES", "")
-                    + " notify=" + level
+                    + " travelTexts=" + hasTravelTexts
                     + " keys=" + data.keySet());
         }
     }
 
-    /**
-     * 100% 纯 MiUMS 管线补齐 {@code custom:travel} 所需的自定义 {@code KEY_TEXTS} 槽位，
-     * 不再经由旧通道 {@code doInject} 额外派发手表卡片。
-     */
-    private static void populateTravelTexts(Bundle data, TravelSeedlingData.IndicatorOverride ov) {
+    private static boolean hasExistingTravelLevel(Bundle data) {
         try {
             ArrayList<Parcelable> texts = data.getParcelableArrayList("KEY_TEXTS");
-            if (texts == null || texts.isEmpty()) return;
+            if (texts == null || texts.isEmpty()) return false;
+            for (Object item : texts) {
+                if (item == null) continue;
+                Object lvl = item.getClass().getMethod("getLevel").invoke(item);
+                if ("departureStation".equals(lvl) || "arrivalStation".equals(lvl)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /**
+     * 100% 纯 MiUMS 管线补齐 {@code custom:travel} 所需的自定义 {@code KEY_TEXTS} 槽位，
+     * 仅在成功补齐（或已包含车站字段）时才切换到 {@code custom:travel}，否则保留 UPK 原生 {@code center:common}。
+     */
+    private static boolean populateTravelTexts(Bundle data, TravelSeedlingData.IndicatorOverride ov) {
+        try {
+            ArrayList<Parcelable> texts = data.getParcelableArrayList("KEY_TEXTS");
+            if (texts == null || texts.isEmpty()) return false;
             Set<String> existingLevels = new HashSet<String>();
             Class<?> textInfoClass = null;
             for (Object item : texts) {
@@ -352,10 +391,17 @@ public final class TravelSeedlingChannel {
                     existingLevels.add(String.valueOf(lvl));
                 }
             }
-            if (textInfoClass == null) return;
-            Constructor<?> ctor = textInfoClass.getConstructor(
-                    String.class, String.class, int.class, long.class,
-                    boolean.class, int.class, int.class, ArrayList.class);
+            if (textInfoClass == null) return false;
+            Constructor<?> ctor;
+            try {
+                ctor = textInfoClass.getConstructor(
+                        String.class, String.class, int.class, long.class,
+                        boolean.class, int.class, int.class, ArrayList.class);
+            } catch (NoSuchMethodException ignored) {
+                ctor = textInfoClass.getConstructor(
+                        String.class, String.class, int.class, long.class,
+                        boolean.class, int.class, int.class, List.class);
+            }
             String sub1Text = ov.sub2.isEmpty() ? ov.sub1 : (ov.sub1 + " ");
             appendMissingTravelText(texts, existingLevels, ctor, "title", ov.statusTitle,
                     ov.statusColor != 0 ? ov.statusColor : 0xFF4DA3FF);
@@ -377,8 +423,12 @@ public final class TravelSeedlingChannel {
                     ov.sub1Color != 0 ? ov.sub1Color : 0xCCFFFFFF);
             appendMissingTravelText(texts, existingLevels, ctor, "C2", ov.sub2,
                     ov.sub2Color != 0 ? ov.sub2Color : 0xFF66C7FF);
+            return existingLevels.contains("departureStation")
+                    || existingLevels.contains("arrivalStation")
+                    || existingLevels.contains("title");
         } catch (Throwable t) {
             Xp.log(TAG, "travel KEY_TEXTS populate skipped " + t.getClass().getSimpleName());
+            return false;
         }
     }
 
@@ -475,9 +525,9 @@ public final class TravelSeedlingChannel {
         }
     }
 
-    /** 构造与原老模板一致的 custom:travel 完整节点树并挂到 SeedlingUIData。 */
-    private static void attachTravelTree(Object seedlingUiData,
-                                         TravelSeedlingData.IndicatorOverride ov) {
+    /** 构造与 Standard 引擎一致的扁平 stack 节点树并挂到 SeedlingUIData。 */
+    private static boolean attachTravelTree(Object seedlingUiData,
+                                            TravelSeedlingData.IndicatorOverride ov) {
         try {
             ClassLoader loader = seedlingUiData.getClass().getClassLoader();
             Class<?> nodeType = Class.forName(
@@ -495,69 +545,53 @@ public final class TravelSeedlingChannel {
                 rawMap.put(miniKey, rawCtor.newInstance(miniKey, "image", ov.miniIconBytes));
             }
 
-            // 1) compact 桌面指示窗（无 A 图标、A1 应用 Logo、B 白色、B0 金色）
-            List<Object> compactChildren = new ArrayList<>();
-            if (miniKey != null) {
-                compactChildren.add(makeImageNode(nodeCtor, "A1", miniKey));
-            }
-            if (!ov.indicatorText.isEmpty()) {
-                compactChildren.add(makeTextNode(nodeCtor, "B", ov.indicatorText,
-                        toHexArgb(ov.indicatorColor != 0 ? ov.indicatorColor : 0xFFFFFFFF)));
-            }
-            if (!ov.indicatorRightText.isEmpty()) {
-                compactChildren.add(makeTextNode(nodeCtor, "B0", ov.indicatorRightText,
-                        toHexArgb(ov.indicatorRightColor != 0 ? ov.indicatorRightColor : 0xFFFFD166)));
-            }
-            Object compactNode = nodeCtor.newInstance(
-                    "compact", "", new HashMap<String, Object>(), compactChildren);
-
-            // 2) expanded（F1 深蓝底 + center:common 包含原 custom:travel 全部槽位）
-            List<Object> centerChildren = new ArrayList<>();
-            addTextIfNonEmpty(centerChildren, nodeCtor, "title", ov.statusTitle,
-                    toHexArgb(ov.statusColor != 0 ? ov.statusColor : 0xFF4DA3FF));
-            addTextIfNonEmpty(centerChildren, nodeCtor, "number", ov.number, "#CCFFFFFF");
-            addTextIfNonEmpty(centerChildren, nodeCtor, "date", ov.date, "#CCFFFFFF");
-            addTextIfNonEmpty(centerChildren, nodeCtor, "departureStation", ov.depStation, "#FFFFFFFF");
-            addTextIfNonEmpty(centerChildren, nodeCtor, "arrivalStation", ov.arrStation, "#FFFFFFFF");
-            addTextIfNonEmpty(centerChildren, nodeCtor, "departureTime", ov.depTime, "#FFFFFFFF");
-            addTextIfNonEmpty(centerChildren, nodeCtor, "arrivalTime", ov.arrTime, "#CCFFFFFF");
-            String sub1Text = ov.sub2.isEmpty() ? ov.sub1 : (ov.sub1 + " ");
-            addTextIfNonEmpty(centerChildren, nodeCtor, "subTitle1", sub1Text,
-                    toHexArgb(ov.sub1Color != 0 ? ov.sub1Color : 0xCCFFFFFF));
-            addTextIfNonEmpty(centerChildren, nodeCtor, "subTitle2", ov.sub2,
-                    toHexArgb(ov.sub2Color != 0 ? ov.sub2Color : 0xFF66C7FF));
-            addTextIfNonEmpty(centerChildren, nodeCtor, "compatLeftText", ov.indicatorText, "#FFFFFFFF");
-            addTextIfNonEmpty(centerChildren, nodeCtor, "compatRightText", ov.indicatorRightText,
-                    toHexArgb(ov.indicatorRightColor != 0 ? ov.indicatorRightColor : 0xFFFFD166));
-            // 兜底槽位 B1 / C1 / C2
-            addTextIfNonEmpty(centerChildren, nodeCtor, "B1", ov.headline, "#FFFFFFFF");
-            addTextIfNonEmpty(centerChildren, nodeCtor, "C1", ov.sub1,
-                    toHexArgb(ov.sub1Color != 0 ? ov.sub1Color : 0xCCFFFFFF));
-            addTextIfNonEmpty(centerChildren, nodeCtor, "C2", ov.sub2,
-                    toHexArgb(ov.sub2Color != 0 ? ov.sub2Color : 0xFF66C7FF));
-            if (miniKey != null) {
-                centerChildren.add(makeImageNode(nodeCtor, "icon", miniKey));
-                centerChildren.add(makeImageNode(nodeCtor, "D1", miniKey));
-            }
-
-            Map<String, Object> centerProps = new HashMap<>();
-            centerProps.put("category", "common");
-            Object centerNode = nodeCtor.newInstance("center", "", centerProps, centerChildren);
-
+            List<Object> children = new ArrayList<>();
             String bgHex = toHexArgb(ov.bgColorStart);
             Map<String, Object> expandedProps = new HashMap<>();
             expandedProps.put("bgColor", bgHex);
             expandedProps.put("bg-color", bgHex);
-            List<Object> expandedChildren = new ArrayList<>();
-            expandedChildren.add(centerNode);
-            Object expandedNode = nodeCtor.newInstance("expanded", "F1", expandedProps, expandedChildren);
+            children.add(nodeCtor.newInstance("expanded", "F1", expandedProps, new ArrayList<Object>()));
 
-            List<Object> rootChildren = new ArrayList<>();
-            rootChildren.add(compactNode);
-            rootChildren.add(expandedNode);
-            Object root = nodeCtor.newInstance("stack", "", new HashMap<String, Object>(), rootChildren);
+            Map<String, Object> centerProps = new HashMap<>();
+            centerProps.put("category", "common");
+            children.add(nodeCtor.newInstance("center", "", centerProps, new ArrayList<Object>()));
 
-            seedlingUiData.getClass().getMethod("setRawDataMap", Map.class).invoke(seedlingUiData, rawMap);
+            addTextIfNonEmpty(children, nodeCtor, "B", ov.indicatorText,
+                    toHexArgb(ov.indicatorColor != 0 ? ov.indicatorColor : 0xFFFFFFFF));
+            addTextIfNonEmpty(children, nodeCtor, "B0", ov.indicatorRightText,
+                    toHexArgb(ov.indicatorRightColor != 0 ? ov.indicatorRightColor : 0xFFFFD166));
+            addTextIfNonEmpty(children, nodeCtor, "title", ov.statusTitle,
+                    toHexArgb(ov.statusColor != 0 ? ov.statusColor : 0xFF4DA3FF));
+            addTextIfNonEmpty(children, nodeCtor, "number", ov.number, "#CCFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "date", ov.date, "#CCFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "departureStation", ov.depStation, "#FFFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "arrivalStation", ov.arrStation, "#FFFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "departureTime", ov.depTime, "#FFFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "arrivalTime", ov.arrTime, "#CCFFFFFF");
+            String sub1Text = ov.sub2.isEmpty() ? ov.sub1 : (ov.sub1 + " ");
+            addTextIfNonEmpty(children, nodeCtor, "subTitle1", sub1Text,
+                    toHexArgb(ov.sub1Color != 0 ? ov.sub1Color : 0xCCFFFFFF));
+            addTextIfNonEmpty(children, nodeCtor, "subTitle2", ov.sub2,
+                    toHexArgb(ov.sub2Color != 0 ? ov.sub2Color : 0xFF66C7FF));
+            addTextIfNonEmpty(children, nodeCtor, "compatLeftText", ov.indicatorText, "#FFFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "compatRightText", ov.indicatorRightText,
+                    toHexArgb(ov.indicatorRightColor != 0 ? ov.indicatorRightColor : 0xFFFFD166));
+            addTextIfNonEmpty(children, nodeCtor, "B1", ov.headline, "#FFFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "C1", ov.sub1,
+                    toHexArgb(ov.sub1Color != 0 ? ov.sub1Color : 0xCCFFFFFF));
+            addTextIfNonEmpty(children, nodeCtor, "C2", ov.sub2,
+                    toHexArgb(ov.sub2Color != 0 ? ov.sub2Color : 0xFF66C7FF));
+            if (miniKey != null) {
+                children.add(makeImageNode(nodeCtor, "A1", miniKey));
+                children.add(makeImageNode(nodeCtor, "icon", miniKey));
+                children.add(makeImageNode(nodeCtor, "D1", miniKey));
+            }
+
+            Object root = nodeCtor.newInstance("stack", "", new HashMap<String, Object>(), children);
+
+            if (!rawMap.isEmpty()) {
+                seedlingUiData.getClass().getMethod("setRawDataMap", Map.class).invoke(seedlingUiData, rawMap);
+            }
             seedlingUiData.getClass().getMethod("setRootNode", nodeType).invoke(seedlingUiData, root);
             try {
                 java.lang.reflect.Field titleField =
@@ -586,16 +620,102 @@ public final class TravelSeedlingChannel {
                 }
             }
 
-            String logKey = ov.serviceId + "|" + ov.dataSourcePkg + "|" + ov.indicatorText + "|" + ov.indicatorRightText;
+            String logKey = ov.serviceId + "|" + ov.dataSourcePkg + "|" + ov.statusTitle
+                    + "|" + ov.indicatorText + "|" + ov.indicatorRightText;
             if (!logKey.equals(sLastTreeLogKey)) {
                 sLastTreeLogKey = logKey;
                 Xp.log(TAG, "travel tree attached sid=" + ov.serviceId
                         + " pkg=" + ov.dataSourcePkg
+                        + " title=" + ov.statusTitle
                         + " b=" + ov.indicatorText
                         + " b0=" + ov.indicatorRightText);
             }
+            return true;
         } catch (Throwable t) {
             Xp.log(TAG, "travel tree attach failed " + t.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    /** 内存覆盖缺失时（例如冷启动重投），直接从 ui_data JSON 构造扁平 stack 节点树。 */
+    private static boolean attachTravelTreeFromJson(Object seedlingUiData, JSONObject ui, String sid) {
+        try {
+            ClassLoader loader = seedlingUiData.getClass().getClassLoader();
+            Class<?> nodeType = Class.forName(
+                    "com.oplus.seedling.sdk.seedling.EngineTreeNodeData", true, loader);
+            Constructor<?> nodeCtor = nodeType.getConstructor(
+                    String.class, String.class, Map.class, List.class);
+
+            String statusTitle = ui.optString("statusTitle", ui.optString("title", "")).trim();
+            String headline = ui.optString("headline", statusTitle).trim();
+            String sub1 = ui.optString("sub1", "").trim();
+            String sub2 = ui.optString("sub2", "").trim();
+            String capsuleLeft = ui.optString("capsuleLeftText", "").trim();
+            String capsuleRight = ui.optString("capsuleRightText", "").trim();
+            String depStation = ui.optString("startPlace", "").trim();
+            String arrStation = ui.optString("arrivePlace", "").trim();
+            String depTime = ui.optString("startTime", "").trim();
+            String arrTime = ui.optString("endTime", "").trim();
+            String info = ui.optString("info", "").trim();
+            String rawBg = ui.optString("cardBgColor", "").trim();
+            String bgHex = (rawBg.matches("^#[0-9A-Fa-f]{6}$") || rawBg.matches("^#[0-9A-Fa-f]{8}$"))
+                    ? rawBg.toUpperCase(java.util.Locale.US) : "#FF0A2F52";
+
+            List<Object> children = new ArrayList<>();
+            Map<String, Object> expandedProps = new HashMap<>();
+            expandedProps.put("bgColor", bgHex);
+            expandedProps.put("bg-color", bgHex);
+            children.add(nodeCtor.newInstance("expanded", "F1", expandedProps, new ArrayList<Object>()));
+
+            Map<String, Object> centerProps = new HashMap<>();
+            centerProps.put("category", "common");
+            children.add(nodeCtor.newInstance("center", "", centerProps, new ArrayList<Object>()));
+
+            addTextIfNonEmpty(children, nodeCtor, "B", capsuleLeft, "#FFFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "B0", capsuleRight, "#FFFFD166");
+            addTextIfNonEmpty(children, nodeCtor, "title", statusTitle, "#FF4DA3FF");
+            addTextIfNonEmpty(children, nodeCtor, "number", info, "#CCFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "departureStation", depStation, "#FFFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "arrivalStation", arrStation, "#FFFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "departureTime", depTime, "#FFFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "arrivalTime", arrTime, "#CCFFFFFF");
+            String sub1Text = sub2.isEmpty() ? sub1 : (sub1 + " ");
+            addTextIfNonEmpty(children, nodeCtor, "subTitle1", sub1Text, "#CCFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "subTitle2", sub2, "#FF66C7FF");
+            addTextIfNonEmpty(children, nodeCtor, "compatLeftText", capsuleLeft, "#FFFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "compatRightText", capsuleRight, "#FFFFD166");
+            addTextIfNonEmpty(children, nodeCtor, "B1", headline, "#FFFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "C1", sub1, "#CCFFFFFF");
+            addTextIfNonEmpty(children, nodeCtor, "C2", sub2, "#FF66C7FF");
+
+            Object root = nodeCtor.newInstance("stack", "", new HashMap<String, Object>(), children);
+            seedlingUiData.getClass().getMethod("setRootNode", nodeType).invoke(seedlingUiData, root);
+            try {
+                java.lang.reflect.Field titleField =
+                        seedlingUiData.getClass().getDeclaredField("title");
+                titleField.setAccessible(true);
+                titleField.set(seedlingUiData, statusTitle);
+            } catch (Throwable ignored) {
+            }
+            try {
+                java.lang.reflect.Field desField =
+                        seedlingUiData.getClass().getDeclaredField("des");
+                desField.setAccessible(true);
+                desField.set(seedlingUiData, sub2.isEmpty() ? sub1 : (sub1 + " " + sub2));
+            } catch (Throwable ignored) {
+            }
+            String logKey = sid + "|json|" + statusTitle + "|" + capsuleLeft + "|" + capsuleRight;
+            if (!logKey.equals(sLastTreeLogKey)) {
+                sLastTreeLogKey = logKey;
+                Xp.log(TAG, "travel tree attached (json) sid=" + sid
+                        + " title=" + statusTitle
+                        + " b=" + capsuleLeft
+                        + " b0=" + capsuleRight);
+            }
+            return true;
+        } catch (Throwable t) {
+            Xp.log(TAG, "travel json tree attach failed " + t.getClass().getSimpleName());
+            return false;
         }
     }
 

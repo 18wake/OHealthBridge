@@ -481,6 +481,9 @@ public final class VirtualUmsProvider extends ContentProvider {
             String nKey = input.optString("notificationKey", "");
             if (nKey == null) nKey = "";
             nKey = nKey.trim();
+            String navSessionId = input.optString("navSessionId", "");
+            if (navSessionId == null) navSessionId = "";
+            navSessionId = navSessionId.trim();
             IBinder hostToken = extras == null ? null : extras.getBinder("hostToken");
             UmsBusiness.Frame frame = state.business.accept(uiData);
             long now = System.currentTimeMillis();
@@ -503,6 +506,11 @@ public final class VirtualUmsProvider extends ContentProvider {
                     String previous = state.instanceId();
                     restart = state.update(frame, uiData, digest, now, deadline);
                     state.notificationKey = nKey;
+                    if (!navSessionId.isEmpty()) {
+                        state.navSessionId = navSessionId;
+                    } else if (!nKey.isEmpty()) {
+                        state.navSessionId = "";
+                    }
                     if (restart && !previous.isEmpty()) SUBSCRIPTIONS.closeService(state.slot.serviceId, previous);
                     persistState(getContext(), state, false);
                 }
@@ -790,11 +798,112 @@ public final class VirtualUmsProvider extends ContentProvider {
         return result.toString();
     }
 
+    private static final String KEY_LAST_TRANSPORT_UUID = "last_transport_uuid";
+    private static final long RESTART_SYNC_GRACE_MS = 8000L;
+
+    private static final class PendingProbe {
+        final ServiceState state;
+        final IBinder binder;
+        final String expectedSessionId;
+
+        PendingProbe(ServiceState state, IBinder binder, String expectedSessionId) {
+            this.state = state;
+            this.binder = binder;
+            this.expectedSessionId = expectedSessionId;
+        }
+    }
+
+    private Bundle handleTransportHello(Bundle extras) {
+        Bundle out = new Bundle();
+        String transportUuid = extras == null ? "" : extras.getString("transportUuid", "");
+        if (transportUuid == null || transportUuid.trim().isEmpty()) {
+            out.putBoolean("result", false);
+            return out;
+        }
+        transportUuid = transportUuid.trim();
+        Context ctx = getContext();
+        SharedPreferences prefs = ctx == null ? null
+                : ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE);
+        String previousUuid = prefs == null ? "" : prefs.getString(KEY_LAST_TRANSPORT_UUID, "");
+        boolean restarted = !previousUuid.isEmpty() && !previousUuid.equals(transportUuid);
+        if (prefs != null && !transportUuid.equals(previousUuid)) {
+            prefs.edit().putString(KEY_LAST_TRANSPORT_UUID, transportUuid).commit();
+        }
+        ArrayList<String> clearedSlots = new ArrayList<>();
+        ArrayList<String> syncPackages = new ArrayList<>();
+        Set<String> syncPkgSet = new HashSet<>();
+        boolean changed = false;
+        if (restarted) {
+            Log.i(TAG, "transport restarted prev=" + previousUuid + " cur=" + transportUuid);
+            long now = System.currentTimeMillis();
+            ArrayList<PendingProbe> probes = new ArrayList<>();
+            // 第 1 段：持锁仅拷贝待探测列表与设置宽限期，绝不在锁内发起跨进程 transact
+            synchronized (STATE_LOCK) {
+                for (ServiceState state : STATES.values()) {
+                    if (!state.active) continue;
+                    HostDeathLink link = HOST_LINKS.get(state.slot);
+                    if (link != null) {
+                        probes.add(new PendingProbe(state, link.binder, state.navSessionId));
+                    } else if (state.navSessionId != null && !state.navSessionId.isEmpty()) {
+                        String syncPkg = state.business.syncPackage();
+                        if (syncPkg != null && !syncPkg.isEmpty() && syncPkgSet.add(syncPkg)) {
+                            syncPackages.add(syncPkg);
+                        }
+                        long graceDeadline = now + RESTART_SYNC_GRACE_MS;
+                        if (state.deadline > graceDeadline) {
+                            state.deadline = graceDeadline;
+                            persistState(ctx, state, false);
+                            TIMER.removeMessages(0, state);
+                            TIMER.sendMessageDelayed(
+                                    TIMER.obtainMessage(0, state), RESTART_SYNC_GRACE_MS);
+                        }
+                    }
+                }
+            }
+            // 第 2 段：无锁执行跨进程 Binder 活卡审查，防止冻结的目标进程拖死整个 :ums
+            ArrayList<PendingProbe> deadProbes = new ArrayList<>();
+            for (PendingProbe item : probes) {
+                NavProbeProtocol.ProbeResult pr =
+                        NavProbeProtocol.probe(item.binder, item.expectedSessionId);
+                boolean sessionMismatch = !item.expectedSessionId.isEmpty()
+                        && !item.expectedSessionId.equals(pr.navSessionId);
+                if (!pr.alive || !pr.active || sessionMismatch) {
+                    Log.i(TAG, "probe cleared sid=" + item.state.slot.serviceId
+                            + " alive=" + pr.alive + " active=" + pr.active
+                            + " mismatch=" + sessionMismatch);
+                    deadProbes.add(item);
+                } else {
+                    Log.i(TAG, "probe kept sid=" + item.state.slot.serviceId
+                            + " session=" + item.expectedSessionId);
+                }
+            }
+            // 第 3 段：重新加锁二次校验状态未被新帧接管，再清理失效槽位
+            if (!deadProbes.isEmpty()) {
+                synchronized (STATE_LOCK) {
+                    for (PendingProbe item : deadProbes) {
+                        if (!item.state.active) continue;
+                        if (!item.expectedSessionId.equals(item.state.navSessionId)) continue;
+                        resetState(ctx, item.state);
+                        clearedSlots.add(item.state.slot.storageId);
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) notifyDecision(ctx);
+        }
+        out.putBoolean("result", true);
+        out.putBoolean("restarted", restarted);
+        out.putStringArrayList("clearedSlots", clearedSlots);
+        out.putStringArrayList("syncPackages", syncPackages);
+        return out;
+    }
+
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
         if (!permitted(false) || !nativeEnabled()) {
             return null;
         }
+        if ("miumsTransportHello".equals(method)) return handleTransportHello(extras);
         if ("miumsSetState".equals(method)) return applyState(arg, extras);
         if ("miumsReconcileNotifications".equals(method)) return reconcileNotifications(extras);
         if ("miumsGetState".equals(method) || "miumsClear".equals(method) || "miumsRefresh".equals(method)) {

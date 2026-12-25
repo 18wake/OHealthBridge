@@ -22,6 +22,9 @@ interface UmsBusiness {
     /** 每帧仍由 accept 决定实际时限，此值是持久化恢复和本地降级时的业务上限。 */
     default long maxTtlMs() { return 120000L; }
 
+    /** 当 {@code :ums} 重启丢失内存 {@code hostToken} 时，需要定向通知补推状态的源应用包名。 */
+    default String syncPackage() { return ""; }
+
     final class Frame {
         final long ttlMs;
         final String variant;

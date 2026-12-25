@@ -86,9 +86,9 @@ public final class UmsBusinessTest {
         check(BaiduBusiness.INSTANCE.upk("pages/walkAndBike").lite);
         check(BaiduBusiness.INSTANCE.upk("pages/on_bus").lite);
         check(SeedlingBusinesses.forService("536877079") == TrainBusiness.INSTANCE);
-        check(TrainBusiness.INSTANCE.upk("pages/index").lite);
+        check(!TrainBusiness.INSTANCE.upk("pages/index").lite);
         check(SeedlingBusinesses.forService("536872751") == FlightBusiness.INSTANCE);
-        check(FlightBusiness.INSTANCE.upk("pages/index").lite);
+        check(!FlightBusiness.INSTANCE.upk("pages/index").lite);
         check(SeedlingBusinesses.forService("536878642") == TaobaoBusiness.INSTANCE);
         check(SeedlingBusinesses.slot("536878642", 0).business == TaobaoBusiness.INSTANCE);
         check("takeout".equals(TaobaoBusiness.INSTANCE.domain()));

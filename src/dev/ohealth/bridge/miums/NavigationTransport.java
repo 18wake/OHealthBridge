@@ -16,23 +16,55 @@ import io.github.libxposed.api.XposedInterface;
 public final class NavigationTransport {
     private static final String TAG = "OHealthBridge.MiUms";
     private static final String NOTIFICATION = "com.heytap.health.watch.notification.";
+    private static final String KEY_VIBRATE_APPLIED = "ohealth_bridge_vibrate_applied";
     private static final ThreadLocal<Boolean> NAVIGATION = new ThreadLocal<>();
     private static final ThreadLocal<String> EXTRA_SERVICE_ID = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> TRANSIT = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> FORCE_NEW_FIELDS = new ThreadLocal<>();
     private static final FluidFeedbackPolicy STANDARD_FEEDBACK = new FluidFeedbackPolicy();
-    private static final Map<String, String> EXTRA_PACKAGES = new ConcurrentHashMap<>();
+    private static final Map<String, java.util.Set<String>> EXTRA_PACKAGES = new ConcurrentHashMap<>();
     private static final Map<String, SeedlingOutputModifier> EXTRA_MODIFIERS = new ConcurrentHashMap<>();
+    private static final Map<String, Boolean> MANAGED_VIBRATE = new ConcurrentHashMap<>();
     private static String lastFeedbackLog = "";
 
     private NavigationTransport() {}
 
+    private static void addExtraPackage(String serviceId, String dataSourcePkg) {
+        if (serviceId == null || dataSourcePkg == null || dataSourcePkg.isEmpty()) return;
+        java.util.Set<String> set = EXTRA_PACKAGES.get(serviceId);
+        if (set == null) {
+            java.util.Set<String> created = new java.util.concurrent.CopyOnWriteArraySet<String>();
+            java.util.Set<String> raced = EXTRA_PACKAGES.putIfAbsent(serviceId, created);
+            set = raced != null ? raced : created;
+        }
+        set.add(dataSourcePkg);
+    }
+
+    private static boolean hasExtraPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        for (java.util.Set<String> set : EXTRA_PACKAGES.values()) {
+            if (set.contains(pkg)) return true;
+        }
+        return false;
+    }
+
     public static void registerModifier(String serviceId, String dataSourcePkg,
                                         SeedlingOutputModifier modifier) {
         if (serviceId == null || dataSourcePkg == null) return;
-        EXTRA_PACKAGES.put(serviceId, dataSourcePkg);
+        addExtraPackage(serviceId, dataSourcePkg);
         if (modifier != null) EXTRA_MODIFIERS.put(serviceId, modifier);
         else EXTRA_MODIFIERS.remove(serviceId);
+        MANAGED_VIBRATE.remove(serviceId);
+    }
+
+    public static void registerHook(String serviceId, String dataSourcePkg,
+                                    UmsRenderHook hook, boolean managedVibrate) {
+        if (serviceId == null || dataSourcePkg == null) return;
+        addExtraPackage(serviceId, dataSourcePkg);
+        if (hook != null) EXTRA_MODIFIERS.put(serviceId, hook);
+        else EXTRA_MODIFIERS.remove(serviceId);
+        if (managedVibrate) MANAGED_VIBRATE.put(serviceId, Boolean.TRUE);
+        else MANAGED_VIBRATE.remove(serviceId);
     }
 
     // 健康 6.13.2 中 u 已变为管道类，必须按完整方法签名验证候选。
@@ -203,8 +235,8 @@ public final class NavigationTransport {
         if (candidate == null || candidate.isEmpty() || "com.autonavi.minimap".equals(candidate)) {
             return null;
         }
-        for (Map.Entry<String, String> entry : EXTRA_PACKAGES.entrySet()) {
-            if (candidate.equals(entry.getValue())) return entry.getKey();
+        for (Map.Entry<String, java.util.Set<String>> entry : EXTRA_PACKAGES.entrySet()) {
+            if (entry.getValue().contains(candidate)) return entry.getKey();
         }
         return null;
     }
@@ -250,8 +282,15 @@ public final class NavigationTransport {
                             data.putBoolean("KEY_NOTIFY_FORCE_SHOW", true);
                             SeedlingOutputModifier modifier = EXTRA_MODIFIERS.get(extraSid);
                             if (modifier != null) {
-                                modifier.onWatchOutput(data, Boolean.TRUE.equals(TRANSIT.get()));
+                                int cardId = extractCardId(data);
+                                if (modifier instanceof UmsRenderHook) {
+                                    ((UmsRenderHook) modifier).onWatchOutput(
+                                            data, Boolean.TRUE.equals(TRANSIT.get()), cardId);
+                                } else {
+                                    modifier.onWatchOutput(data, Boolean.TRUE.equals(TRANSIT.get()));
+                                }
                             }
+                            applyManagedVibrateOnce(extraSid, data, "transport");
                             List<?> images = data.getParcelableArrayList("KEY_IMAGES");
                             String types = data.getString("KEY_TYPES", "");
                             String[] transitNodes = data.getStringArray(
@@ -311,8 +350,8 @@ public final class NavigationTransport {
                             return Boolean.TRUE;
                         }
                         if (sid != null && pkg != null) {
-                            String expected = EXTRA_PACKAGES.get(String.valueOf(sid));
-                            if (expected != null && expected.equals(String.valueOf(pkg))) {
+                            java.util.Set<String> expected = EXTRA_PACKAGES.get(String.valueOf(sid));
+                            if (expected != null && expected.contains(String.valueOf(pkg))) {
                                 return Boolean.TRUE;
                             }
                         }
@@ -339,12 +378,27 @@ public final class NavigationTransport {
                     try {
                         Object info = c.getArg(0);
                         Bundle data = c.getArg(1) instanceof Bundle ? (Bundle) c.getArg(1) : null;
+                        if (data != null) {
+                            String convSid = resolveConverterService(info, data);
+                            if (convSid != null) {
+                                SeedlingOutputModifier modifier = EXTRA_MODIFIERS.get(convSid);
+                                if (modifier instanceof UmsRenderHook) {
+                                    try {
+                                        ((UmsRenderHook) modifier).onConvertBundle(data);
+                                    } catch (Throwable t) {
+                                        Xp.log(TAG, "converter hook error sid=" + convSid
+                                                + " " + t.getClass().getSimpleName());
+                                    }
+                                }
+                                applyManagedVibrateOnce(convSid, data, "converter");
+                            }
+                        }
                         String pkg = String.valueOf(info.getClass().getMethod("getPackageName")
                                 .invoke(info));
                         String types = data == null ? "" : data.getString("KEY_TYPES", "");
                         boolean transit = ("com.autonavi.minimap".equals(pkg)
                                 && types.startsWith("center:public-transit"))
-                                || (EXTRA_PACKAGES.containsValue(pkg)
+                                || (hasExtraPackage(pkg)
                                 && (types.startsWith("center:public-transit")
                                 || types.startsWith("center:realtime_vehicle_arrival")
                                 || types.startsWith("center:pickup-code")
@@ -374,6 +428,58 @@ public final class NavigationTransport {
         } catch (Throwable t) {
             Xp.log(TAG, "watch transit converter unavailable " + t.getClass().getSimpleName());
         }
+    }
+
+    private static void applyManagedVibrateOnce(String sid, Bundle data, String stage) {
+        if (sid == null || data == null || !Boolean.TRUE.equals(MANAGED_VIBRATE.get(sid))) {
+            return;
+        }
+        if (data.getBoolean(KEY_VIBRATE_APPLIED, false)) {
+            return;
+        }
+        int level = UmsChannel.of(sid).consumePendingVibrate() ? 1 : 0;
+        data.putInt("KEY_NOTIFY_LEVEL", level);
+        data.putBoolean(KEY_VIBRATE_APPLIED, true);
+        if (level == 1) {
+            Xp.log(TAG, "managed vibrate dispatched sid=" + sid
+                    + " stage=" + stage
+                    + " types=" + data.getString("KEY_TYPES", ""));
+        }
+    }
+
+    private static String resolveConverterService(Object bean, Bundle data) {
+        if (data == null || EXTRA_MODIFIERS.isEmpty()) return null;
+        String sid = data.getString("KEY_SERVICE_ID", "");
+        if (sid != null && !sid.isEmpty() && EXTRA_MODIFIERS.containsKey(sid)) {
+            return sid;
+        }
+        for (Map.Entry<String, SeedlingOutputModifier> entry : EXTRA_MODIFIERS.entrySet()) {
+            SeedlingOutputModifier mod = entry.getValue();
+            if (mod instanceof UmsRenderHook) {
+                try {
+                    if (((UmsRenderHook) mod).matchesBundle(bean, data)) {
+                        return entry.getKey();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        String byPkg = resolveExtraServiceFromOutput(bean, data);
+        if (byPkg != null && EXTRA_MODIFIERS.containsKey(byPkg)) {
+            return byPkg;
+        }
+        return null;
+    }
+
+    private static int extractCardId(Bundle data) {
+        if (data == null) return -1;
+        if (data.containsKey("KEY_CARD_ID")) {
+            return data.getInt("KEY_CARD_ID", -1);
+        }
+        if (data.containsKey("sbn_id")) {
+            return data.getInt("sbn_id", -1);
+        }
+        return -1;
     }
 
     private static String resolveOutputPackage(Object bean, Bundle data) {

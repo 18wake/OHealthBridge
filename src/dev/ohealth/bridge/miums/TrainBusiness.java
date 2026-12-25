@@ -9,7 +9,7 @@ final class TrainBusiness implements UmsBusiness {
     private static final String SERVICE_ID = "536877079";
     private static final int CARD_TYPE = Integer.parseInt(SERVICE_ID);
     private static final String DEFAULT_PAGE = "pages/index";
-    private static final Upk TRAIN_UPK = new Upk(10000011L, SERVICE_ID + "_train_12306.upk", true);
+    private static final Upk TRAIN_UPK = new Upk(10000012L, SERVICE_ID + "_train_12306.upk");
 
     private TrainBusiness() {}
 

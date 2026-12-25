@@ -36,7 +36,7 @@ public final class FluidAuditTest {
             check(!FocusFluidCards.acceptsPackage("com.autonavi.minimap", nativeMode));
             check(!FocusFluidCards.acceptsPackage("com.heytap.health", nativeMode));
             check(!FocusFluidCards.acceptsPackage("dev.ohealth.bridge", nativeMode));
-            check(FocusFluidCards.acceptsPackage("com.baidu.BaiduMap", nativeMode) == !nativeMode);
+            check(FocusFluidCards.acceptsPackage("com.baidu.BaiduMap", nativeMode));
         }
         check("123456".equals(FluidTemplateRouter.extractPickupCode("取餐码：123456，请取餐")));
         check("A123456".equals(PickupCardHelper.findCodeInText("取餐码为 A123456")));

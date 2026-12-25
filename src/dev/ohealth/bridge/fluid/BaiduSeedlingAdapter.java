@@ -117,12 +117,12 @@ final class BaiduSeedlingAdapter {
                 spec.bgColor,
                 spec.bgColorStart,
                 spec.bgColorEnd,
-                isTaxi ? null : d1Bytes,
+                d1Bytes,
                 d1Square,
                 hasProcess,
                 currentStep,
                 percent,
-                isTaxi ? 0 : (hasProcess ? spec.process.foreColorInt : 0),
+                hasProcess ? spec.process.foreColorInt : 0,
                 d12Bytes
         );
 
