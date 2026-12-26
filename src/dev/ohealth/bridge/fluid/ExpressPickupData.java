@@ -69,10 +69,10 @@ final class ExpressPickupData {
 
     private static final Pattern STATION_RE = Pattern.compile(
             "(?:已(?:放至|放入|存放(?:在|于)?|投递(?:至|到)?|到达|到)|请前往|前往|在|位于)"
-                    + "\\s*([^，。；,;、\\n]{2,30}?(?:驿站|快递柜|自提柜|取件柜|丰巢|代收点|生活馆|兔喜|熊猫快收|驿收发|近邻宝|速递易|蜜蜂箱|服务站|收发室)(?:[（(][^）)]{1,16}[）)])?)");
+                    + "\\s*([^，。；,;、\\n]{2,30}?(?:驿站|快递柜|自提柜|取件柜|丰巢|代收点|生活馆|兔喜|熊猫快收|驿收发|近邻宝|速递易|蜜蜂箱|快递服务中心|快递中心店|快递中心|快递服务站|快递服务点|快递超市|快递站|快递点|收发中心|取件中心|服务站|服务点|收发室|自提点)(?:[（(][^）)]{1,16}[）)])?)");
 
     private static final Pattern STATION_DIRECT_RE = Pattern.compile(
-            "([^，。；,;、\\s\\n]{0,16}(?:菜鸟驿站|妈妈驿站|丰巢快递柜|丰巢|兔喜生活|兔喜|熊猫快收|驿收发|近邻宝|速递易|蜜蜂箱|快递柜|自提柜|取件柜|驿站|代收点)(?:[（(][^）)]{1,16}[）)])?(?:[·•・][^，。；,;、\\s\\n]{1,24})?)");
+            "([^，。；,;、\\s\\n]{0,20}(?:菜鸟驿站|妈妈驿站|丰巢快递柜|丰巢|兔喜生活|兔喜|熊猫快收|驿收发|近邻宝|速递易|蜜蜂箱|快递服务中心|快递中心店|快递中心|快递服务站|快递服务点|快递超市|快递柜|自提柜|取件柜|快递站|快递点|收发中心|取件中心|服务站|服务点|收发室|驿站|代收点|自提点)(?:[（(][^）)]{1,16}[）)])?(?:[·•・][^，。；,;、\\s\\n]{1,24})?)");
 
     private static final Pattern PICKUP_CODE_LABELED_RE = Pattern.compile(
             "(?:取件码|开柜码|取货码|自提码|提货码|凭码)[：:\\s#为是]*([A-Za-z0-9]+(?:-[A-Za-z0-9]+){0,3})(?![A-Za-z0-9_-]|[:：][0-9])");
@@ -284,10 +284,9 @@ final class ExpressPickupData {
                 source, fallback, carrier, isCabinet, station, combinedAll);
         String[] stationParts = splitStationDot(subtitle);
         String cardHeader = !stationParts[0].isEmpty() ? stationParts[0] : subtitle;
+        String detailPart = stripPickupPointPrefix(stationParts[1]);
         String cardDetail = ended ? endedStatus
-                : (!stationParts[1].isEmpty()
-                ? (stationParts[1].startsWith("取件点") ? stationParts[1] : ("取件点:" + stationParts[1]))
-                : pickupLabel);
+                : (!detailPart.isEmpty() ? detailPart : pickupLabel);
 
         String iconB64 = "";
         if (isPng(islandIconPng) && islandIconPng.length <= MAX_ICON_PNG_BYTES) {
@@ -500,7 +499,7 @@ final class ExpressPickupData {
     private static String trimStation(String raw) {
         if (raw == null) return "";
         String s = raw.trim();
-        s = s.replaceAll("^(?:您的|你的|包裹|快递|快件|取件码[：:\\s]*[A-Za-z0-9-]*\\s*)", "").trim();
+        s = s.replaceAll("^(?:您的|你的|包裹|快递(?!(?:柜|中心|服务|超市|站|点))|快件|取件码[：:\\s]*[A-Za-z0-9-]*\\s*)", "").trim();
         s = s.replaceAll("^(?:已|被|由|请到|到|至|在|于)", "").trim();
         return s;
     }
@@ -579,6 +578,15 @@ final class ExpressPickupData {
             }
         }
         return sb.toString();
+    }
+
+    static String stripPickupPointPrefix(String text) {
+        if (text == null) return "";
+        String trimmed = text.trim();
+        if (trimmed.startsWith("取件点:") || trimmed.startsWith("取件点：")) {
+            return trimmed.substring(4).trim();
+        }
+        return trimmed;
     }
 
     static String[] splitStationDot(String text) {

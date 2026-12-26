@@ -47,7 +47,7 @@ public final class NativeSeedlingClient {
     private static final Object WATCH_CARD_LEDGER_LOCK = new Object();
     private static volatile boolean sOrphanSweepDone = false;
     private static final String SUBSCRIBER = "com.heytap.health";
-    private static final long HOT_PROVIDER_SYNC_INTERVAL_MS = 15_000L;
+    private static final long HOT_PROVIDER_SYNC_INTERVAL_MS = 6_000L;
     private static final String SERVER = "provider";
     private static final String LOCAL = "local";
 
@@ -133,7 +133,7 @@ public final class NativeSeedlingClient {
     private long lastPrefsSave;
     private long lastProviderSyncAt;
     private long lastLocalHotUpdateAt;
-    private volatile boolean pendingWrite, pendingClear;
+    private volatile boolean pendingWrite, hotProviderSyncPending, pendingClear;
     private final java.util.concurrent.atomic.AtomicBoolean fastInjectQueued =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     // 同一 Provider 的某个请求失败，不代表其他卡位也丢失了确认或需要重投。
@@ -372,6 +372,21 @@ public final class NativeSeedlingClient {
     /** True while this slot still has a local write queued for the native pump. */
     public synchronized boolean hasPendingWrite() {
         return pendingWrite;
+    }
+
+    static int findSlotByCardId(String serviceId, int cardId) {
+        if (serviceId == null || cardId < 0) return -1;
+        for (NativeSeedlingClient client : CLIENTS.values()) {
+            if (!client.slot.serviceId.equals(serviceId)) continue;
+            for (Endpoint endpoint : client.endpoints()) {
+                synchronized (endpoint) {
+                    if (!endpoint.closed && callbackCardId(endpoint.callbackId) == cardId) {
+                        return client.slot.index;
+                    }
+                }
+            }
+        }
+        return -1;
     }
 
     public boolean hasActiveEndpoint() {
@@ -931,6 +946,7 @@ public final class NativeSeedlingClient {
                 Snapshot hot = new Snapshot(slot, json, local.generation + 1L,
                         local.instance, deadline, LOCAL, null);
                 lastLocalHotUpdateAt = elapsed;
+                hotProviderSyncPending = true;
                 remember(hot, false);
                 cancelNativeCleanupForOpenEndpoints();
                 lastSave = now;
@@ -949,9 +965,11 @@ public final class NativeSeedlingClient {
                 state = new Snapshot(slot, json, continuing ? local.generation + 1 : 1L,
                         instance, deadline, LOCAL, null);
                 pendingWrite = true;
+                hotProviderSyncPending = false;
                 providerDown = true;
             } else {
                 pendingWrite = false;
+                hotProviderSyncPending = false;
                 providerDown = false;
                 lastProviderSyncAt = SystemClock.elapsedRealtime();
                 if (slot.business == NavigationBusiness.INSTANCE) {
@@ -989,6 +1007,7 @@ public final class NativeSeedlingClient {
     public synchronized void clear() {
         transitRefresh.cancel();
         pendingWrite = false;
+        hotProviderSyncPending = false;
         fingerprint = null;
         hostToken = null;
         notificationKey = null;
@@ -1262,7 +1281,7 @@ public final class NativeSeedlingClient {
     // 只有 Provider 无法访问时才读本卡位的镜像。明确的 inactive 必须覆盖旧镜像。
     private Snapshot readState(Context context) {
         Snapshot state = local;
-        if (!pendingWrite && !pendingClear) {
+        if (!pendingWrite && !hotProviderSyncPending && !pendingClear) {
             Bundle b = stateCall("miumsGetState");
             if (b != null) {
                 providerDown = false;
@@ -1593,7 +1612,8 @@ public final class NativeSeedlingClient {
         if (online && !reconnected && !pendingClear && !pendingWrite && !providerDown
                 && !umsReconnectNeeded && !rebindEndpointsToActive
                 && hotLocal != null && hotLocal.valid() && LOCAL.equals(hotLocal.source)
-                && (SystemClock.elapsedRealtime() - lastLocalHotUpdateAt) < HOT_PROVIDER_SYNC_INTERVAL_MS
+                && lastProviderSyncAt > 0L
+                && (SystemClock.elapsedRealtime() - lastProviderSyncAt) < HOT_PROVIDER_SYNC_INTERVAL_MS
                 && hasRegisteredEndpoint(hotLocal.instanceId())) {
             return;
         }
@@ -1614,15 +1634,22 @@ public final class NativeSeedlingClient {
                     log("deferred clear delivered");
                 }
             }
-            if (!pendingClear && pendingWrite && local != null && local.valid()) {
+            if (!pendingClear && (pendingWrite || hotProviderSyncPending) && local != null && local.valid()) {
+                boolean wasPendingWrite = pendingWrite;
                 Snapshot back = writeProvider(local.uiData, local.deadline);
                 if (back != null) {
                     remember(back);
                     pendingWrite = false;
+                    hotProviderSyncPending = false;
                     providerDown = false;
-                    umsReconnectNeeded = true;
-                    log("provider recovered generation=" + back.generation);
+                    lastProviderSyncAt = SystemClock.elapsedRealtime();
+                    if (wasPendingWrite) {
+                        umsReconnectNeeded = true;
+                        log("provider recovered generation=" + back.generation);
+                    }
                 } else {
+                    pendingWrite = true;
+                    hotProviderSyncPending = false;
                     providerDown = true;
                 }
             }
@@ -1636,6 +1663,7 @@ public final class NativeSeedlingClient {
                 if (!pendingClear) {
                     closeEndpointsForInactiveState();
                     pendingWrite = false;
+                    hotProviderSyncPending = false;
                     if (local != null) remember(null);
                     fingerprint = null;
                 }
@@ -1779,6 +1807,7 @@ public final class NativeSeedlingClient {
                 int attempt = response.getInt("attempts", 0);
                 String uiData = response.getString("uiData");
                 boolean current;
+                boolean alreadyAckedLocally = false;
                 synchronized (endpoint) {
                     current = !endpoint.closed && token.equals(endpoint.token)
                             && endpoint.serviceId.equals(response.getString("serviceId"))
@@ -1788,9 +1817,20 @@ public final class NativeSeedlingClient {
                         endpoint.grantGeneration = generation;
                         endpoint.grantDigest = digest;
                         endpoint.grantSource = SERVER;
+                        alreadyAckedLocally = ackHook && digest != null && !digest.isEmpty()
+                                && digest.equals(endpoint.localAckDigest);
                     }
                 }
                 if (!current) continue;
+                if (alreadyAckedLocally) {
+                    Bundle ackExtras = subscriptionExtras(token);
+                    ackExtras.putLong("generation", generation);
+                    ackExtras.putString("digest", digest);
+                    if (call("miumsAck", null, ackExtras) == null) {
+                        providerDown = true;
+                    }
+                    continue;
+                }
                 int result = -3;
                 try {
                     result = inject(context, endpoint.callbackId, uiData);

@@ -56,6 +56,24 @@ final class SeedlingBusinesses {
         return null;
     }
 
+    static int slotIndexFromInstanceId(String serviceId, String instanceId) {
+        UmsBusiness business = forService(serviceId);
+        if (business == null) return -1;
+        if (business.instanceCount() <= 1) return 0;
+        if (instanceId == null || instanceId.isEmpty()) return -1;
+        for (int i = business.instanceCount() - 1; i >= 1; i--) {
+            ServiceSlot s = slot(serviceId, Integer.valueOf(i));
+            if (s != null && instanceId.startsWith(s.instancePrefix)) {
+                return i;
+            }
+        }
+        ServiceSlot zero = slot(serviceId, Integer.valueOf(0));
+        if (zero != null && instanceId.startsWith(zero.instancePrefix)) {
+            return 0;
+        }
+        return -1;
+    }
+
     /** 旧调用可省略服务号。类型错误不能回落到默认业务，避免误清或覆盖高德状态。 */
     static String optionalServiceId(Object value) {
         if (value == null) return DEFAULT_SERVICE_ID;

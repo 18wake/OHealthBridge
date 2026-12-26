@@ -98,6 +98,18 @@ public final class VirtualUmsProvider extends ContentProvider {
     private static final Object SUBSCRIPTION_PERSIST_LOCK = new Object();
     private static long sPersistedSubscriptionRevision = -1L;
     // 用状态对象作为消息标记，续期和撤销只移除本卡位的计时消息。
+    private static final long EXPIRY_PROBE_GRACE_MS = 10_000L;
+    private static final Set<ServiceSlot> PROBING_SLOTS =
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<ServiceSlot, Boolean>());
+    private static final java.util.concurrent.ExecutorService PROBE_EXECUTOR =
+            java.util.concurrent.Executors.newSingleThreadExecutor(
+                    new java.util.concurrent.ThreadFactory() {
+                        @Override public Thread newThread(Runnable r) {
+                            Thread t = new Thread(r, "MiUMS-expiry-probe");
+                            t.setDaemon(true);
+                            return t;
+                        }
+                    });
     private static final android.os.Handler TIMER = new android.os.Handler(android.os.Looper.getMainLooper()) {
         @Override public void handleMessage(android.os.Message message) {
             expire((ServiceState) message.obj);
@@ -105,7 +117,7 @@ public final class VirtualUmsProvider extends ContentProvider {
     };
     private static Context sContext;
 
-    private static boolean expireLocked(ServiceState state, long now) {
+    private static boolean expireLocked(final ServiceState state, long now) {
         if (sContext == null || !state.active) return false;
         long delay = state.deadline - now;
         TIMER.removeMessages(0, state);
@@ -116,12 +128,58 @@ public final class VirtualUmsProvider extends ContentProvider {
         HostDeathLink link = HOST_LINKS.get(state.slot);
         if (link != null && link.binder.isBinderAlive() && !state.terminal
                 && state.lastTtlMs > 10000L) {
-            long newDeadline = now + state.business.maxTtlMs();
-            state.deadline = newDeadline;
-            persistState(sContext, state, false);
-            TIMER.sendMessageDelayed(TIMER.obtainMessage(0, state), newDeadline - now);
-            Log.i(TAG, "host alive, renewed sid=" + state.slot.serviceId + " slot=" + state.slot.index);
-            return false;
+            if (PROBING_SLOTS.add(state.slot)) {
+                final IBinder binder = link.binder;
+                final String expectedSession = state.navSessionId == null ? "" : state.navSessionId;
+                final long expectedDecisionTime = state.decisionTime;
+                final long expectedGeneration = state.generation;
+                state.deadline = now + EXPIRY_PROBE_GRACE_MS;
+                TIMER.sendMessageDelayed(TIMER.obtainMessage(0, state), EXPIRY_PROBE_GRACE_MS);
+                PROBE_EXECUTOR.execute(new Runnable() {
+                    @Override public void run() {
+                        boolean cleared = false;
+                        try {
+                            NavProbeProtocol.ProbeResult pr =
+                                    NavProbeProtocol.probe(binder, expectedSession);
+                            boolean keep = pr.alive && pr.active
+                                    && (expectedSession.isEmpty() || expectedSession.equals(pr.navSessionId));
+                            synchronized (STATE_LOCK) {
+                                if (!state.active
+                                        || state.decisionTime != expectedDecisionTime
+                                        || state.generation != expectedGeneration
+                                        || !expectedSession.equals(state.navSessionId == null ? "" : state.navSessionId)) {
+                                    return;
+                                }
+                                TIMER.removeMessages(0, state);
+                                if (keep) {
+                                    long doneNow = System.currentTimeMillis();
+                                    long newDeadline = doneNow + state.business.maxTtlMs();
+                                    state.deadline = newDeadline;
+                                    persistState(sContext, state, false);
+                                    TIMER.sendMessageDelayed(TIMER.obtainMessage(0, state), newDeadline - doneNow);
+                                    Log.i(TAG, "expiry probe kept sid=" + state.slot.serviceId
+                                            + " slot=" + state.slot.index
+                                            + " session=" + expectedSession);
+                                } else {
+                                    Log.i(TAG, "expiry probe cleared sid=" + state.slot.serviceId
+                                            + " slot=" + state.slot.index
+                                            + " alive=" + pr.alive + " active=" + pr.active
+                                            + " session=" + expectedSession);
+                                    resetState(sContext, state);
+                                    cleared = true;
+                                }
+                            }
+                            if (cleared) {
+                                notifyDecision(sContext);
+                            }
+                        } finally {
+                            PROBING_SLOTS.remove(state.slot);
+                        }
+                    }
+                });
+                return false;
+            }
+            // Probe already running past the 10s grace window: treat as hung/stale and reset.
         }
         resetState(sContext, state);
         return true;

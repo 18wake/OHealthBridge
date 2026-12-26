@@ -87,9 +87,8 @@ public final class ExpressPickupStandardTree {
                     header = !parts[0].isEmpty() ? parts[0] : station;
                 }
                 if (subline.isEmpty()) {
-                    subline = !parts[1].isEmpty()
-                            ? (parts[1].startsWith("取件点") ? parts[1] : ("取件点:" + parts[1]))
-                            : label;
+                    String detailPart = stripPickupPointPrefix(parts[1]);
+                    subline = !detailPart.isEmpty() ? detailPart : label;
                 }
             }
             if (subline.equals(header)) {
@@ -127,6 +126,15 @@ public final class ExpressPickupStandardTree {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static String stripPickupPointPrefix(String text) {
+        if (text == null) return "";
+        String trimmed = text.trim();
+        if (trimmed.startsWith("取件点:") || trimmed.startsWith("取件点：")) {
+            return trimmed.substring(4).trim();
+        }
+        return trimmed;
     }
 
     private static String[] splitStationDot(String text) {

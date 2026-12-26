@@ -4,7 +4,7 @@ import android.os.IBinder;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 面向业务层的统一 MiUMS 发布门面接口（按 {@code serviceId} 获取实例）。
@@ -91,8 +91,8 @@ public interface UmsChannel {
     /** 默认实现：委托给 {@link NativeSeedlingClient}，震动计数严格按槽位隔离。 */
     final class DefaultUmsChannel implements UmsChannel {
         private final String serviceId;
-        private final Map<Integer, AtomicInteger> pendingVibrates =
-                new ConcurrentHashMap<Integer, AtomicInteger>();
+        private final Map<Integer, AtomicBoolean> pendingVibrates =
+                new ConcurrentHashMap<Integer, AtomicBoolean>();
 
         DefaultUmsChannel(String serviceId) {
             this.serviceId = serviceId;
@@ -142,13 +142,14 @@ public interface UmsChannel {
                     client.setNavSessionId(frame.navSessionId);
                 }
             }
-            AtomicInteger slotVib = vibrateCounter(slot);
+            AtomicBoolean slotVib = vibrateLatch(slot);
+            boolean wasPending = false;
             if (frame.vibrate) {
-                slotVib.incrementAndGet();
+                wasPending = slotVib.getAndSet(true);
             }
             boolean ok = client.publish(frame.uiDataJson, frame.fingerprint, frame.label);
-            if (frame.vibrate && !ok) {
-                decrementIfPositive(slotVib);
+            if (frame.vibrate && !ok && !wasPending) {
+                slotVib.compareAndSet(true, false);
             }
             return ok;
         }
@@ -194,14 +195,14 @@ public interface UmsChannel {
 
         @Override
         public boolean consumePendingVibrate(int slot) {
-            AtomicInteger counter = pendingVibrates.get(Integer.valueOf(slot));
-            return counter != null && decrementIfPositive(counter);
+            AtomicBoolean latch = pendingVibrates.get(Integer.valueOf(slot));
+            return latch != null && latch.getAndSet(false);
         }
 
         @Override
         public boolean consumePendingVibrate() {
-            for (AtomicInteger counter : pendingVibrates.values()) {
-                if (decrementIfPositive(counter)) {
+            for (AtomicBoolean latch : pendingVibrates.values()) {
+                if (latch.getAndSet(false)) {
                     return true;
                 }
             }
@@ -210,40 +211,28 @@ public interface UmsChannel {
 
         @Override
         public void clearPendingVibrate(int slot) {
-            AtomicInteger counter = pendingVibrates.get(Integer.valueOf(slot));
-            if (counter != null) {
-                counter.set(0);
+            AtomicBoolean latch = pendingVibrates.get(Integer.valueOf(slot));
+            if (latch != null) {
+                latch.set(false);
             }
         }
 
         @Override
         public void clearPendingVibrate() {
-            for (AtomicInteger counter : pendingVibrates.values()) {
-                counter.set(0);
+            for (AtomicBoolean latch : pendingVibrates.values()) {
+                latch.set(false);
             }
         }
 
-        private AtomicInteger vibrateCounter(int slot) {
+        private AtomicBoolean vibrateLatch(int slot) {
             Integer key = Integer.valueOf(slot);
-            AtomicInteger existing = pendingVibrates.get(key);
+            AtomicBoolean existing = pendingVibrates.get(key);
             if (existing != null) {
                 return existing;
             }
-            AtomicInteger created = new AtomicInteger(0);
-            AtomicInteger raced = pendingVibrates.putIfAbsent(key, created);
+            AtomicBoolean created = new AtomicBoolean(false);
+            AtomicBoolean raced = pendingVibrates.putIfAbsent(key, created);
             return raced != null ? raced : created;
-        }
-
-        private static boolean decrementIfPositive(AtomicInteger counter) {
-            while (true) {
-                int current = counter.get();
-                if (current <= 0) {
-                    return false;
-                }
-                if (counter.compareAndSet(current, current - 1)) {
-                    return true;
-                }
-            }
         }
 
         private NativeSeedlingClient clientForSlot(int slot) {

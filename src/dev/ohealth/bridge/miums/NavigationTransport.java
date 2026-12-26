@@ -17,8 +17,10 @@ public final class NavigationTransport {
     private static final String TAG = "OHealthBridge.MiUms";
     private static final String NOTIFICATION = "com.heytap.health.watch.notification.";
     private static final String KEY_VIBRATE_APPLIED = "ohealth_bridge_vibrate_applied";
+    private static final String KEY_UMS_SLOT = "ohealth_bridge_ums_slot";
     private static final ThreadLocal<Boolean> NAVIGATION = new ThreadLocal<>();
     private static final ThreadLocal<String> EXTRA_SERVICE_ID = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> EXTRA_SLOT = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> TRANSIT = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> FORCE_NEW_FIELDS = new ThreadLocal<>();
     private static final FluidFeedbackPolicy STANDARD_FEEDBACK = new FluidFeedbackPolicy();
@@ -108,13 +110,17 @@ public final class NavigationTransport {
                 @Override public Object intercept(XposedInterface.Chain c) throws Throwable {
                     Boolean previous = NAVIGATION.get();
                     String previousExtra = EXTRA_SERVICE_ID.get();
+                    Integer previousSlot = EXTRA_SLOT.get();
                     Boolean previousTransit = TRANSIT.get();
                     boolean navigation = isNavigation(c.getArg(0), c.getArg(1));
                     String extraSid = navigation ? null : resolveExtraService(c.getArg(0), c.getArg(1));
+                    int extraSlot = extraSid == null ? -1 : resolveExtraSlot(extraSid, c.getArg(0));
                     boolean matched = navigation || extraSid != null;
                     boolean transit = matched && isPublicTransitTree(c.getArg(1));
                     NAVIGATION.set(navigation);
                     EXTRA_SERVICE_ID.set(extraSid);
+                    if (extraSlot >= 0) EXTRA_SLOT.set(Integer.valueOf(extraSlot));
+                    else EXTRA_SLOT.remove();
                     TRANSIT.set(transit);
                     if (extraSid != null) {
                         SeedlingOutputModifier modifier = EXTRA_MODIFIERS.get(extraSid);
@@ -134,6 +140,8 @@ public final class NavigationTransport {
                         else NAVIGATION.set(previous);
                         if (previousExtra == null) EXTRA_SERVICE_ID.remove();
                         else EXTRA_SERVICE_ID.set(previousExtra);
+                        if (previousSlot == null) EXTRA_SLOT.remove();
+                        else EXTRA_SLOT.set(previousSlot);
                         if (previousTransit == null) TRANSIT.remove();
                         else TRANSIT.set(previousTransit);
                     }
@@ -290,7 +298,11 @@ public final class NavigationTransport {
                                     modifier.onWatchOutput(data, Boolean.TRUE.equals(TRANSIT.get()));
                                 }
                             }
-                            applyManagedVibrateOnce(extraSid, data, "transport");
+                            int resolvedSlot = resolveSlotForBundle(extraSid, EXTRA_SLOT.get(), data);
+                            if (resolvedSlot >= 0) {
+                                data.putInt(KEY_UMS_SLOT, resolvedSlot);
+                            }
+                            applyManagedVibrateOnce(extraSid, resolvedSlot, data, "transport");
                             List<?> images = data.getParcelableArrayList("KEY_IMAGES");
                             String types = data.getString("KEY_TYPES", "");
                             String[] transitNodes = data.getStringArray(
@@ -390,7 +402,11 @@ public final class NavigationTransport {
                                                 + " " + t.getClass().getSimpleName());
                                     }
                                 }
-                                applyManagedVibrateOnce(convSid, data, "converter");
+                                int convSlot = resolveSlotForBundle(convSid, null, data);
+                                if (convSlot >= 0) {
+                                    data.putInt(KEY_UMS_SLOT, convSlot);
+                                }
+                                applyManagedVibrateOnce(convSid, convSlot, data, "converter");
                             }
                         }
                         String pkg = String.valueOf(info.getClass().getMethod("getPackageName")
@@ -430,18 +446,67 @@ public final class NavigationTransport {
         }
     }
 
-    private static void applyManagedVibrateOnce(String sid, Bundle data, String stage) {
+    private static int resolveExtraSlot(String sid, Object cardViewInfo) {
+        if (sid == null) return -1;
+        UmsBusiness business = SeedlingBusinesses.forService(sid);
+        if (business != null && business.instanceCount() <= 1) return 0;
+        try {
+            SeedlingCardInfo card = SeedlingCardInfo.read(cardViewInfo);
+            int byInstance = SeedlingBusinesses.slotIndexFromInstanceId(sid, card.instanceId);
+            if (byInstance >= 0) return byInstance;
+        } catch (Throwable ignored) {
+        }
+        int cardId = extractCardIdFromInfo(cardViewInfo);
+        if (cardId >= 0) {
+            return NativeSeedlingClient.findSlotByCardId(sid, cardId);
+        }
+        return -1;
+    }
+
+    private static int resolveSlotForBundle(String sid, Integer threadSlot, Bundle data) {
+        if (threadSlot != null && threadSlot.intValue() >= 0) {
+            return threadSlot.intValue();
+        }
+        if (data != null && data.containsKey(KEY_UMS_SLOT)) {
+            int saved = data.getInt(KEY_UMS_SLOT, -1);
+            if (saved >= 0) return saved;
+        }
+        int cardId = extractCardId(data);
+        if (cardId >= 0) {
+            int byCard = NativeSeedlingClient.findSlotByCardId(sid, cardId);
+            if (byCard >= 0) return byCard;
+        }
+        UmsBusiness business = SeedlingBusinesses.forService(sid);
+        if (business != null && business.instanceCount() <= 1) return 0;
+        return -1;
+    }
+
+    private static int extractCardIdFromInfo(Object cardViewInfo) {
+        if (cardViewInfo == null) return -1;
+        try {
+            Object value = cardViewInfo.getClass().getMethod("getCardId").invoke(cardViewInfo);
+            return value instanceof Number ? ((Number) value).intValue() : -1;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static void applyManagedVibrateOnce(String sid, int slot, Bundle data, String stage) {
         if (sid == null || data == null || !Boolean.TRUE.equals(MANAGED_VIBRATE.get(sid))) {
             return;
         }
         if (data.getBoolean(KEY_VIBRATE_APPLIED, false)) {
             return;
         }
-        int level = UmsChannel.of(sid).consumePendingVibrate() ? 1 : 0;
+        boolean vibrate = slot >= 0
+                ? UmsChannel.of(sid).consumePendingVibrate(slot)
+                : UmsChannel.of(sid).consumePendingVibrate();
+        int level = vibrate ? 1 : 0;
         data.putInt("KEY_NOTIFY_LEVEL", level);
         data.putBoolean(KEY_VIBRATE_APPLIED, true);
         if (level == 1) {
             Xp.log(TAG, "managed vibrate dispatched sid=" + sid
+                    + " slot=" + slot
                     + " stage=" + stage
                     + " types=" + data.getString("KEY_TYPES", ""));
         }
