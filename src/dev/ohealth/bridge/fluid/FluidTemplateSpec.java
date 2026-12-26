@@ -227,6 +227,8 @@ final class FluidTemplateSpec {
         final int curIndex;
         final boolean isCurrent;
         final boolean isTransferLine;
+        String lineName = "";
+        Boolean isSubway;
 
         TransitProcessSpec(String[] nodeNames, int[] nodeColors, boolean[] nodeTransfers,
                            int[] nodeTypes, int curIndex, boolean isCurrent,

@@ -22,6 +22,7 @@ final class BaiduSeedlingAdapter {
         int bColor = 0xFFFFFFFF;
         int b0Color = spec.indicatorRightColor;
         String lineName = "";
+        String spanLineName = "";
         int lineColor = 0;
 
         for (FluidTemplateSpec.TextItem item : spec.texts) {
@@ -30,6 +31,15 @@ final class BaiduSeedlingAdapter {
             }
             if ("B1".equals(item.level) && b1.isEmpty()) {
                 b1 = item.text;
+                if (item.spans != null && !item.spans.isEmpty()) {
+                    FluidTemplateSpec.SpanItem first = item.spans.get(0);
+                    if (first != null && first.bgColor != 0 && first.text != null) {
+                        String cand = first.text.trim();
+                        if (!cand.isEmpty() && !"换乘".equals(cand)) {
+                            spanLineName = cand;
+                        }
+                    }
+                }
             } else if ("C1".equals(item.level) && c1.isEmpty()) {
                 c1 = item.text;
             } else if ("C2".equals(item.level) && c2.isEmpty()) {
@@ -78,11 +88,17 @@ final class BaiduSeedlingAdapter {
         String pageId = isOnBus ? BaiduSeedlingData.PAGE_ON_BUS
                 : (isTaxi ? BaiduSeedlingData.PAGE_TAXI_PROGRESS : BaiduSeedlingData.PAGE_WALK_AND_BIKE);
 
-        String combinedText = b1 + " " + secondary + " " + (spec.sceneName == null ? "" : spec.sceneName);
-        boolean isSubway = combinedText.contains("地铁")
-                || combinedText.contains("号线")
-                || combinedText.contains("轻轨")
-                || (spec.sceneName != null && spec.sceneName.toLowerCase().contains("subway"));
+        boolean isSubway;
+        if (hasTransit && spec.transitProcess.isSubway != null) {
+            isSubway = spec.transitProcess.isSubway.booleanValue();
+        } else {
+            String lineHint = (hasTransit && spec.transitProcess.lineName != null
+                    && !spec.transitProcess.lineName.isEmpty())
+                    ? spec.transitProcess.lineName
+                    : (!spanLineName.isEmpty() ? spanLineName : extractLineName(b1, secondary));
+            isSubway = BaiduTransitBridge.isRailLineName(lineHint)
+                    || (spec.sceneName != null && spec.sceneName.toLowerCase().contains("subway"));
+        }
 
         if (isOnBus && spec.transitProcess.nodeColors != null) {
             int idx = Math.max(0, Math.min(spec.transitProcess.curIndex,
@@ -90,8 +106,13 @@ final class BaiduSeedlingAdapter {
             lineColor = spec.transitProcess.nodeColors[idx];
         }
         if (isOnBus) {
-            lineName = extractLineName(b1, secondary);
+            if (spec.transitProcess.lineName != null && !spec.transitProcess.lineName.isEmpty()) {
+                lineName = spec.transitProcess.lineName;
+            } else {
+                lineName = !spanLineName.isEmpty() ? spanLineName : extractLineName(b1, secondary);
+            }
         }
+        boolean ended = isTaxi && "ended".equals(spec.taxiStage);
 
         boolean hasProcess = spec.process != null;
         int currentStep = hasProcess ? spec.process.currentStep : 1;
@@ -147,20 +168,45 @@ final class BaiduSeedlingAdapter {
                 percent,
                 d13Nodes,
                 override,
-                now
+                now,
+                ended
         );
     }
 
     private static String extractLineName(String primary, String secondary) {
-        String source = (primary == null ? "" : primary) + " " + (secondary == null ? "" : secondary);
-        String[] tokens = source.split("[\\s·,，、]+");
+        String fromPrimary = findLineToken(primary);
+        if (!fromPrimary.isEmpty()) {
+            return fromPrimary;
+        }
+        if (secondary == null || secondary.isEmpty()) {
+            return "";
+        }
+        int arrow = secondary.indexOf('→');
+        String head = arrow >= 0 ? secondary.substring(0, arrow) : secondary;
+        return findLineToken(head);
+    }
+
+    private static String findLineToken(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        String[] tokens = text.split("[\\s·,，、]+");
         for (String token : tokens) {
             String t = token.trim();
-            if (t.isEmpty() || t.length() > 12) {
+            if (t.isEmpty() || t.length() > 14) {
                 continue;
             }
-            if (t.endsWith("路") || t.endsWith("号线") || t.endsWith("快线")
-                    || t.matches("[KBTGkbtg]\\d{1,4}.*")) {
+            if (t.startsWith("下站") || t.startsWith("下一站") || t.startsWith("当前")
+                    || t.startsWith("上车站") || t.startsWith("换乘") || t.startsWith("出口")
+                    || t.startsWith("→") || t.startsWith("剩")) {
+                continue;
+            }
+            if (t.contains("号线") || t.endsWith("路") || t.endsWith("线")
+                    || t.endsWith("外环") || t.endsWith("内环") || t.endsWith("环线")
+                    || t.endsWith("支线") || t.endsWith("快线") || t.endsWith("专线")
+                    || t.endsWith("快车") || t.endsWith("微巴") || t.endsWith("云巴")
+                    || t.endsWith("轻轨") || t.endsWith("电车") || t.endsWith("磁浮")
+                    || t.matches("[A-Za-z]{1,4}\\d{1,4}.*")) {
                 return t;
             }
         }

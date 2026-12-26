@@ -135,6 +135,35 @@ public final class BaiduSeedlingData {
             String[] d13Nodes,
             IndicatorOverride override,
             long now) throws Exception {
+        return build(pageId, primaryInfo, secondaryInfo, sceneName, isSubway, lineName, lineColor,
+                hasTransitProcess, nodeNames, nodeColors, nodeTransfers, nodeTypes,
+                curIndex, isCurrent, isTransferLine, hasProcess, currentStep, percent,
+                d13Nodes, override, now, false);
+    }
+
+    public static Result build(
+            String pageId,
+            String primaryInfo,
+            String secondaryInfo,
+            String sceneName,
+            boolean isSubway,
+            String lineName,
+            int lineColor,
+            boolean hasTransitProcess,
+            String[] nodeNames,
+            int[] nodeColors,
+            boolean[] nodeTransfers,
+            int[] nodeTypes,
+            int curIndex,
+            boolean isCurrent,
+            boolean isTransferLine,
+            boolean hasProcess,
+            int currentStep,
+            int percent,
+            String[] d13Nodes,
+            IndicatorOverride override,
+            long now,
+            boolean ended) throws Exception {
         String resolvedPage = resolvePage(pageId, hasTransitProcess);
         String title = safe(primaryInfo).trim();
         String detail = safe(secondaryInfo).trim();
@@ -153,7 +182,7 @@ public final class BaiduSeedlingData {
                     indText, indRight, override, isNight);
         } else if (PAGE_TAXI_PROGRESS.equals(resolvedPage)) {
             buildTaxiProgressUi(ui, title, detail,
-                    hasProcess, currentStep, percent, d13Nodes, indText, indRight);
+                    hasProcess, currentStep, percent, d13Nodes, indText, indRight, ended);
         } else if (PAGE_NOT_WALK_AND_BIKE.equals(resolvedPage)) {
             buildNotWalkAndBikeUi(ui, title, detail, indText, indRight);
         } else {
@@ -375,7 +404,7 @@ public final class BaiduSeedlingData {
     private static void buildTaxiProgressUi(
             JSONObject ui, String title, String detail,
             boolean hasProcess, int currentStep, int percent, String[] d13Nodes,
-            String indText, String indRight) throws Exception {
+            String indText, String indRight, boolean ended) throws Exception {
         int clampedPct = Math.max(0, Math.min(100, percent));
         int clampedStep = Math.max(1, Math.min(2, currentStep));
         ui.put("cardIcon", ASSET_BAIDU_ICON);
@@ -405,7 +434,7 @@ public final class BaiduSeedlingData {
             tabs.put("目的地");
         }
         ui.put("progressTabContent", tabs);
-        if ((clampedStep >= 2 && clampedPct >= 100) || title.contains("行程结束")) {
+        if (ended || (clampedStep >= 2 && clampedPct >= 100) || title.contains("行程结束")) {
             ui.put("ended", true);
         }
     }
