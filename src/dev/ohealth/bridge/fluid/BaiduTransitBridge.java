@@ -76,6 +76,8 @@ final class BaiduTransitBridge {
             "^(?:约\\s*)?\\d+(?:\\.\\d+)?\\s*(?:公里|千米|[kK][mM]|米|[mM])\\s*(?:后|前方)?\\s*");
     private static final long SEEDLING_KEEPALIVE_MS = 10L * 60L * 1000L;
     private static final long TRANSIT_VIB_COOLDOWN_MS = 15_000L;
+    private static final int BUS_BOARDING_EXACT_DIST_M = 70;
+    private static final int BUS_BOARDING_COARSE_DIST_M = 250;
 
     private static final Pattern CLOCK_TIME_PATTERN = Pattern.compile(
             "(?:^|\\D)([01]?\\d|2[0-3]):([0-5]\\d)(?:\\D|$)");
@@ -177,6 +179,12 @@ final class BaiduTransitBridge {
         boolean isSubway = false;
         boolean isTransferStation = false;
         int stationIndexInStep = -1;
+        boolean isNearStation = false;
+        int remainDisExactMeters = -1;
+        int remainDisCoarseMeters = -1;
+        boolean boardedConfirmed = false;
+        int boardingBaseExactMeters = -1;
+        int boardingBaseCoarseMeters = -1;
         String entrancePort = "";
         String exitPort = "";
         String etaText = "";
@@ -238,6 +246,12 @@ final class BaiduTransitBridge {
             isSubway = false;
             isTransferStation = false;
             stationIndexInStep = -1;
+            isNearStation = false;
+            remainDisExactMeters = -1;
+            remainDisCoarseMeters = -1;
+            boardedConfirmed = false;
+            boardingBaseExactMeters = -1;
+            boardingBaseCoarseMeters = -1;
             entrancePort = "";
             exitPort = "";
             etaText = "";
@@ -1049,10 +1063,12 @@ final class BaiduTransitBridge {
                 return;
             case 3: // BIND_DATA（当前所在站 / 剩余站数 / 进出站口）
                 parseBindData(root, sBusSession);
+                updateBoardingConfirmation(sBusSession);
                 sBusSession.navStarted = true;
                 sBusSession.lastBindMs = System.currentTimeMillis();
                 sBusSession.inTransfer = false;
                 final StepInfo curStepBind = sBusSession.currentStep();
+                final boolean waitingAtStopBind = isWaitingAtBusBoardingStop(sBusSession);
                 boolean atTransferAlighting = false;
                 if (curStepBind != null && !curStepBind.lineName.isEmpty()) {
                     atTransferAlighting = sBusSession.waitingTransfer
@@ -1060,12 +1076,13 @@ final class BaiduTransitBridge {
                             && sBusSession.nextTransitStep() != null
                             && (sBusSession.isEndPoint || sBusSession.maxRemainInStep > 0
                             || sameStationName(sBusSession.curStation, curStepBind.endName)));
-                    if (!atTransferAlighting) {
+                    if (!atTransferAlighting && !waitingAtStopBind) {
                         sBusSession.clearRealtime();
                     }
                 }
                 if (isWalkNavActive() && sNavSession.lastWalkRoot != null
-                        && (curStepBind == null || curStepBind.lineName.isEmpty() || atTransferAlighting)) {
+                        && (curStepBind == null || curStepBind.lineName.isEmpty()
+                        || atTransferAlighting || waitingAtStopBind)) {
                     if (sBusCardInjected) {
                         cancelReassertWalk();
                         suspendBusCardForWalk();
@@ -1078,7 +1095,9 @@ final class BaiduTransitBridge {
             case 4: // REALTIME（实时公交/地铁到站）
                 final StepInfo cur = sBusSession.currentStep();
                 final boolean walkActiveRt = isWalkNavActive();
-                final boolean isRidingTransit = !walkActiveRt && cur != null && !cur.lineName.isEmpty()
+                final boolean waitingAtStopRt = isWaitingAtBusBoardingStop(sBusSession);
+                final boolean isRidingTransit = !walkActiveRt && !waitingAtStopRt
+                        && cur != null && !cur.lineName.isEmpty()
                         && !sBusSession.inTransfer && !sBusSession.waitingTransfer;
                 if (isRidingTransit || sBusSession.isFinalStep) {
                     return;
@@ -1092,7 +1111,7 @@ final class BaiduTransitBridge {
                     return;
                 }
                 if (!sBusSession.steps.isEmpty() && (cur == null || cur.lineName.isEmpty()
-                        || sBusSession.inTransfer || sBusSession.waitingTransfer)) {
+                        || sBusSession.inTransfer || sBusSession.waitingTransfer || waitingAtStopRt)) {
                     pushTransitCard(cl, sBusSession, sBusSession.inTransfer);
                 } else if (sBusSession.steps.isEmpty()) {
                     pushRealtimeCard(cl, sBusSession);
@@ -2020,6 +2039,12 @@ final class BaiduTransitBridge {
                 session.stepArriveClock = "";
                 session.isTransferStation = false;
                 session.stationIndexInStep = -1;
+                session.isNearStation = false;
+                session.remainDisExactMeters = -1;
+                session.remainDisCoarseMeters = -1;
+                session.boardedConfirmed = false;
+                session.boardingBaseExactMeters = -1;
+                session.boardingBaseCoarseMeters = -1;
                 session.isSubway = false;
                 session.entrancePort = "";
                 session.exitPort = "";
@@ -2059,9 +2084,23 @@ final class BaiduTransitBridge {
                 session.maxRemainInStep = rem;
             }
         }
+        if (bind.has("is_near_station")) {
+            session.isNearStation = bind.optBoolean("is_near_station", false);
+        } else if (bind.has("isNearStation")) {
+            session.isNearStation = bind.optBoolean("isNearStation", false);
+        }
         final String dis = bind.optString("remain_dis_in_step", "").trim();
         if (!dis.isEmpty()) {
             session.remainDis = dis;
+            final int parsedDisMeters = parseDistanceMeters(dis);
+            if (parsedDisMeters > 0) {
+                final String lowDis = dis.toLowerCase(Locale.US);
+                if (lowDis.contains("公里") || lowDis.contains("千米") || lowDis.contains("km")) {
+                    session.remainDisCoarseMeters = parsedDisMeters;
+                } else {
+                    session.remainDisExactMeters = parsedDisMeters;
+                }
+            }
         }
         final String startPort = extractPortName(bind, "start_port_name");
         if (!startPort.isEmpty()) {
@@ -2108,12 +2147,17 @@ final class BaiduTransitBridge {
             if (st.has("stationIndexInStep")) {
                 session.stationIndexInStep = st.optInt("stationIndexInStep", session.stationIndexInStep);
             }
-            if (session.remainDis.isEmpty() && st.has("remainDisInStep")) {
+            if (st.has("remainDisInStep")) {
                 final int remMeters = st.optInt("remainDisInStep", -1);
-                if (remMeters >= 1000) {
-                    session.remainDis = String.format(Locale.US, "%.1f公里", remMeters / 1000.0);
-                } else if (remMeters > 0) {
-                    session.remainDis = remMeters + "米";
+                if (remMeters > 0) {
+                    session.remainDisExactMeters = remMeters;
+                    if (session.remainDis.isEmpty()) {
+                        if (remMeters >= 1000) {
+                            session.remainDis = String.format(Locale.US, "%.1f公里", remMeters / 1000.0);
+                        } else {
+                            session.remainDis = remMeters + "米";
+                        }
+                    }
                 }
             }
             final String ep = st.optString("entrancePort", "").trim();
@@ -2507,6 +2551,12 @@ final class BaiduTransitBridge {
             pushTransitWalkStepCard(cl, s, nextStep);
             return;
         }
+        // 地面公交站牌候车保护：百度提前将 step_index 切到公交段第 1 站时，
+        // 保持候车实时到站预告，直到确认离站/减站或精确距离缩短 >= 70m（公里回退 >= 250m）。
+        if (!isTransferEvent && isTransitStep && isWaitingAtBusBoardingStop(s)) {
+            pushTransitWalkStepCard(cl, s, curStep, false, false, true);
+            return;
+        }
 
         final StepInfo effectiveStep = isTransitStep ? curStep : s.firstTransitStep();
         final boolean isSubway = s.isSubway || (effectiveStep != null && effectiveStep.isSubway);
@@ -2882,13 +2932,79 @@ final class BaiduTransitBridge {
         return !hasDist || walkMeters <= 60;
     }
 
+    private static void updateBoardingConfirmation(TransitSession s) {
+        if (s == null || s.boardedConfirmed) {
+            return;
+        }
+        final StepInfo cur = s.currentStep();
+        if (cur == null || cur.lineName.isEmpty() || cur.isSubway || s.isSubway) {
+            return;
+        }
+        final String startName = !cur.startName.isEmpty() ? cur.startName : s.startPointName;
+        final boolean stationAdvanced = s.stationIndexInStep >= 1
+                || (!s.curStation.isEmpty() && !startName.isEmpty()
+                && !sameStationName(s.curStation, startName))
+                || (cur.stopNum > 0 && s.remainStations >= 0 && s.remainStations < cur.stopNum);
+        if (stationAdvanced) {
+            s.boardedConfirmed = true;
+            return;
+        }
+        if (s.remainDisExactMeters > 0) {
+            if (s.boardingBaseExactMeters <= 0) {
+                s.boardingBaseExactMeters = s.remainDisExactMeters;
+            }
+            if ((s.boardingBaseExactMeters - s.remainDisExactMeters) >= BUS_BOARDING_EXACT_DIST_M
+                    && !s.isNearStation) {
+                s.boardedConfirmed = true;
+                return;
+            }
+        } else if (s.remainDisCoarseMeters > 0) {
+            if (s.boardingBaseCoarseMeters <= 0) {
+                s.boardingBaseCoarseMeters = s.remainDisCoarseMeters;
+            }
+            if ((s.boardingBaseCoarseMeters - s.remainDisCoarseMeters) >= BUS_BOARDING_COARSE_DIST_M
+                    && !s.isNearStation) {
+                s.boardedConfirmed = true;
+                return;
+            }
+        }
+    }
+
+    private static boolean isWaitingAtBusBoardingStop(TransitSession s) {
+        if (s == null || s.boardedConfirmed || s.inTransfer || s.waitingTransfer) {
+            return false;
+        }
+        final StepInfo cur = s.currentStep();
+        if (cur == null || cur.lineName.isEmpty() || cur.isSubway || s.isSubway) {
+            return false;
+        }
+        if (s.isNearStation) {
+            return true;
+        }
+        final String startName = !cur.startName.isEmpty() ? cur.startName : s.startPointName;
+        final boolean atStart = s.isStartPoint
+                || s.stationIndexInStep <= 0
+                || (!s.curStation.isEmpty() && !startName.isEmpty()
+                && sameStationName(s.curStation, startName));
+        final boolean noStopPassed = cur.stopNum <= 0
+                || s.remainStations < 0
+                || s.remainStations >= cur.stopNum;
+        return atStart && noStopPassed;
+    }
+
     /** 公交/地铁行程中的步行衔接段（含两段乘车之间的「换乘步行」以及起终点步行）。 */
     private static void pushTransitWalkStepCard(ClassLoader cl, TransitSession s, StepInfo nextStep) {
-        pushTransitWalkStepCard(cl, s, nextStep, false, false);
+        pushTransitWalkStepCard(cl, s, nextStep, false, false, false);
     }
 
     private static void pushTransitWalkStepCard(ClassLoader cl, TransitSession s, StepInfo nextStep,
                                                 boolean isTransferArrival, boolean isSameStationTransfer) {
+        pushTransitWalkStepCard(cl, s, nextStep, isTransferArrival, isSameStationTransfer, false);
+    }
+
+    private static void pushTransitWalkStepCard(ClassLoader cl, TransitSession s, StepInfo nextStep,
+                                                boolean isTransferArrival, boolean isSameStationTransfer,
+                                                boolean waitingAtBoardingStop) {
         final StepInfo prevStep = s.prevTransitStep();
         final boolean isTransferWalk = isTransferArrival
                 || (prevStep != null && nextStep != null && !nextStep.lineName.isEmpty());
@@ -2949,7 +3065,11 @@ final class BaiduTransitBridge {
         final int walkMins;
         final String remainSummary;
         final StepInfo curWalkStep = s.currentStep();
-        if (isTransferArrival && isSameStationTransfer) {
+        if (waitingAtBoardingStop) {
+            walkDisText = "";
+            walkMins = -1;
+            remainSummary = "站牌候车中";
+        } else if (isTransferArrival && isSameStationTransfer) {
             walkDisText = "";
             walkMins = -1;
             remainSummary = "同站换乘";
@@ -2993,7 +3113,7 @@ final class BaiduTransitBridge {
 
         final boolean isFinalArrival = s.isFinalStep && s.isEndPoint && !isTransferArrival;
         final int walkProgress;
-        if (isFinalArrival) {
+        if (isFinalArrival || waitingAtBoardingStop) {
             walkProgress = 100;
         } else {
             if (s.walkProgressStepIndex != s.stepIndex) {
@@ -3039,7 +3159,8 @@ final class BaiduTransitBridge {
                 0,
                 "目的地"
         );
-        if (isTransferWalk && nextStep != null && !(s.isFinalStep && s.isEndPoint && !isTransferArrival)) {
+        if ((isTransferWalk || waitingAtBoardingStop) && nextStep != null
+                && !(s.isFinalStep && s.isEndPoint && !isTransferArrival)) {
             for (int i = spec.images.size() - 1; i >= 0; i--) {
                 final String lv = spec.images.get(i).level;
                 if ("A".equals(lv) || "A1".equals(lv)) {
@@ -3092,7 +3213,8 @@ final class BaiduTransitBridge {
                 spec.indicatorText = shortStr(nextLabelForInd, 6);
                 spec.addText("B", spec.indicatorText, 0xFFFFFFFF, 0);
             } else {
-                spec.indicatorText = isSameStationTransfer ? "同站换乘" : "去换乘";
+                spec.indicatorText = waitingAtBoardingStop ? "候车中"
+                        : (isSameStationTransfer ? "同站换乘" : "去换乘");
                 spec.addText("B", spec.indicatorText, 0xFFFFD166, 0);
                 final String lineShort = compactLinePrefix(nextStep.lineName);
                 if (!lineShort.isEmpty()) {
@@ -3125,7 +3247,7 @@ final class BaiduTransitBridge {
                 : (nextArrived ? 8104
                 : (nextArrivingSoon ? 8103
                 : (nextTwoMin ? 8101
-                : (isTransferWalk ? (8300 + Math.max(0, s.stepIndex)) : 8100))));
+                : ((isTransferWalk && !waitingAtBoardingStop) ? (8300 + Math.max(0, s.stepIndex)) : 8100))));
         injectBusIfChanged(cl, s, line1, line2, spec, vibFp);
     }
 
