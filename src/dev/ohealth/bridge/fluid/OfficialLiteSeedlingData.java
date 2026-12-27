@@ -415,7 +415,7 @@ final class OfficialLiteSeedlingData {
             ui.put("fluidProgress", p.percent);
             ui.put("progressTabContent", new JSONArray(Arrays.asList("接单", "上车点", "目的地")));
             ui.put("voiceLabel", "");
-            return wrap(DIDI, PKG_DIDI, key, now, ui, p.ended, p.stage, p.etaMin);
+            return wrap(DIDI, PKG_DIDI, key, now, ui, p.ended, p.stage, p.etaMin, p.near);
         } catch (Throwable t) {
             return null;
         }
@@ -464,7 +464,7 @@ final class OfficialLiteSeedlingData {
             ui.put("progressTabContent", new JSONArray(Arrays.asList("接单", "上车点", "目的地")));
             ui.put("car_progress", amapCarProgressAsset(p.rawText));
             ui.put("voiceLabel", "");
-            return wrap(AMAP_TAXI, PKG_AMAP, key, now, ui, p.ended, p.stage, p.etaMin);
+            return wrap(AMAP_TAXI, PKG_AMAP, key, now, ui, p.ended, p.stage, p.etaMin, p.near);
         } catch (Throwable t) {
             return null;
         }
@@ -821,6 +821,7 @@ final class OfficialLiteSeedlingData {
                 || rawText.contains("已取消") || rawText.contains("订单取消")
                 || rawText.contains("行程取消") || rawText.contains("无车应答");
         boolean completed = !cancelled && (rawText.contains("已到达目的地")
+                || rawText.contains("已到达终点") || rawText.contains("已到终点")
                 || rawText.contains("本次行程已结束") || rawText.contains("行程已结束")
                 || rawText.contains("行程结束") || rawText.contains("行程完成")
                 || rawText.contains("待支付") || rawText.contains("支付车费")
@@ -830,12 +831,14 @@ final class OfficialLiteSeedlingData {
                 || rawText.contains("叫车中") || rawText.contains("派单中")
                 || rawText.contains("排队中") || rawText.contains("等待接单")
                 || rawText.contains("寻找附近车辆"));
-        boolean arrived = !cancelled && !completed && !calling && (rawText.contains("已到达上车点")
-                || rawText.contains("到达上车点") || rawText.contains("已上车点")
-                || rawText.contains("等待上车") || rawText.contains("请上车")
-                || rawText.contains("请前往上车点") || rawText.contains("司机已到达")
-                || rawText.contains("司机到达") || rawText.contains("已到达，请上车")
-                || rawText.contains("免费等待"));
+        boolean arrived = !cancelled && !completed && !calling && (rawText.contains("已到达")
+                || rawText.contains("司机已到") || rawText.contains("车辆已到达")
+                || rawText.contains("已到上车点") || rawText.contains("到达上车点")
+                || rawText.contains("已上车点") || rawText.contains("已就位")
+                || rawText.contains("等待上车") || rawText.contains("等待您上车")
+                || rawText.contains("请上车") || rawText.contains("请尽快上车")
+                || rawText.contains("请前往上车点") || rawText.contains("司机到达")
+                || rawText.contains("免费等待") || rawText.contains("已为您等待"));
         boolean hasPickupHint = rawText.contains("距上车点") || rawText.contains("后接驾")
                 || rawText.contains("接驾中");
         boolean inTrip = !cancelled && !completed && !calling && !arrived
@@ -935,18 +938,36 @@ final class OfficialLiteSeedlingData {
         if (capsuleRight.equals(capsuleLeft)) {
             capsuleRight = "";
         }
+        int distMeters = parseDistanceMeters(dist);
+        boolean near;
+        if ("approaching".equals(stage)) {
+            near = rawText.contains("即将到达") || rawText.contains("即将抵达")
+                    || rawText.contains("马上到达") || rawText.contains("即将接驾")
+                    || (distMeters >= 0 && distMeters <= 150);
+        } else if ("in_trip".equals(stage)) {
+            near = rawText.contains("即将到达") || rawText.contains("即将抵达")
+                    || rawText.contains("马上到达") || rawText.contains("即将达到终点");
+        } else {
+            near = false;
+        }
         boolean showCapsuleIcon = capsuleRight.isEmpty();
         return new TaxiParts(title, mainTitle, detail, capsuleLeft, capsuleRight,
-                showCapsuleIcon, showProgress, step, percent, ended, rawText, stage, etaMin);
+                showCapsuleIcon, showProgress, step, percent, ended, rawText, stage, etaMin, near);
     }
 
     private static Result wrap(ServiceSpec spec, String dataSourcePkg, String key, long now,
                                JSONObject ui, boolean ended) {
-        return wrap(spec, dataSourcePkg, key, now, ui, ended, "", -1);
+        return wrap(spec, dataSourcePkg, key, now, ui, ended, "", -1, false);
     }
 
     private static Result wrap(ServiceSpec spec, String dataSourcePkg, String key, long now,
                                JSONObject ui, boolean ended, String taxiStage, int taxiEtaMin) {
+        return wrap(spec, dataSourcePkg, key, now, ui, ended, taxiStage, taxiEtaMin, false);
+    }
+
+    private static Result wrap(ServiceSpec spec, String dataSourcePkg, String key, long now,
+                               JSONObject ui, boolean ended, String taxiStage, int taxiEtaMin,
+                               boolean taxiNear) {
         try {
             JSONObject options = new JSONObject();
             options.put("pageId", spec.pageId);
@@ -967,9 +988,29 @@ final class OfficialLiteSeedlingData {
             String fingerprint = spec.serviceId + "|" + dataSourcePkg + "|"
                     + TaobaoSeedlingData.safe(key) + "|" + ui.toString();
             return new Result(spec.serviceId, dataSourcePkg, spec.pageId,
-                    root.toString(), fingerprint, ended, taxiStage, taxiEtaMin);
+                    root.toString(), fingerprint, ended, taxiStage, taxiEtaMin, taxiNear);
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    static Result withAlert(Result base, long now) {
+        if (base == null) return null;
+        try {
+            JSONObject root = new JSONObject(base.json);
+            JSONObject options = root.optJSONObject("options");
+            if (options == null) {
+                options = new JSONObject();
+                root.put("options", options);
+            }
+            options.put("remind_type", 1);
+            options.put("should_focus", true);
+            options.put("focus_timestamp", now);
+            return new Result(base.serviceId, base.dataSourcePkg, base.pageId,
+                    root.toString(), base.fingerprint + "|vib=1|" + now,
+                    base.ended, base.taxiStage, base.taxiEtaMin, base.taxiNear);
+        } catch (Throwable t) {
+            return base;
         }
     }
 
@@ -1049,6 +1090,22 @@ final class OfficialLiteSeedlingData {
         return "";
     }
 
+    private static int parseDistanceMeters(String distText) {
+        if (distText == null || distText.isEmpty()) return -1;
+        Matcher m = DISTANCE_PATTERN.matcher(distText);
+        if (!m.find()) return -1;
+        try {
+            double value = Double.parseDouble(m.group(1));
+            String unit = m.group(2);
+            if ("公里".equals(unit) || "千米".equals(unit) || "km".equals(unit) || "KM".equals(unit)) {
+                return (int) Math.round(value * 1000.0);
+            }
+            return (int) Math.round(value);
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+    }
+
     private static int extractEtaMin(String... texts) {
         if (texts == null) return -1;
         for (String text : texts) {
@@ -1076,11 +1133,15 @@ final class OfficialLiteSeedlingData {
         }
 
         boolean shouldVibrate(String stage, int etaMin) {
+            return shouldVibrate(stage, etaMin, false);
+        }
+
+        boolean shouldVibrate(String stage, int etaMin, boolean near) {
             if (stage == null || stage.isEmpty() || "calling".equals(stage) || "ended".equals(stage)) {
                 reset();
                 return false;
             }
-            if ("approaching".equals(stage) && etaMin >= 0 && etaMin <= 1 && !pickup1MinAlerted) {
+            if ("approaching".equals(stage) && ((etaMin >= 0 && etaMin <= 1) || near) && !pickup1MinAlerted) {
                 pickup1MinAlerted = true;
                 return true;
             }
@@ -1088,7 +1149,7 @@ final class OfficialLiteSeedlingData {
                 arrivedAlerted = true;
                 return true;
             }
-            if ("in_trip".equals(stage) && etaMin >= 0 && etaMin <= 3 && !trip3MinAlerted) {
+            if ("in_trip".equals(stage) && ((etaMin >= 0 && etaMin <= 3) || near) && !trip3MinAlerted) {
                 trip3MinAlerted = true;
                 return true;
             }
@@ -1137,10 +1198,18 @@ final class OfficialLiteSeedlingData {
         final boolean ended;
         final String taxiStage;
         final int taxiEtaMin;
+        final boolean taxiNear;
 
         Result(String serviceId, String dataSourcePkg, String pageId,
                String json, String fingerprint, boolean ended,
                String taxiStage, int taxiEtaMin) {
+            this(serviceId, dataSourcePkg, pageId, json, fingerprint, ended,
+                    taxiStage, taxiEtaMin, false);
+        }
+
+        Result(String serviceId, String dataSourcePkg, String pageId,
+               String json, String fingerprint, boolean ended,
+               String taxiStage, int taxiEtaMin, boolean taxiNear) {
             this.serviceId = serviceId;
             this.dataSourcePkg = dataSourcePkg;
             this.pageId = pageId;
@@ -1149,6 +1218,7 @@ final class OfficialLiteSeedlingData {
             this.ended = ended;
             this.taxiStage = taxiStage == null ? "" : taxiStage;
             this.taxiEtaMin = taxiEtaMin;
+            this.taxiNear = taxiNear;
         }
     }
 
@@ -1178,14 +1248,14 @@ final class OfficialLiteSeedlingData {
 
     private static final class TaxiParts {
         final String title, mainTitle, detail, capsuleLeft, capsuleRight, rawText, stage;
-        final boolean showCapsuleIcon, showProgress, ended;
+        final boolean showCapsuleIcon, showProgress, ended, near;
         final int step, percent, etaMin;
 
         TaxiParts(String title, String mainTitle, String detail,
                   String capsuleLeft, String capsuleRight,
                   boolean showCapsuleIcon, boolean showProgress,
                   int step, int percent, boolean ended, String rawText,
-                  String stage, int etaMin) {
+                  String stage, int etaMin, boolean near) {
             this.title = title;
             this.mainTitle = mainTitle;
             this.detail = detail;
@@ -1199,6 +1269,7 @@ final class OfficialLiteSeedlingData {
             this.rawText = rawText;
             this.stage = stage == null ? "" : stage;
             this.etaMin = etaMin;
+            this.near = near;
         }
     }
 }

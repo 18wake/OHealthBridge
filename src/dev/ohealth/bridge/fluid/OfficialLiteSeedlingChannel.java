@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import dev.ohealth.bridge.Xp;
 import dev.ohealth.bridge.fluid.HyperOsFocusParser.FocusData;
 import dev.ohealth.bridge.fluid.OfficialLiteSeedlingData.Result;
 import dev.ohealth.bridge.fluid.OfficialLiteSeedlingData.ServiceSpec;
@@ -43,6 +44,8 @@ public final class OfficialLiteSeedlingChannel {
             new HashMap<String, OfficialLiteSeedlingData.TaxiVibrateTracker>();
     private static final Map<String, Boolean> PENDING_VIBRATE =
             new ConcurrentHashMap<String, Boolean>();
+    private static final Map<String, String> LAST_TAXI_LOG =
+            new ConcurrentHashMap<String, String>();
     private static volatile boolean sRegistered;
     private static long eventEpoch;
     private static String lastAmapTaxiKey;
@@ -70,6 +73,19 @@ public final class OfficialLiteSeedlingChannel {
             tracker.reset();
         }
         PENDING_VIBRATE.remove(serviceId);
+        LAST_TAXI_LOG.remove(serviceId);
+    }
+
+    private static void logTaxiDecision(String serviceId, Result data, boolean vibrate) {
+        String key = data.taxiStage + "|" + data.taxiEtaMin + "|" + data.taxiNear;
+        String prev = LAST_TAXI_LOG.put(serviceId, key);
+        if (vibrate || !key.equals(prev)) {
+            Xp.log(TAG, "taxi sid=" + serviceId
+                    + " stage=" + data.taxiStage
+                    + " eta=" + data.taxiEtaMin
+                    + " near=" + data.taxiNear
+                    + " vibrate=" + vibrate);
+        }
     }
 
     private static void clearServiceLocked(String serviceId) {
@@ -105,6 +121,9 @@ public final class OfficialLiteSeedlingChannel {
                             boolean vibrate = Boolean.TRUE.equals(PENDING_VIBRATE.remove(spec.serviceId));
                             boolean accepted = channel.publish(0,
                                     data.json, fingerprint, "official-lite-" + spec.serviceId, vibrate);
+                            if (vibrate && !accepted) {
+                                PENDING_VIBRATE.put(spec.serviceId, Boolean.TRUE);
+                            }
                             return accepted && !channel.hasPendingWrite(0)
                                     ? TaobaoSeedlingPolicy.PUBLISHED
                                     : TaobaoSeedlingPolicy.PENDING;
@@ -112,14 +131,7 @@ public final class OfficialLiteSeedlingChannel {
 
                         @Override
                         public void clear() {
-                            if (isTaxiService(spec.serviceId)) {
-                                PENDING_VIBRATE.remove(spec.serviceId);
-                                OfficialLiteSeedlingData.TaxiVibrateTracker t =
-                                        TAXI_VIBRATE_TRACKERS.get(spec.serviceId);
-                                if (t != null) {
-                                    t.reset();
-                                }
-                            }
+                            resetTaxiTrackerLocked(spec.serviceId);
                             channel.clear(0);
                         }
                     }));
@@ -255,9 +267,14 @@ public final class OfficialLiteSeedlingChannel {
             COMPAT_ACTIVE.remove(matchedService);
             COMPAT_SPECS.remove(matchedService);
         }
-        if (isTaxiService(matchedService)
-                && taxiTrackerFor(matchedService).shouldVibrate(data.taxiStage, data.taxiEtaMin)) {
-            PENDING_VIBRATE.put(matchedService, Boolean.TRUE);
+        if (isTaxiService(matchedService)) {
+            boolean vibrate = taxiTrackerFor(matchedService)
+                    .shouldVibrate(data.taxiStage, data.taxiEtaMin, data.taxiNear);
+            if (vibrate) {
+                PENDING_VIBRATE.put(matchedService, Boolean.TRUE);
+                data = OfficialLiteSeedlingData.withAlert(data, System.currentTimeMillis());
+            }
+            logTaxiDecision(matchedService, data, vibrate);
         }
         String fp = data.fingerprint + "|mode=" + (compat ? "compat" : "official");
         return policy.handleFlash(key, postTime,
@@ -310,10 +327,13 @@ public final class OfficialLiteSeedlingChannel {
                 COMPAT_ACTIVE.remove(OfficialLiteSeedlingData.SID_AMAP_TAXI);
                 COMPAT_SPECS.remove(OfficialLiteSeedlingData.SID_AMAP_TAXI);
             }
-            if (taxiTrackerFor(OfficialLiteSeedlingData.SID_AMAP_TAXI)
-                    .shouldVibrate(data.taxiStage, data.taxiEtaMin)) {
+            boolean vibrate = taxiTrackerFor(OfficialLiteSeedlingData.SID_AMAP_TAXI)
+                    .shouldVibrate(data.taxiStage, data.taxiEtaMin, data.taxiNear);
+            if (vibrate) {
                 PENDING_VIBRATE.put(OfficialLiteSeedlingData.SID_AMAP_TAXI, Boolean.TRUE);
+                data = OfficialLiteSeedlingData.withAlert(data, System.currentTimeMillis());
             }
+            logTaxiDecision(OfficialLiteSeedlingData.SID_AMAP_TAXI, data, vibrate);
             String fp = data.fingerprint + "|mode=" + (compat ? "compat" : "official");
             policy.handleFlash(effectiveKey, System.currentTimeMillis(),
                     new TaobaoSeedlingPolicy.Frame<Result>(data, fp, data.ended));
@@ -484,6 +504,30 @@ public final class OfficialLiteSeedlingChannel {
                             @Override
                             public void onConvertBundle(Bundle data) {
                                 applyWatchGradient(data, spec);
+                            }
+
+                            @Override
+                            public boolean matchesBundle(Object bean, Bundle data) {
+                                if (data == null) {
+                                    return false;
+                                }
+                                if (spec.serviceId.equals(data.getString("KEY_SERVICE_ID", ""))) {
+                                    return true;
+                                }
+                                if (OfficialLiteSeedlingData.PKG_AMAP.equals(spec.primaryPkg)) {
+                                    return false;
+                                }
+                                String pkg = data.getString("KEY_DATA_SOURCE_PKG", "");
+                                if ((pkg == null || pkg.isEmpty()) && bean != null) {
+                                    try {
+                                        Object pkgObj = bean.getClass().getMethod("getPackageName").invoke(bean);
+                                        if (pkgObj != null) {
+                                            pkg = String.valueOf(pkgObj);
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                                return spec.primaryPkg.equals(pkg);
                             }
                         }, isTaxiService(spec.serviceId));
             }
