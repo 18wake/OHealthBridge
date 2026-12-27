@@ -301,10 +301,16 @@ public final class MiumsCompatBridge {
             }
 
             if (rawCtor != null) {
+                boolean isVerifyCode = "verify-code".equals(spec.sceneName);
                 boolean isAccessCode = "access-code".equals(category);
+                boolean shareKey = isAccessCode && !isVerifyCode;
                 Map<String, String> registeredKeys = new HashMap<String, String>();
                 for (FluidTemplateSpec.ImageItem img : spec.images) {
-                    if (isAccessCode && !isAllowedAccessCodeImageLevel(img.level)) {
+                    if (isVerifyCode) {
+                        if (!isAllowedVerifyCodeImageLevel(img.level)) {
+                            continue;
+                        }
+                    } else if (isAccessCode && !isAllowedAccessCodeImageLevel(img.level)) {
                         continue;
                     }
                     if (spec.suppressArcIcon && "A".equals(img.level)) {
@@ -331,12 +337,12 @@ public final class MiumsCompatBridge {
                         }
                     } else {
                         String contentSig = img.bytes.length + "_" + Arrays.hashCode(img.bytes);
-                        String key = isAccessCode ? registeredKeys.get(contentSig) : null;
+                        String key = shareKey ? registeredKeys.get(contentSig) : null;
                         if (key == null) {
                             key = "assets/images/compat_" + lvlLower + "_"
                                     + Integer.toHexString(Arrays.hashCode(img.bytes)) + ".png";
                             rawResources.put(key, rawCtor.newInstance(key, "image", img.bytes));
-                            if (isAccessCode) {
+                            if (shareKey) {
                                 registeredKeys.put(contentSig, key);
                             }
                         }
@@ -390,8 +396,23 @@ public final class MiumsCompatBridge {
         return "A0".equals(level) || "D1".equals(level) || "D19".equals(level);
     }
 
+    static boolean isAllowedVerifyCodeImageLevel(String level) {
+        return "A".equals(level) || "A1".equals(level) || "D1".equals(level) || "D19".equals(level);
+    }
+
+    private static int findTextColor(FluidTemplateSpec spec, String level) {
+        if (spec == null || level == null) return 0;
+        for (FluidTemplateSpec.TextItem item : spec.texts) {
+            if (item != null && level.equals(item.level)) {
+                return item.color;
+            }
+        }
+        return 0;
+    }
+
     static void applyWatchBundle(Bundle data, FluidTemplateSpec spec) {
         if (data == null || spec == null) return;
+        boolean isVerifyCode = "verify-code".equals(spec.sceneName);
         boolean isAccessCode = spec.keyTypes != null && spec.keyTypes.contains("access-code");
         boolean isCustomTravel = "custom:travel".equals(spec.keyTypes);
         if (isCustomTravel) {
@@ -412,7 +433,18 @@ public final class MiumsCompatBridge {
         data.putInt("F1_COLOR", bgStart);
         data.putInt("F1_COLOR_START", bgStart);
         data.putInt("F1_COLOR_END", bgEnd);
-        if (isAccessCode) {
+        if (isVerifyCode) {
+            if (spec.indicatorText != null && !spec.indicatorText.isEmpty()) {
+                data.putString("B", spec.indicatorText);
+            }
+            int bColor = findTextColor(spec, "B");
+            if (bColor != 0) {
+                data.putInt("B_COLOR", bColor);
+            }
+            data.remove("B0");
+            data.remove("B0_COLOR");
+            pruneVerifyCodeBundle(data);
+        } else if (isAccessCode) {
             data.remove("B");
             pruneAccessCodeBundle(data);
         } else {
@@ -524,7 +556,7 @@ public final class MiumsCompatBridge {
         }
     }
 
-    private static void pruneAccessCodeBundle(Bundle data) {
+    static void pruneAccessCodeBundle(Bundle data) {
         int prunedImages = 0;
         try {
             ArrayList<?> images = data.getParcelableArrayList("KEY_IMAGES");
@@ -563,6 +595,48 @@ public final class MiumsCompatBridge {
         if (prunedImages > 0) {
             dev.ohealth.bridge.Xp.log("OHealthBridge.CompatFluid",
                     "CompatFluid access-code pruned images=" + prunedImages);
+        }
+    }
+
+    static void pruneVerifyCodeBundle(Bundle data) {
+        int prunedImages = 0;
+        try {
+            ArrayList<?> images = data.getParcelableArrayList("KEY_IMAGES");
+            if (images != null && !images.isEmpty()) {
+                java.util.Set<String> seen = new java.util.HashSet<String>();
+                java.util.Iterator<?> it = images.iterator();
+                while (it.hasNext()) {
+                    Object item = it.next();
+                    if (item == null) continue;
+                    Object lvlObj = item.getClass().getMethod("getLevel").invoke(item);
+                    String lvl = lvlObj == null ? "" : String.valueOf(lvlObj);
+                    if (!isAllowedVerifyCodeImageLevel(lvl) || !seen.add(lvl)) {
+                        it.remove();
+                        prunedImages++;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            ArrayList<?> texts = data.getParcelableArrayList("KEY_TEXTS");
+            if (texts != null && !texts.isEmpty()) {
+                java.util.Iterator<?> it = texts.iterator();
+                while (it.hasNext()) {
+                    Object item = it.next();
+                    if (item == null) continue;
+                    Object lvlObj = item.getClass().getMethod("getLevel").invoke(item);
+                    String lvl = lvlObj == null ? "" : String.valueOf(lvlObj);
+                    if ("B0".equals(lvl)) {
+                        it.remove();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (prunedImages > 0) {
+            dev.ohealth.bridge.Xp.log("OHealthBridge.CompatFluid",
+                    "CompatFluid verify-code pruned images=" + prunedImages);
         }
     }
 

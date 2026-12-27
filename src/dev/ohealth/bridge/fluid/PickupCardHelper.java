@@ -62,39 +62,62 @@ final class PickupCardHelper {
 
     private static final String[] PICKUP_LABELS = {
             "取餐码", "取单码", "取件码", "提货码", "自提码",
-            "取货码", "取票码", "凭证码", "核销码", "取餐", "取件"
+            "取货码", "取票码", "凭证码", "核销码", "排队号", "排队码",
+            "寄存柜", "储物柜", "存包柜", "寄存码", "存包码",
+            "取餐", "取件", "排号"
     };
 
     private static final String[] STATE_PREFIXES = {
             "等待商家接单", "商家已接单", "骑手已取餐", "已出餐",
             "制作中", "已接单", "可自提", "已送达", "请取餐",
-            "取餐码", "取单码", "取件码"
+            "取餐码", "取单码", "取件码", "排队号", "排队码", "排号",
+            "寄存柜", "储物柜", "存包柜", "寄存码", "存包码"
     };
 
     private static final String[][] PIC_KEY_BRANDS = {
-            // 快递/物流（长 key 在前，避免 jd 抢先命中 jtexpress）
-            {"jtexpress", "极兔速递"}, {"jt", "极兔速递"},
-            {"zto", "中通快递"}, {"sfexpress", "顺丰速运"}, {"sf", "顺丰速运"},
-            {"yto", "圆通速递"}, {"sto", "申通快递"}, {"yunda", "韵达快递"},
-            {"yd", "韵达快递"}, {"jdlogistics", "京东快递"}, {"jd", "京东快递"},
-            {"ems", "EMS"}, {"post", "中国邮政"}, {"deppon", "德邦快递"},
-            {"cainiao", "菜鸟驿站"}, {"best", "百世快递"}, {"ttk", "天天快递"},
-            {"sure", "速尔快递"}, {"uc", "优速快递"}, {"zhaijisong", "宅急送"},
-            {"youzhengguoji", "邮政"},
-            // 茶饮/咖啡/快餐
+            // 快递/物流（长 key 在前，避免短 key 误命中茶饮/快餐 brandId）
+            {"sf-express", "顺丰速运"}, {"sfexpress", "顺丰速运"},
+            {"jtexpress", "极兔速递"},
+            {"jdlogistics", "京东快递"}, {"ic_logo_jdl", "京东物流"},
+            {"yundaex", "韵达快递"}, {"yunda", "韵达快递"},
+            {"youzhengguoji", "邮政"}, {"11183", "中国邮政"},
+            {"cainiao", "菜鸟驿站"}, {"deppon", "德邦快递"}, {"zhaijisong", "宅急送"},
+            // 茶饮 / 咖啡 / 快餐（完整覆盖小爱记忆 40 个品牌）
+            {"lkcoffee", "瑞幸咖啡"}, {"luckin", "瑞幸咖啡"},
+            {"starbucks", "星巴克"},
+            {"cotticoffee", "库迪咖啡"}, {"cotti", "库迪咖啡"},
+            {"wearemanner", "Manner咖啡"}, {"costa", "Costa咖啡"}, {"mstand", "M Stand"},
+            {"timhortons", "Tims天好咖啡"}, {"xingyunka", "幸运咖"},
             {"mixue", "蜜雪冰城"}, {"chagee", "霸王茶姬"}, {"heytea", "喜茶"},
-            {"nayuki", "奈雪的茶"}, {"chabaidao", "茶百道"}, {"guming", "古茗"},
-            {"shuyi", "书亦烧仙草"}, {"coco", "CoCo都可"}, {"yidiandian", "一点点"},
-            {"starbucks", "星巴克"}, {"mcdonalds", "麦当劳"}, {"luckin", "瑞幸咖啡"},
-            {"cotti", "库迪咖啡"}, {"kfc", "肯德基"}
+            {"gumingnc", "古茗"}, {"guming", "古茗"},
+            {"chapanda", "茶百道"}, {"chabaidao", "茶百道"},
+            {"aunteajenny", "沪上阿姨"}, {"naixue", "奈雪的茶"}, {"nayuki", "奈雪的茶"},
+            {"coco-tea", "CoCo都可"}, {"coco", "CoCo都可"},
+            {"alittle-tea", "一点点"}, {"yidiandian", "一点点"},
+            {"linlee", "林里"}, {"yeyecha", "爷爷不泡茶"}, {"cyystea", "茶颜悦色"},
+            {"mollytea", "茉莉奶白"}, {"yihetang", "益禾堂"},
+            {"shuyisxc", "书亦烧仙草"}, {"shuyi", "书亦烧仙草"},
+            {"ningjitea", "柠季"}, {"sweet7", "七分甜"},
+            {"ayogurtcow", "一只酸奶牛"}, {"yogurt", "茉酸奶"},
+            {"chahalo", "茶话弄"}, {"tianlala", "甜啦啦"},
+            {"mcdonalds", "麦当劳"}, {"kfc", "肯德基"}, {"bkchina", "汉堡王"},
+            {"tasiting", "塔斯汀"}, {"cnhls", "华莱士"}, {"pizzahut", "必胜客"},
+            {"dicos", "德克士"}, {"lxjchina", "老乡鸡"}, {"zkungfu", "真功夫"},
+            {"csc100", "乡村基"}, {"dmxsjdcp", "大米先生"},
+            // 短快递 key 兜底放最后
+            {"zto", "中通快递"}, {"yto", "圆通速递"}, {"sto", "申通快递"},
+            {"ems", "EMS"}, {"post", "中国邮政"}, {"best", "百世快递"},
+            {"ttk", "天天快递"}, {"sure", "速尔快递"},
+            {"sf", "顺丰速运"}, {"jt", "极兔速递"}, {"yd", "韵达快递"},
+            {"jd", "京东快递"}, {"uc", "优速快递"}
     };
 
     private static final Pattern CODE_AFTER_LABEL_RE = Pattern.compile(
-            "(?:取餐码|取单码|取件码|提货码|自提码|取货码|取票码|凭证码|核销码|凭码)"
-                    + "[：:\\s#为是]*([A-Za-z0-9-]{2,12})(?![A-Za-z0-9_-]|[:：][0-9])");
+            "(?:取餐码|取单码|取件码|提货码|自提码|取货码|取票码|凭证码|核销码|排队号|排队码|排号|寄存柜|储物柜|存包柜|寄存码|存包码|凭码)"
+                    + "[：:\\s#为是]*([A-Za-z0-9-]{2,16})(?![A-Za-z0-9_-]|[:：][0-9])");
 
     private static final Pattern CODE_TOKEN_RE = Pattern.compile(
-            "(?<![A-Za-z0-9_-])([A-Za-z0-9-]{3,8})(?![A-Za-z0-9_-]|[:：][0-9])");
+            "(?<![A-Za-z0-9_-])([A-Za-z0-9-]{3,16})(?![A-Za-z0-9_-]|[:：][0-9])");
 
     private static final AtomicInteger sPngNonce = new AtomicInteger(0);
     private static final AtomicInteger sWebpNonce = new AtomicInteger(0);
@@ -151,10 +174,13 @@ final class PickupCardHelper {
             return false;
         }
         final String t = s.trim();
-        if (t.length() < 2 || t.length() > 12) {
+        if (t.length() < 2 || t.length() > 16) {
             return false;
         }
-        return t.matches("[A-Za-z0-9]+(?:-[A-Za-z0-9]+){0,3}") && t.matches(".*[0-9].*");
+        if (t.matches("1[3-9]\\d{9}") || t.matches("\\d{10,}")) {
+            return false;
+        }
+        return t.matches("[A-Za-z0-9]+(?:-[A-Za-z0-9]+){0,4}") && t.matches(".*[0-9].*");
     }
 
     static String labeledCode(String text) {
@@ -185,27 +211,50 @@ final class PickupCardHelper {
     }
 
     static String extractBrandNameFromPics(Bundle pics, String rawJson) {
+        return extractBrandNameFromPics(pics, "", "", rawJson);
+    }
+
+    static String extractBrandNameFromPics(Bundle pics, String islandPicKey,
+                                           String mainPicKey, String rawJson) {
         final StringBuilder keys = new StringBuilder();
         if (pics != null) {
             for (String k : pics.keySet()) {
-                if (k != null) {
+                if (k != null && !k.isEmpty()) {
                     keys.append(k).append(' ');
                 }
             }
         }
+        if (islandPicKey != null && !islandPicKey.isEmpty()) {
+            keys.append(islandPicKey).append(' ');
+        }
+        if (mainPicKey != null && !mainPicKey.isEmpty()) {
+            keys.append(mainPicKey).append(' ');
+        }
+        final String picHay = keys.toString().toLowerCase(Locale.US);
+        if (!picHay.trim().isEmpty()) {
+            for (String[] entry : PIC_KEY_BRANDS) {
+                if (picHay.contains(entry[0])) {
+                    return entry[1];
+                }
+            }
+        }
         if (rawJson != null && !rawJson.isEmpty()) {
-            keys.append(rawJson);
-        }
-        final String hay = keys.toString().toLowerCase(Locale.US);
-        if (hay.trim().isEmpty()) {
-            return "";
-        }
-        for (String[] entry : PIC_KEY_BRANDS) {
-            if (hay.contains(entry[0])) {
-                return entry[1];
+            final String rawLower = rawJson.toLowerCase(Locale.US);
+            for (String[] entry : PIC_KEY_BRANDS) {
+                final String key = entry[0];
+                if (rawLower.contains("ic_logo_" + key)) {
+                    return entry[1];
+                }
+                if (key.length() >= 5 && !isGenericEnglishBrandKey(key) && rawLower.contains(key)) {
+                    return entry[1];
+                }
             }
         }
         return "";
+    }
+
+    private static boolean isGenericEnglishBrandKey(String key) {
+        return "costa".equals(key) || "yogurt".equals(key) || "sweet7".equals(key);
     }
 
     /**
@@ -238,7 +287,11 @@ final class PickupCardHelper {
         if (cut > 0) {
             s = s.substring(0, cut).trim();
         }
-        if ("实时活动".equals(s)) {
+        if ("实时活动".equals(s)
+                || "已取餐".equals(s) || "已取件".equals(s) || "已完成".equals(s)
+                || "添加日程".equals(s) || "查看".equals(s) || "点击查看".equals(s)
+                || "立即查看".equals(s) || "去查看".equals(s) || "查看详情".equals(s)
+                || "知道了".equals(s)) {
             return "";
         }
         return s;
@@ -262,6 +315,62 @@ final class PickupCardHelper {
         }
         if (s.contains("星巴克") || s.contains("starbucks")) {
             return 0xFF00704A;
+        }
+        if (s.contains("茶百道") || s.contains("chapanda") || s.contains("chabaidao")) {
+            return 0xFF4B7BFF;
+        }
+        if (s.contains("奈雪") || s.contains("naixue") || s.contains("nayuki")) {
+            return 0xFF7EC850;
+        }
+        if (s.contains("coco") || s.contains("都可")) {
+            return 0xFFFC642A;
+        }
+        if (s.contains("一点点") || s.contains("alittle") || s.contains("yidiandian")) {
+            return 0xFF1BB889;
+        }
+        if (s.contains("沪上阿姨") || s.contains("aunteajenny")) {
+            return 0xFFFC4A00;
+        }
+        if (s.contains("茶颜悦色") || s.contains("cyystea")) {
+            return 0xFFE04860;
+        }
+        if (s.contains("麦当劳") || s.contains("mcdonalds")) {
+            return 0xFFF5A300;
+        }
+        if (s.contains("肯德基") || s.contains("kfc")) {
+            return 0xFFFF3B4E;
+        }
+        if (s.contains("汉堡王") || s.contains("bkchina")) {
+            return 0xFFFF8632;
+        }
+        if (s.contains("塔斯汀") || s.contains("tasiting")) {
+            return 0xFFE53935;
+        }
+        if (s.contains("必胜客") || s.contains("pizzahut")) {
+            return 0xFFE04050;
+        }
+        if (s.contains("老乡鸡") || s.contains("lxjchina")) {
+            return 0xFF39B56A;
+        }
+        if (s.contains("大米先生") || s.contains("dmxsjdcp")) {
+            return 0xFF5CB764;
+        }
+        if (s.contains("林里") || s.contains("linlee")) {
+            return 0xFF2CC96B;
+        }
+        if (s.contains("书亦") || s.contains("shuyi")) {
+            return 0xFFE54D54;
+        }
+        if (s.contains("甜啦啦") || s.contains("tianlala")) {
+            return 0xFFFBC607;
+        }
+        if (s.contains("七分甜") || s.contains("sweet7")) {
+            return 0xFFF5A300;
+        }
+        if (s.contains("喜茶") || s.contains("heytea")
+                || s.contains("古茗") || s.contains("guming")
+                || s.contains("manner")) {
+            return 0xFF4DA3FF;
         }
         return 0;
     }
@@ -579,6 +688,49 @@ final class PickupCardHelper {
             side = Math.max(48, (side * 3) / 4);
         }
         return scalePngIfLarger(rawPng, 48, 48);
+    }
+
+    /** 将图标等比缩放至目标边长（含小图放大），供 D19 大图槽位使用。 */
+    static byte[] scaleIconForD19(byte[] rawPng, int targetSide) {
+        if (rawPng == null || rawPng.length == 0) {
+            return rawPng;
+        }
+        Bitmap src = null;
+        Bitmap scaled = null;
+        try {
+            src = BitmapFactory.decodeByteArray(rawPng, 0, rawPng.length);
+            if (src == null) {
+                return rawPng;
+            }
+            final int w = src.getWidth();
+            final int h = src.getHeight();
+            final int maxSide = Math.max(w, h);
+            if (maxSide <= 0) {
+                return rawPng;
+            }
+            final int side = targetSide > 0 ? targetSide : 130;
+            final int tw = Math.max(1, w * side / maxSide);
+            final int th = Math.max(1, h * side / maxSide);
+            if (w == tw && h == th) {
+                return rawPng;
+            }
+            scaled = Bitmap.createScaledBitmap(src, tw, th, true);
+            final ByteArrayOutputStream out = new ByteArrayOutputStream();
+            if (!scaled.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                return rawPng;
+            }
+            final byte[] bytes = out.toByteArray();
+            return bytes.length > 0 ? bytes : rawPng;
+        } catch (Throwable ignored) {
+            return rawPng;
+        } finally {
+            if (scaled != null && scaled != src && !scaled.isRecycled()) {
+                scaled.recycle();
+            }
+            if (src != null && !src.isRecycled()) {
+                src.recycle();
+            }
+        }
     }
 
     private static byte[] scalePngIfLarger(byte[] png, int thresholdSide, int targetSide) {

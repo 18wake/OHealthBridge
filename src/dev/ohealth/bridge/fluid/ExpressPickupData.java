@@ -69,13 +69,13 @@ final class ExpressPickupData {
 
     private static final Pattern STATION_RE = Pattern.compile(
             "(?:已(?:放至|放入|存放(?:在|于)?|投递(?:至|到)?|到达|到)|请前往|前往|在|位于)"
-                    + "\\s*([^，。；,;、\\n]{2,30}?(?:驿站|快递柜|自提柜|取件柜|丰巢|代收点|生活馆|兔喜|熊猫快收|驿收发|近邻宝|速递易|蜜蜂箱|快递服务中心|快递中心店|快递中心|快递服务站|快递服务点|快递超市|快递站|快递点|收发中心|取件中心|服务站|服务点|收发室|自提点)(?:[（(][^）)]{1,16}[）)])?)");
+                    + "\\s*([^，。；,;、\\n]{2,30}?(?:驿站|快递柜|自提柜|取件柜|丰巢|代收点|生活馆|兔喜|熊猫快收|驿收发|近邻宝|速递易|蜜蜂箱|快递服务中心|快递中心店|快递中心|快递服务站|快递服务点|快递超市|快递站|快递点|收发中心|取件中心|服务站|服务点|收发室|自提点|门卫室|传达室|物业|前台|包裹站|快递屋|小邮局|便民点)(?:[（(][^）)]{1,16}[）)])?)");
 
     private static final Pattern STATION_DIRECT_RE = Pattern.compile(
-            "([^，。；,;、\\s\\n]{0,20}(?:菜鸟驿站|妈妈驿站|丰巢快递柜|丰巢|兔喜生活|兔喜|熊猫快收|驿收发|近邻宝|速递易|蜜蜂箱|快递服务中心|快递中心店|快递中心|快递服务站|快递服务点|快递超市|快递柜|自提柜|取件柜|快递站|快递点|收发中心|取件中心|服务站|服务点|收发室|驿站|代收点|自提点)(?:[（(][^）)]{1,16}[）)])?(?:[·•・][^，。；,;、\\s\\n]{1,24})?)");
+            "([^，。；,;、\\s\\n]{0,20}(?:菜鸟驿站|妈妈驿站|丰巢快递柜|丰巢|兔喜生活|兔喜|熊猫快收|驿收发|近邻宝|速递易|蜜蜂箱|快递服务中心|快递中心店|快递中心|快递服务站|快递服务点|快递超市|快递柜|自提柜|取件柜|快递站|快递点|收发中心|取件中心|服务站|服务点|收发室|门卫室|传达室|物业|前台|包裹站|快递屋|小邮局|便民点|驿站|代收点|自提点)(?:[（(][^）)]{1,16}[）)])?(?:[·•・][^，。；,;、\\s\\n]{1,24})?)");
 
     private static final Pattern PICKUP_CODE_LABELED_RE = Pattern.compile(
-            "(?:取件码|开柜码|取货码|自提码|提货码|凭码)[：:\\s#为是]*([A-Za-z0-9]+(?:-[A-Za-z0-9]+){0,3})(?![A-Za-z0-9_-]|[:：][0-9])");
+            "(?:取件码|开柜码|取货码|自提码|提货码|凭码)[：:\\s#为是]*([A-Za-z0-9]+(?:-[A-Za-z0-9]+){0,4})(?![A-Za-z0-9_-]|[:：][0-9])");
 
     private ExpressPickupData() {
     }
@@ -95,14 +95,45 @@ final class ExpressPickupData {
         if (!isCandidatePackage(pkg)) {
             return false;
         }
-        if (focus != null && (focus.isFoodDelivery() || focus.isCarHailing())) {
+        if (focus != null && (focus.isFoodDelivery() || focus.isCarHailing()
+                || focus.isVerificationCode())) {
             return false;
+        }
+        if (focus != null && (focus.isMemoryLockerIsland()
+                || focus.isMemoryMealIsland()
+                || focus.isQueueIsland()
+                || focus.isMemoryCalendarIsland())) {
+            return false;
+        }
+        if (focus != null && focus.isMemoryBusiness()) {
+            String left = clean(focus.islandLeftText);
+            if (left.contains("取餐") || left.contains("取单")
+                    || left.contains("排队") || left.contains("排号")
+                    || left.contains("寄存") || left.contains("储物")
+                    || left.contains("存包") || left.contains("日程")) {
+                return false;
+            }
         }
         String combined = combineTexts(focus, title, text);
         if (combined.isEmpty()) {
             return false;
         }
-        boolean hasStrong = containsAny(combined, STRONG_PICKUP_KEYWORDS);
+        if (focus != null && focus.isMemoryBusiness() && !focus.isMemoryDeliveryIsland()) {
+            String left = clean(focus.islandLeftText);
+            if (!left.isEmpty() && !left.contains("取件") && !left.contains("开柜")
+                    && !left.contains("快递") && !left.contains("取货") && !left.contains("自提")
+                    && containsAny(combined, MEAL_OR_TEA_KEYWORDS)) {
+                return false;
+            }
+        }
+        if (combined.contains("寄存柜") || combined.contains("储物柜") || combined.contains("存包柜")) {
+            return false;
+        }
+        boolean hasStrong = containsAny(combined, STRONG_PICKUP_KEYWORDS)
+                || (focus != null && focus.isMemoryDeliveryIsland());
+        if (combined.contains("验证码") && !hasStrong) {
+            return false;
+        }
         boolean hasExpress = hasStrong || containsAny(combined, EXPRESS_KEYWORDS);
         boolean hasMeal = containsAny(combined, MEAL_OR_TEA_KEYWORDS);
         if (hasMeal && !hasStrong) {
@@ -260,6 +291,9 @@ final class ExpressPickupData {
         String station = extractStation(combinedSource);
         if (station.isEmpty() && fallback != null) {
             station = extractStation(combinedFallback);
+        }
+        if (station.isEmpty() && source != null && source.isMemoryBusiness()) {
+            station = extractMemoryStationFallback(source, rawText, pickupCode);
         }
 
         String carrier = detectCarrier(pkg, source, fallback, combinedAll);
@@ -448,12 +482,24 @@ final class ExpressPickupData {
             String[] direct = {
                     focus.highlightTitle,
                     focus.islandRightText,
-                    focus.islandLeftText
+                    focus.islandLeftText,
+                    title
             };
             for (String candidate : direct) {
                 String c = clean(candidate);
                 if (PickupCardHelper.looksLikeCode(c) && !isDateOrTimeLike(c)) {
                     return c;
+                }
+            }
+            if (focus.isMemoryBusiness()) {
+                String right = clean(focus.islandRightText);
+                if (right.length() >= 2 && right.length() <= 24
+                        && right.matches(".*[0-9].*")
+                        && !isDateOrTimeLike(right)
+                        && !"取件码".equals(right) && !"待取件".equals(right)
+                        && !"已取件".equals(right) && !"已记住".equals(right)
+                        && !"记忆中".equals(right)) {
+                    return right;
                 }
             }
         }
@@ -478,6 +524,30 @@ final class ExpressPickupData {
         if (token.matches("\\d{1,2}")) return true;
         if (token.matches("\\d{1,2}[:：]\\d{2}")) return true;
         return false;
+    }
+
+    private static String extractMemoryStationFallback(FocusData source, String rawText,
+                                                         String pickupCode) {
+        String[] candidates = {
+                source != null ? source.rvViews.get("memory_scene_focus_subtitle") : null,
+                source != null ? source.content : null,
+                rawText
+        };
+        for (String raw : candidates) {
+            String cand = PickupCardHelper.merchantFromState(raw);
+            if (cand.isEmpty() || cand.length() < 2 || cand.length() > 28) {
+                continue;
+            }
+            if (cand.equals(pickupCode)
+                    || "请留意取件".equals(cand)
+                    || "取件码".equals(cand)
+                    || "待取件".equals(cand)
+                    || isEnded(null, cand)) {
+                continue;
+            }
+            return cand;
+        }
+        return "";
     }
 
     static String extractStation(String combined) {
@@ -511,7 +581,8 @@ final class ExpressPickupData {
         String brand = source != null ? clean(source.brandName) : "";
         if (brand.isEmpty() && fallback != null) brand = clean(fallback.brandName);
         String hint = (brand + " " + lowerAll).toLowerCase(Locale.US);
-        if ("com.sf.activity".equals(lowerPkg) || hint.contains("顺丰") || hint.contains("sfexpress")) {
+        if ("com.sf.activity".equals(lowerPkg) || hint.contains("顺丰")
+                || hint.contains("sfexpress") || hint.contains("sf-express")) {
             return "SF";
         }
         if (hint.contains("申通") || hint.contains("ic_logo_sto")) {
@@ -523,7 +594,7 @@ final class ExpressPickupData {
         if (hint.contains("中通") || hint.contains("ic_logo_zto")) {
             return "ZTO";
         }
-        if (hint.contains("韵达") || hint.contains("ic_logo_yd")) {
+        if (hint.contains("韵达") || hint.contains("ic_logo_yd") || hint.contains("yundaex")) {
             return "YD";
         }
         if (hint.contains("极兔") || hint.contains("jtexpress") || hint.contains("ic_logo_jt")) {
@@ -535,11 +606,11 @@ final class ExpressPickupData {
         if (hint.contains("ems")) {
             return "EMS";
         }
-        if (hint.contains("中国邮政") || hint.contains("邮政")) {
+        if (hint.contains("中国邮政") || hint.contains("邮政") || hint.contains("11183")) {
             return "POST";
         }
         if (hint.contains("京东快递") || hint.contains("京东物流")
-                || hint.contains("jdlogistics")
+                || hint.contains("jdlogistics") || hint.contains("ic_logo_jdl")
                 || (hint.contains("京东") && hint.contains("取件"))) {
             return "JD";
         }

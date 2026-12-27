@@ -2,9 +2,12 @@ package dev.ohealth.bridge.miums;
 
 import android.os.Bundle;
 import java.lang.reflect.Method;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import dev.ohealth.bridge.CoreDexResolver;
 import dev.ohealth.bridge.Targets;
@@ -17,7 +20,11 @@ public final class NavigationTransport {
     private static final String TAG = "OHealthBridge.MiUms";
     private static final String NOTIFICATION = "com.heytap.health.watch.notification.";
     private static final String KEY_VIBRATE_APPLIED = "ohealth_bridge_vibrate_applied";
+    private static final String KEY_VIBRATE_TOKEN = "ohealth_bridge_vibrate_token";
     private static final String KEY_UMS_SLOT = "ohealth_bridge_ums_slot";
+    private static final int MAX_VIBRATE_TOKENS = 64;
+    private static final AtomicLong VIBRATE_TOKEN_SEQ = new AtomicLong(0L);
+    private static final LinkedHashSet<Long> CONSUMED_CONVERTER_VIBRATE_TOKENS = new LinkedHashSet<Long>();
     private static final ThreadLocal<Boolean> NAVIGATION = new ThreadLocal<>();
     private static final ThreadLocal<String> EXTRA_SERVICE_ID = new ThreadLocal<>();
     private static final ThreadLocal<Integer> EXTRA_SLOT = new ThreadLocal<>();
@@ -408,6 +415,7 @@ public final class NavigationTransport {
                                 }
                                 applyManagedVibrateOnce(convSid, convSlot, data, "converter");
                             }
+                            silenceDuplicateConverterVibrate(data);
                         }
                         String pkg = String.valueOf(info.getClass().getMethod("getPackageName")
                                 .invoke(info));
@@ -429,7 +437,8 @@ public final class NavigationTransport {
                             changed = true;
                             String[] nodes = data.getStringArray("key_process_transit_node_names");
                             Xp.log(TAG, "converter native transit types=" + types
-                                    + " nodes=" + (nodes == null ? 0 : nodes.length));
+                                    + " nodes=" + (nodes == null ? 0 : nodes.length)
+                                    + " notify=" + data.getInt("KEY_NOTIFY_LEVEL", 0));
                         }
                         return c.proceed();
                     } finally {
@@ -505,9 +514,36 @@ public final class NavigationTransport {
         data.putInt("KEY_NOTIFY_LEVEL", level);
         data.putBoolean(KEY_VIBRATE_APPLIED, true);
         if (level == 1) {
+            data.putLong(KEY_VIBRATE_TOKEN, VIBRATE_TOKEN_SEQ.incrementAndGet());
             Xp.log(TAG, "managed vibrate dispatched sid=" + sid
                     + " slot=" + slot
                     + " stage=" + stage
+                    + " types=" + data.getString("KEY_TYPES", ""));
+        }
+    }
+
+    public static boolean consumeConverterVibrateToken(long token) {
+        if (token <= 0L) return true;
+        synchronized (CONSUMED_CONVERTER_VIBRATE_TOKENS) {
+            if (!CONSUMED_CONVERTER_VIBRATE_TOKENS.add(Long.valueOf(token))) {
+                return false;
+            }
+            while (CONSUMED_CONVERTER_VIBRATE_TOKENS.size() > MAX_VIBRATE_TOKENS) {
+                Iterator<Long> it = CONSUMED_CONVERTER_VIBRATE_TOKENS.iterator();
+                if (!it.hasNext()) break;
+                it.next();
+                it.remove();
+            }
+            return true;
+        }
+    }
+
+    private static void silenceDuplicateConverterVibrate(Bundle data) {
+        if (data == null || data.getInt("KEY_NOTIFY_LEVEL", 0) <= 0) return;
+        long token = data.getLong(KEY_VIBRATE_TOKEN, 0L);
+        if (token > 0L && !consumeConverterVibrateToken(token)) {
+            data.putInt("KEY_NOTIFY_LEVEL", 0);
+            Xp.log(TAG, "converter silenced follow-up vibrate token=" + token
                     + " types=" + data.getString("KEY_TYPES", ""));
         }
     }

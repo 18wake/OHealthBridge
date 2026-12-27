@@ -238,9 +238,21 @@ public final class AmapFluidBridge {
                                         || (nativeMode && isNativeHandledAmap(sbn))
                                         ? null : PROCEED;
                             }
+                            if (bridge.nativeMode && "com.miui.voiceassist".equals(sbn.getPackageName())) {
+                                Notification vn = sbn.getNotification();
+                                if (vn != null && ExpressPickupChannel.isTransientVoiceAssistState(vn.extras)) {
+                                    return null;
+                                }
+                            }
                             if (bridge.nativeMode && ExpressPickupData.isCandidatePackage(sbn.getPackageName())) {
                                 try {
                                     if (ExpressPickupChannel.handle(service, sbn)) {
+                                        try {
+                                            bridge.focusCards.withdrawByKeyAndCode(
+                                                    service, sbn.getKey(),
+                                                    ExpressPickupChannel.activeCodeForKey(sbn.getKey()));
+                                        } catch (Throwable ignored) {
+                                        }
                                         bridge.scheduleExpressPickupRetry();
                                         return null;
                                     }
