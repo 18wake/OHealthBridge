@@ -46,6 +46,8 @@ public final class OfficialLiteSeedlingChannel {
             new ConcurrentHashMap<String, Boolean>();
     private static final Map<String, String> LAST_TAXI_LOG =
             new ConcurrentHashMap<String, String>();
+    private static final Map<String, String> ACTIVE_TAXI_KEY =
+            new HashMap<String, String>();
     private static volatile boolean sRegistered;
     private static long eventEpoch;
     private static String lastAmapTaxiKey;
@@ -74,6 +76,8 @@ public final class OfficialLiteSeedlingChannel {
         }
         PENDING_VIBRATE.remove(serviceId);
         LAST_TAXI_LOG.remove(serviceId);
+        ACTIVE_TAXI_KEY.remove(serviceId);
+        UmsChannel.of(serviceId).clearPendingVibrate(0);
     }
 
     private static void logTaxiDecision(String serviceId, Result data, boolean vibrate) {
@@ -268,6 +272,11 @@ public final class OfficialLiteSeedlingChannel {
             COMPAT_SPECS.remove(matchedService);
         }
         if (isTaxiService(matchedService)) {
+            String prevKey = ACTIVE_TAXI_KEY.get(matchedService);
+            if (prevKey != null && !prevKey.equals(key)) {
+                resetTaxiTrackerLocked(matchedService);
+            }
+            ACTIVE_TAXI_KEY.put(matchedService, key);
             boolean vibrate = taxiTrackerFor(matchedService)
                     .shouldVibrate(data.taxiStage, data.taxiEtaMin, data.taxiNear);
             if (vibrate) {
@@ -327,6 +336,11 @@ public final class OfficialLiteSeedlingChannel {
                 COMPAT_ACTIVE.remove(OfficialLiteSeedlingData.SID_AMAP_TAXI);
                 COMPAT_SPECS.remove(OfficialLiteSeedlingData.SID_AMAP_TAXI);
             }
+            String prevTaxiKey = ACTIVE_TAXI_KEY.get(OfficialLiteSeedlingData.SID_AMAP_TAXI);
+            if (prevTaxiKey != null && !prevTaxiKey.equals(effectiveKey)) {
+                resetTaxiTrackerLocked(OfficialLiteSeedlingData.SID_AMAP_TAXI);
+            }
+            ACTIVE_TAXI_KEY.put(OfficialLiteSeedlingData.SID_AMAP_TAXI, effectiveKey);
             boolean vibrate = taxiTrackerFor(OfficialLiteSeedlingData.SID_AMAP_TAXI)
                     .shouldVibrate(data.taxiStage, data.taxiEtaMin, data.taxiNear);
             if (vibrate) {
@@ -378,8 +392,14 @@ public final class OfficialLiteSeedlingChannel {
                 resetTaxiTrackerLocked(owner);
                 return true;
             }
-            for (TaobaoSeedlingPolicy<Result> policy : POLICIES.values()) {
+            for (Map.Entry<String, TaobaoSeedlingPolicy<Result>> entry : POLICIES.entrySet()) {
+                TaobaoSeedlingPolicy<Result> policy = entry.getValue();
+                boolean owned = policy.owns(key);
                 policy.remove(key);
+                if (owned) {
+                    resetTaxiTrackerLocked(entry.getKey());
+                    return true;
+                }
             }
             return false;
         }
@@ -455,6 +475,12 @@ public final class OfficialLiteSeedlingChannel {
                 policy.reconcileReplay(keys);
             }
             KEY_OWNER.keySet().retainAll(keys);
+            if (!KEY_OWNER.containsValue(OfficialLiteSeedlingData.SID_DIDI)) {
+                resetTaxiTrackerLocked(OfficialLiteSeedlingData.SID_DIDI);
+            }
+            if (!KEY_OWNER.containsValue(OfficialLiteSeedlingData.SID_AMAP_TAXI)) {
+                resetTaxiTrackerLocked(OfficialLiteSeedlingData.SID_AMAP_TAXI);
+            }
             Set<String> handled = new HashSet<String>();
             Throwable failure = null;
             if (active != null) {

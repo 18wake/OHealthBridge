@@ -830,7 +830,8 @@ final class OfficialLiteSeedlingData {
                 || rawText.contains("正在呼叫") || rawText.contains("呼叫中")
                 || rawText.contains("叫车中") || rawText.contains("派单中")
                 || rawText.contains("排队中") || rawText.contains("等待接单")
-                || rawText.contains("寻找附近车辆"));
+                || rawText.contains("寻找附近车辆") || rawText.contains("同时呼叫")
+                || (rawText.contains("呼叫") && rawText.contains("车型")));
         boolean arrived = !cancelled && !completed && !calling && (rawText.contains("已到达")
                 || rawText.contains("司机已到") || rawText.contains("车辆已到达")
                 || rawText.contains("已到上车点") || rawText.contains("到达上车点")
@@ -915,6 +916,10 @@ final class OfficialLiteSeedlingData {
         }
         if (detail.isEmpty() && cancelled) detail = "订单已取消";
         if (detail.isEmpty() && completed) detail = "已到达目的地";
+        if ("in_trip".equals(stage) && !etaMinText.isEmpty()
+                && !mainTitle.contains("分钟") && !detail.contains("分钟")) {
+            detail = detail.isEmpty() ? etaMinText : (detail + " · " + etaMinText);
+        }
 
         String capsuleLeft;
         String capsuleRight;
@@ -1125,11 +1130,13 @@ final class OfficialLiteSeedlingData {
         private boolean pickup1MinAlerted;
         private boolean arrivedAlerted;
         private boolean trip3MinAlerted;
+        private boolean tripNearDestAlerted;
 
         void reset() {
             pickup1MinAlerted = false;
             arrivedAlerted = false;
             trip3MinAlerted = false;
+            tripNearDestAlerted = false;
         }
 
         boolean shouldVibrate(String stage, int etaMin) {
@@ -1149,9 +1156,17 @@ final class OfficialLiteSeedlingData {
                 arrivedAlerted = true;
                 return true;
             }
-            if ("in_trip".equals(stage) && ((etaMin >= 0 && etaMin <= 3) || near) && !trip3MinAlerted) {
-                trip3MinAlerted = true;
-                return true;
+            if ("in_trip".equals(stage)) {
+                boolean isNearDest = near || (etaMin >= 0 && etaMin <= 1);
+                if (isNearDest && !tripNearDestAlerted) {
+                    tripNearDestAlerted = true;
+                    trip3MinAlerted = true;
+                    return true;
+                }
+                if (etaMin >= 0 && etaMin <= 3 && !trip3MinAlerted) {
+                    trip3MinAlerted = true;
+                    return true;
+                }
             }
             return false;
         }
