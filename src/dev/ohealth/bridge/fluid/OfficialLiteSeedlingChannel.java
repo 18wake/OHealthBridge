@@ -5,8 +5,10 @@ import android.content.Context;
 import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -37,9 +39,55 @@ public final class OfficialLiteSeedlingChannel {
             new ConcurrentHashMap<String, FluidTemplateSpec>();
     private static final Set<String> COMPAT_ACTIVE =
             java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static final Map<String, OfficialLiteSeedlingData.TaxiVibrateTracker> TAXI_VIBRATE_TRACKERS =
+            new HashMap<String, OfficialLiteSeedlingData.TaxiVibrateTracker>();
+    private static final Map<String, Boolean> PENDING_VIBRATE =
+            new ConcurrentHashMap<String, Boolean>();
     private static volatile boolean sRegistered;
     private static long eventEpoch;
     private static String lastAmapTaxiKey;
+
+    private static boolean isTaxiService(String serviceId) {
+        return OfficialLiteSeedlingData.SID_DIDI.equals(serviceId)
+                || OfficialLiteSeedlingData.SID_AMAP_TAXI.equals(serviceId);
+    }
+
+    private static OfficialLiteSeedlingData.TaxiVibrateTracker taxiTrackerFor(String serviceId) {
+        OfficialLiteSeedlingData.TaxiVibrateTracker tracker = TAXI_VIBRATE_TRACKERS.get(serviceId);
+        if (tracker == null) {
+            tracker = new OfficialLiteSeedlingData.TaxiVibrateTracker();
+            TAXI_VIBRATE_TRACKERS.put(serviceId, tracker);
+        }
+        return tracker;
+    }
+
+    private static void resetTaxiTrackerLocked(String serviceId) {
+        if (!isTaxiService(serviceId)) {
+            return;
+        }
+        OfficialLiteSeedlingData.TaxiVibrateTracker tracker = TAXI_VIBRATE_TRACKERS.get(serviceId);
+        if (tracker != null) {
+            tracker.reset();
+        }
+        PENDING_VIBRATE.remove(serviceId);
+    }
+
+    private static void clearServiceLocked(String serviceId) {
+        List<String> keysToRemove = new ArrayList<String>();
+        for (Map.Entry<String, String> entry : KEY_OWNER.entrySet()) {
+            if (serviceId.equals(entry.getValue())) {
+                keysToRemove.add(entry.getKey());
+            }
+        }
+        TaobaoSeedlingPolicy<Result> policy = POLICIES.get(serviceId);
+        for (String k : keysToRemove) {
+            KEY_OWNER.remove(k);
+            if (policy != null) {
+                policy.remove(k);
+            }
+        }
+        resetTaxiTrackerLocked(serviceId);
+    }
 
     static {
         java.util.Map<String, TaobaoSeedlingPolicy<Result>> map =
@@ -54,8 +102,9 @@ public final class OfficialLiteSeedlingChannel {
                                 return TaobaoSeedlingPolicy.NOT_READY;
                             }
                             channel.setNotificationKey(0, BROADCAST_AMAP_TAXI_KEY.equals(key) ? null : key);
+                            boolean vibrate = Boolean.TRUE.equals(PENDING_VIBRATE.remove(spec.serviceId));
                             boolean accepted = channel.publish(0,
-                                    data.json, fingerprint, "official-lite-" + spec.serviceId, false);
+                                    data.json, fingerprint, "official-lite-" + spec.serviceId, vibrate);
                             return accepted && !channel.hasPendingWrite(0)
                                     ? TaobaoSeedlingPolicy.PUBLISHED
                                     : TaobaoSeedlingPolicy.PENDING;
@@ -63,6 +112,14 @@ public final class OfficialLiteSeedlingChannel {
 
                         @Override
                         public void clear() {
+                            if (isTaxiService(spec.serviceId)) {
+                                PENDING_VIBRATE.remove(spec.serviceId);
+                                OfficialLiteSeedlingData.TaxiVibrateTracker t =
+                                        TAXI_VIBRATE_TRACKERS.get(spec.serviceId);
+                                if (t != null) {
+                                    t.reset();
+                                }
+                            }
                             channel.clear(0);
                         }
                     }));
@@ -158,6 +215,13 @@ public final class OfficialLiteSeedlingChannel {
         }
         String matchedService = OfficialLiteSeedlingData.matchServiceId(pkg, privateFocus, publicFocus);
         if (matchedService == null) {
+            if (OfficialLiteSeedlingData.PKG_DIDI.equals(pkg) && notification != null && notification.extras != null) {
+                String nTitle = AmapFluidBridge.clean(notification.extras.getCharSequence(Notification.EXTRA_TITLE));
+                String nText = AmapFluidBridge.clean(notification.extras.getCharSequence(Notification.EXTRA_TEXT));
+                if (OfficialLiteSeedlingData.isDidiTripEndedNotice(nTitle, nText)) {
+                    clearServiceLocked(OfficialLiteSeedlingData.SID_DIDI);
+                }
+            }
             return releaseOwnerLocked(key, postTime);
         }
         Result data = OfficialLiteSeedlingData.buildFromFocus(
@@ -171,6 +235,7 @@ public final class OfficialLiteSeedlingChannel {
             if (prev != null) {
                 prev.handleLost(key, postTime);
             }
+            resetTaxiTrackerLocked(previousService);
         }
         KEY_OWNER.put(key, matchedService);
         TaobaoSeedlingPolicy<Result> policy = POLICIES.get(matchedService);
@@ -190,6 +255,10 @@ public final class OfficialLiteSeedlingChannel {
             COMPAT_ACTIVE.remove(matchedService);
             COMPAT_SPECS.remove(matchedService);
         }
+        if (isTaxiService(matchedService)
+                && taxiTrackerFor(matchedService).shouldVibrate(data.taxiStage, data.taxiEtaMin)) {
+            PENDING_VIBRATE.put(matchedService, Boolean.TRUE);
+        }
         String fp = data.fingerprint + "|mode=" + (compat ? "compat" : "official");
         return policy.handleFlash(key, postTime,
                 new TaobaoSeedlingPolicy.Frame<Result>(data, fp, data.ended));
@@ -201,7 +270,11 @@ public final class OfficialLiteSeedlingChannel {
             return false;
         }
         TaobaoSeedlingPolicy<Result> policy = POLICIES.get(owner);
-        return policy != null && policy.handleLost(key, postTime);
+        boolean handled = policy != null && policy.handleLost(key, postTime);
+        if (handled) {
+            resetTaxiTrackerLocked(owner);
+        }
+        return handled;
     }
 
     /**
@@ -237,6 +310,10 @@ public final class OfficialLiteSeedlingChannel {
                 COMPAT_ACTIVE.remove(OfficialLiteSeedlingData.SID_AMAP_TAXI);
                 COMPAT_SPECS.remove(OfficialLiteSeedlingData.SID_AMAP_TAXI);
             }
+            if (taxiTrackerFor(OfficialLiteSeedlingData.SID_AMAP_TAXI)
+                    .shouldVibrate(data.taxiStage, data.taxiEtaMin)) {
+                PENDING_VIBRATE.put(OfficialLiteSeedlingData.SID_AMAP_TAXI, Boolean.TRUE);
+            }
             String fp = data.fingerprint + "|mode=" + (compat ? "compat" : "official");
             policy.handleFlash(effectiveKey, System.currentTimeMillis(),
                     new TaobaoSeedlingPolicy.Frame<Result>(data, fp, data.ended));
@@ -262,6 +339,7 @@ public final class OfficialLiteSeedlingChannel {
             if (policy != null) {
                 policy.remove(key);
             }
+            resetTaxiTrackerLocked(OfficialLiteSeedlingData.SID_AMAP_TAXI);
         }
     }
 
@@ -277,6 +355,7 @@ public final class OfficialLiteSeedlingChannel {
                 if (policy != null) {
                     policy.remove(key);
                 }
+                resetTaxiTrackerLocked(owner);
                 return true;
             }
             for (TaobaoSeedlingPolicy<Result> policy : POLICIES.values()) {
@@ -406,7 +485,7 @@ public final class OfficialLiteSeedlingChannel {
                             public void onConvertBundle(Bundle data) {
                                 applyWatchGradient(data, spec);
                             }
-                        }, false);
+                        }, isTaxiService(spec.serviceId));
             }
         }
     }

@@ -361,8 +361,12 @@ final class HyperOsFocusParser {
                                         directText.optString("content"));
                             }
                         }
-                        if (data.islandText.isEmpty() && digit != null) {
-                            data.islandText = firstNonEmpty(digit.optString("digit"), digit.optString("content"));
+                        if (digit != null) {
+                            final String fd = joinNonEmpty("", digit.optString("digit"), digit.optString("content"));
+                            data.islandRightText = firstNonEmpty(data.islandRightText, fd);
+                            if (data.islandText.isEmpty()) {
+                                data.islandText = firstNonEmpty(fd, digit.optString("digit"), digit.optString("content"));
+                            }
                         }
                         if (sameDigit != null) {
                             final String sd = joinNonEmpty("", sameDigit.optString("digit"), sameDigit.optString("content"));

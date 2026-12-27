@@ -78,6 +78,13 @@ final class OfficialLiteSeedlingData {
     private static final Pattern CLOCK = Pattern.compile("(?<!\\d)([01]?\\d|2[0-3])[:：]([0-5]\\d)(?!\\d)");
     private static final Pattern DURATION = Pattern.compile(
             "(\\d+\\s*(?:小时|时)\\s*\\d+\\s*分(?:钟)?|\\d+\\s*分(?:钟)?|\\d{1,2}:\\d{2}(?::\\d{2})?)");
+    private static final Pattern PLATE_PATTERN = Pattern.compile(
+            "([京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领]"
+                    + "[A-Z][·•\\-\\s]?[A-Z0-9*]{5,6})");
+    private static final Pattern ETA_MIN_PATTERN = Pattern.compile(
+            "(?:约|预计|还有|剩余|剩)?\\s*(\\d{1,3})\\s*(?:分钟|分)");
+    private static final Pattern DISTANCE_PATTERN = Pattern.compile(
+            "([0-9]+(?:\\.[0-9]+)?)\\s*(公里|千米|米|km|KM|m)");
     private static final Pattern DAMAI_FULL_DT = Pattern.compile(
             "(20\\d{2})[-/.年](\\d{1,2})[-/.月](\\d{1,2})日?\\s*([01]?\\d|2[0-3])[:：]([0-5]\\d)(?:[:：]([0-5]\\d))?");
     private static final Pattern DAMAI_MONTH_DAY_DT = Pattern.compile(
@@ -408,7 +415,7 @@ final class OfficialLiteSeedlingData {
             ui.put("fluidProgress", p.percent);
             ui.put("progressTabContent", new JSONArray(Arrays.asList("接单", "上车点", "目的地")));
             ui.put("voiceLabel", "");
-            return wrap(DIDI, PKG_DIDI, key, now, ui, p.ended);
+            return wrap(DIDI, PKG_DIDI, key, now, ui, p.ended, p.stage, p.etaMin);
         } catch (Throwable t) {
             return null;
         }
@@ -457,7 +464,7 @@ final class OfficialLiteSeedlingData {
             ui.put("progressTabContent", new JSONArray(Arrays.asList("接单", "上车点", "目的地")));
             ui.put("car_progress", amapCarProgressAsset(p.rawText));
             ui.put("voiceLabel", "");
-            return wrap(AMAP_TAXI, PKG_AMAP, key, now, ui, p.ended);
+            return wrap(AMAP_TAXI, PKG_AMAP, key, now, ui, p.ended, p.stage, p.etaMin);
         } catch (Throwable t) {
             return null;
         }
@@ -515,6 +522,12 @@ final class OfficialLiteSeedlingData {
         }
         String left = ended ? "已还车" : (isBike ? "骑行中" : "助力车");
         String right = !matchedDuration.isEmpty() ? matchedDuration : rideTime;
+        boolean sameAsLeft = right.isEmpty() || right.equals(left)
+                || left.contains(right) || right.contains(left);
+        boolean showFluidLeftIcon = sameAsLeft;
+        if (right.isEmpty()) {
+            right = left;
+        }
         try {
             JSONObject ui = new JSONObject();
             ui.put("title", title);
@@ -526,7 +539,7 @@ final class OfficialLiteSeedlingData {
             ui.put("rideTime", rideTime);
             ui.put("btn_txt", "");
             ui.put("iconPath", "assets/images/icon_location.png");
-            ui.put("showFluidLeftIcon", rideTime.isEmpty());
+            ui.put("showFluidLeftIcon", showFluidLeftIcon);
             ui.put("fluidLeftText", left);
             ui.put("fluidRightText", right);
             ui.put("fluidText", TaobaoSeedlingData.firstNonEmpty(right, left));
@@ -564,6 +577,9 @@ final class OfficialLiteSeedlingData {
         String capsuleLeft = ended ? "已退票" : "观影";
         String capsuleRight = TaobaoSeedlingData.firstNonEmpty(
                 hall, seat, source.islandRightText, movieName);
+        if (capsuleRight.equals(capsuleLeft) || capsuleLeft.contains(capsuleRight)) {
+            capsuleRight = "";
+        }
         try {
             JSONObject ui = new JSONObject();
             ui.put("title", movieName);
@@ -611,6 +627,9 @@ final class OfficialLiteSeedlingData {
                         source.islandRightText, source.islandLeftText,
                         extractClockText(text), desc, ended ? "已结束" : "即将开始")
                 : "";
+        if ("准备开抢".equals(emptyText)) {
+            emptyText = "";
+        }
         try {
             JSONObject ui = new JSONObject();
             ui.put("title", name);
@@ -747,12 +766,23 @@ final class OfficialLiteSeedlingData {
             detail = detail.isEmpty() ? brandName : (detail + " · " + brandName);
         }
         String capsuleLeft = status.isEmpty() ? mainTitle : status;
-        boolean showCapsuleIcon = eta.shortText.isEmpty();
-        String capsuleRight = showCapsuleIcon ? capsuleLeft : eta.shortText;
+        boolean duplicateEta = !eta.shortText.isEmpty()
+                && (eta.shortText.equals(capsuleLeft) || capsuleLeft.contains(eta.shortText));
+        boolean showCapsuleIcon = eta.shortText.isEmpty() || duplicateEta;
+        String capsuleRight = showCapsuleIcon
+                ? (duplicateEta ? eta.shortText : capsuleLeft)
+                : eta.shortText;
         boolean showProgress = !ended && progress >= 0 && progress <= 100;
         int currentProgress = showProgress ? progress : 0;
         return new DeliveryParts(title, mainTitle, detail, capsuleLeft, capsuleRight,
                 showCapsuleIcon, showProgress, currentProgress, ended, delivered, eta);
+    }
+
+    static boolean isDidiTripEndedNotice(String title, String body) {
+        String s = TaobaoSeedlingData.safe(title) + " " + TaobaoSeedlingData.safe(body);
+        return s.contains("本次行程已结束") || s.contains("行程已结束")
+                || s.contains("行程结束") || s.contains("订单已取消")
+                || s.contains("行程已取消");
     }
 
     private static TaxiParts extractTaxiParts(FocusData source, FocusData fallback,
@@ -767,47 +797,96 @@ final class OfficialLiteSeedlingData {
         if (progress < 0 && event != null) {
             progress = TaobaoSeedlingData.clampProgress(event.percent);
         }
+
+        String plate = extractMatch(PLATE_PATTERN, rawText);
+        String cleanPlate = plate.replace(" ", "");
+
+        String dist = extractDistanceText(
+                source != null ? source.islandRightText : "",
+                source != null ? source.content : "",
+                source != null ? source.title : "",
+                source != null ? source.desc1 : "",
+                rawText);
+
+        int etaMin = extractEtaMin(
+                source != null ? source.islandLeftText : "",
+                source != null ? source.subTitle : "",
+                source != null ? source.content : "",
+                source != null ? source.title : "",
+                rawText);
+        String etaMinText = etaMin >= 0 ? (etaMin + "分钟") : "";
+
         boolean cancelled = (source != null && source.cancelled)
                 || (event != null && event.end)
                 || rawText.contains("已取消") || rawText.contains("订单取消")
                 || rawText.contains("行程取消") || rawText.contains("无车应答");
         boolean completed = !cancelled && (rawText.contains("已到达目的地")
-                || rawText.contains("行程已结束") || rawText.contains("行程完成")
-                || rawText.contains("待支付") || rawText.contains("支付车费"));
-        boolean calling = !cancelled && !completed && (rawText.contains("正在呼叫")
-                || rawText.contains("呼叫中") || rawText.contains("派单中")
+                || rawText.contains("本次行程已结束") || rawText.contains("行程已结束")
+                || rawText.contains("行程结束") || rawText.contains("行程完成")
+                || rawText.contains("待支付") || rawText.contains("支付车费")
+                || progress >= 100);
+        boolean calling = !cancelled && !completed && (rawText.contains("正在为您叫车")
+                || rawText.contains("正在呼叫") || rawText.contains("呼叫中")
+                || rawText.contains("叫车中") || rawText.contains("派单中")
                 || rawText.contains("排队中") || rawText.contains("等待接单")
                 || rawText.contains("寻找附近车辆"));
         boolean arrived = !cancelled && !completed && !calling && (rawText.contains("已到达上车点")
-                || rawText.contains("到达上车点") || rawText.contains("等待上车")
-                || rawText.contains("请上车") || rawText.contains("请前往上车点")
-                || rawText.contains("司机已到达"));
+                || rawText.contains("到达上车点") || rawText.contains("已上车点")
+                || rawText.contains("等待上车") || rawText.contains("请上车")
+                || rawText.contains("请前往上车点") || rawText.contains("司机已到达")
+                || rawText.contains("司机到达") || rawText.contains("已到达，请上车")
+                || rawText.contains("免费等待"));
+        boolean hasPickupHint = rawText.contains("距上车点") || rawText.contains("后接驾")
+                || rawText.contains("接驾中");
         boolean inTrip = !cancelled && !completed && !calling && !arrived
                 && (rawText.contains("行程中") || rawText.contains("前往目的地")
                 || rawText.contains("已上车") || rawText.contains("距目的地")
-                || rawText.contains("到达目的地"));
+                || rawText.contains("到达目的地") || rawText.contains("行程已开始")
+                || rawText.contains("即将达到终点")
+                || progress > 50
+                || (((rawText.contains("预计") && rawText.contains("到达"))
+                || rawText.contains("即将到达") || rawText.contains("剩余"))
+                && !hasPickupHint));
 
-        boolean showProgress;
-        int step;
-        int percent;
-        if (cancelled || completed || calling) {
+        final String stage;
+        final boolean ended;
+        final boolean showProgress;
+        final int step;
+        final int percent;
+        if (cancelled || completed) {
+            stage = "ended";
+            ended = true;
+            showProgress = false;
+            step = 1;
+            percent = 0;
+        } else if (calling) {
+            stage = "calling";
+            ended = false;
             showProgress = false;
             step = 1;
             percent = 0;
         } else if (arrived) {
-            showProgress = true;
-            step = 1;
-            percent = 100;
-        } else if (inTrip) {
+            stage = "arrived";
+            ended = false;
             showProgress = true;
             step = 2;
-            percent = progress >= 50 ? (progress - 50) * 2
-                    : (progress >= 0 ? progress : 50);
+            percent = 0;
+        } else if (inTrip) {
+            stage = "in_trip";
+            ended = false;
+            showProgress = true;
+            step = 2;
+            percent = progress >= 100 ? 100
+                    : (progress >= 50 ? Math.min(99, (progress - 50) * 2)
+                    : (progress >= 0 ? Math.min(99, progress) : 50));
         } else {
-            // approaching
+            stage = "approaching";
+            ended = false;
             showProgress = true;
             step = 1;
-            percent = progress >= 0 ? Math.min(99, progress < 50 ? progress * 2 : progress) : 50;
+            percent = progress >= 0
+                    ? Math.min(99, progress < 50 ? progress * 2 : progress)
+                    : 45;
         }
 
         String title = "";
@@ -822,30 +901,52 @@ final class OfficialLiteSeedlingData {
         }
         title = TaobaoSeedlingData.firstNonEmpty(title, cancelled ? "订单已取消" : defaultBrand);
 
-        String detail = source != null ? detailsFor(source, fallback, title) : "";
+        String mainTitle = title;
+        if (source != null && !source.subTitle.isEmpty() && !mainTitle.contains(source.subTitle)) {
+            mainTitle = mainTitle + " " + source.subTitle;
+        }
+
+        String detail = source != null ? detailsFor(source, fallback, mainTitle) : "";
         if (detail.isEmpty() && event != null) {
-            detail = TaobaoSeedlingData.joinDetails(title, event.body);
+            detail = TaobaoSeedlingData.joinDetails(mainTitle, event.body);
         }
         if (detail.isEmpty() && cancelled) detail = "订单已取消";
         if (detail.isEmpty() && completed) detail = "已到达目的地";
 
-        String status = source != null ? islandStatus(source) : "";
-        if (status.isEmpty()) {
-            status = cancelled ? "已取消" : completed ? "已到达" : calling ? "呼叫中"
-                    : arrived ? "已到上车点" : inTrip ? "行程中" : "接驾中";
+        String capsuleLeft;
+        String capsuleRight;
+        if ("arrived".equals(stage)) {
+            capsuleLeft = "已到达";
+            capsuleRight = cleanPlate;
+        } else if ("in_trip".equals(stage)) {
+            capsuleLeft = !dist.isEmpty() ? dist
+                    : (rawText.contains("即将到达") ? "即将到达" : "行程中");
+            capsuleRight = !etaMinText.isEmpty() ? etaMinText : extractClockText(rawText);
+        } else if ("calling".equals(stage)) {
+            capsuleLeft = "叫车中";
+            capsuleRight = "";
+        } else if ("ended".equals(stage)) {
+            capsuleLeft = cancelled ? "已取消" : "行程结束";
+            capsuleRight = "";
+        } else {
+            capsuleLeft = !cleanPlate.isEmpty() ? cleanPlate : "接驾中";
+            capsuleRight = !etaMinText.isEmpty() ? etaMinText : dist;
         }
-        String etaMetric = extractClockText(rawText);
-        if (etaMetric.isEmpty() && !cancelled && !completed && !calling && !arrived) {
-            etaMetric = extractDuration(rawText);
+        if (capsuleRight.equals(capsuleLeft)) {
+            capsuleRight = "";
         }
-        boolean showCapsuleIcon = etaMetric.isEmpty();
-        String capsuleRight = showCapsuleIcon ? status : etaMetric;
-        return new TaxiParts(title, title, detail, status, capsuleRight,
-                showCapsuleIcon, showProgress, step, percent, cancelled, rawText);
+        boolean showCapsuleIcon = capsuleRight.isEmpty();
+        return new TaxiParts(title, mainTitle, detail, capsuleLeft, capsuleRight,
+                showCapsuleIcon, showProgress, step, percent, ended, rawText, stage, etaMin);
     }
 
     private static Result wrap(ServiceSpec spec, String dataSourcePkg, String key, long now,
                                JSONObject ui, boolean ended) {
+        return wrap(spec, dataSourcePkg, key, now, ui, ended, "", -1);
+    }
+
+    private static Result wrap(ServiceSpec spec, String dataSourcePkg, String key, long now,
+                               JSONObject ui, boolean ended, String taxiStage, int taxiEtaMin) {
         try {
             JSONObject options = new JSONObject();
             options.put("pageId", spec.pageId);
@@ -866,7 +967,7 @@ final class OfficialLiteSeedlingData {
             String fingerprint = spec.serviceId + "|" + dataSourcePkg + "|"
                     + TaobaoSeedlingData.safe(key) + "|" + ui.toString();
             return new Result(spec.serviceId, dataSourcePkg, spec.pageId,
-                    root.toString(), fingerprint, ended);
+                    root.toString(), fingerprint, ended, taxiStage, taxiEtaMin);
         } catch (Throwable t) {
             return null;
         }
@@ -930,6 +1031,71 @@ final class OfficialLiteSeedlingData {
                 || text.contains("骑行结束") || text.contains("已结束");
     }
 
+    private static String extractDistanceText(String... texts) {
+        if (texts == null) return "";
+        for (String text : texts) {
+            if (text == null || text.isEmpty()) continue;
+            Matcher m = DISTANCE_PATTERN.matcher(text);
+            if (m.find()) {
+                String unit = m.group(2);
+                if ("千米".equals(unit) || "km".equals(unit) || "KM".equals(unit)) {
+                    unit = "公里";
+                } else if ("m".equals(unit)) {
+                    unit = "米";
+                }
+                return m.group(1) + unit;
+            }
+        }
+        return "";
+    }
+
+    private static int extractEtaMin(String... texts) {
+        if (texts == null) return -1;
+        for (String text : texts) {
+            if (text == null || text.isEmpty()) continue;
+            Matcher m = ETA_MIN_PATTERN.matcher(text);
+            if (m.find()) {
+                try {
+                    return Integer.parseInt(m.group(1));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return -1;
+    }
+
+    static final class TaxiVibrateTracker {
+        private boolean pickup1MinAlerted;
+        private boolean arrivedAlerted;
+        private boolean trip3MinAlerted;
+
+        void reset() {
+            pickup1MinAlerted = false;
+            arrivedAlerted = false;
+            trip3MinAlerted = false;
+        }
+
+        boolean shouldVibrate(String stage, int etaMin) {
+            if (stage == null || stage.isEmpty() || "calling".equals(stage) || "ended".equals(stage)) {
+                reset();
+                return false;
+            }
+            if ("approaching".equals(stage) && etaMin >= 0 && etaMin <= 1 && !pickup1MinAlerted) {
+                pickup1MinAlerted = true;
+                return true;
+            }
+            if ("arrived".equals(stage) && !arrivedAlerted) {
+                arrivedAlerted = true;
+                return true;
+            }
+            if ("in_trip".equals(stage) && etaMin >= 0 && etaMin <= 3 && !trip3MinAlerted) {
+                trip3MinAlerted = true;
+                return true;
+            }
+            return false;
+        }
+    }
+
     private static String extractDuration(String text) {
         return extractMatch(DURATION, text);
     }
@@ -969,15 +1135,20 @@ final class OfficialLiteSeedlingData {
         final String json;
         final String fingerprint;
         final boolean ended;
+        final String taxiStage;
+        final int taxiEtaMin;
 
         Result(String serviceId, String dataSourcePkg, String pageId,
-               String json, String fingerprint, boolean ended) {
+               String json, String fingerprint, boolean ended,
+               String taxiStage, int taxiEtaMin) {
             this.serviceId = serviceId;
             this.dataSourcePkg = dataSourcePkg;
             this.pageId = pageId;
             this.json = json;
             this.fingerprint = fingerprint;
             this.ended = ended;
+            this.taxiStage = taxiStage == null ? "" : taxiStage;
+            this.taxiEtaMin = taxiEtaMin;
         }
     }
 
@@ -1006,14 +1177,15 @@ final class OfficialLiteSeedlingData {
     }
 
     private static final class TaxiParts {
-        final String title, mainTitle, detail, capsuleLeft, capsuleRight, rawText;
+        final String title, mainTitle, detail, capsuleLeft, capsuleRight, rawText, stage;
         final boolean showCapsuleIcon, showProgress, ended;
-        final int step, percent;
+        final int step, percent, etaMin;
 
         TaxiParts(String title, String mainTitle, String detail,
                   String capsuleLeft, String capsuleRight,
                   boolean showCapsuleIcon, boolean showProgress,
-                  int step, int percent, boolean ended, String rawText) {
+                  int step, int percent, boolean ended, String rawText,
+                  String stage, int etaMin) {
             this.title = title;
             this.mainTitle = mainTitle;
             this.detail = detail;
@@ -1025,6 +1197,8 @@ final class OfficialLiteSeedlingData {
             this.percent = percent;
             this.ended = ended;
             this.rawText = rawText;
+            this.stage = stage == null ? "" : stage;
+            this.etaMin = etaMin;
         }
     }
 }

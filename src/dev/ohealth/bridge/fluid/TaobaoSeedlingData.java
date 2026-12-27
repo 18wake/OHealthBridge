@@ -272,8 +272,12 @@ final class TaobaoSeedlingData {
                         ? brandName : (fluidContent + " · " + brandName);
             }
             final String capsuleTitle = status.isEmpty() ? fluidTitle : status;
-            final boolean showCapsuleIcon = eta.isEmpty();
-            final String capsuleContent = showCapsuleIcon ? capsuleTitle : eta;
+            final boolean duplicateEta = !eta.isEmpty()
+                    && (eta.equals(capsuleTitle) || capsuleTitle.contains(eta));
+            final boolean showCapsuleIcon = eta.isEmpty() || duplicateEta;
+            final String capsuleContent = showCapsuleIcon
+                    ? (duplicateEta ? eta : capsuleTitle)
+                    : eta;
             final boolean showProgress = !ended && progress >= 0 && progress <= 100;
             final int currentProgress = showProgress ? progress : 0;
             final int currentStep = currentProgress >= 50 ? 2 : 1;
