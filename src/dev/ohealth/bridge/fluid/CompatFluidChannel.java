@@ -27,6 +27,7 @@ public final class CompatFluidChannel {
     private static final ExpressPickupChannel.SlotTable SLOTS =
             new ExpressPickupChannel.SlotTable(SLOT_COUNT);
     private static final String[] SLOT_FINGERPRINTS = new String[SLOT_COUNT];
+    private static final String[] SLOT_CODES = new String[SLOT_COUNT];
     private static volatile boolean sRegistered;
     private static volatile int sLastSlot = 0;
 
@@ -37,6 +38,20 @@ public final class CompatFluidChannel {
         return CHANNEL.isReady();
     }
 
+    static boolean hasActiveCode(String normalizedCode) {
+        if (normalizedCode == null || normalizedCode.isEmpty()) {
+            return false;
+        }
+        synchronized (CompatFluidChannel.class) {
+            for (int i = 0; i < SLOT_COUNT; i++) {
+                if (SLOTS.keys[i] != null && normalizedCode.equals(SLOT_CODES[i])) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     static int tryPublish(String notificationKey, long postTime, String targetPkg,
                           String title, String body, FluidTemplateSpec spec, int alert) {
         if (notificationKey == null || notificationKey.isEmpty() || spec == null || !isReady()) {
@@ -45,6 +60,10 @@ public final class CompatFluidChannel {
         int slot;
         synchronized (CompatFluidChannel.class) {
             slot = SLOTS.allocate(notificationKey, postTime);
+            if (slot >= 0) {
+                SLOT_CODES[slot] = ("access-code".equals(spec.sceneName) && spec.pickupAssets != null)
+                        ? ExpressPickupChannel.normalizeCode(spec.pickupAssets.code) : null;
+            }
         }
         if (slot < 0) {
             return -1;
@@ -105,6 +124,7 @@ public final class CompatFluidChannel {
             if (slot >= 0) {
                 SLOTS.release(slot);
                 SLOT_FINGERPRINTS[slot] = null;
+                SLOT_CODES[slot] = null;
             }
         }
         if (slot < 0) {
@@ -159,8 +179,27 @@ public final class CompatFluidChannel {
                         public void onConvertBundle(Bundle data) {
                             applyWatchBundle(data);
                         }
+
+                        @Override
+                        public boolean matchesBundle(Object bean, Bundle data) {
+                            return isCompatBundle(bean, data);
+                        }
                     }, true);
         }
+    }
+
+    private static boolean isCompatBundle(Object bean, Bundle b) {
+        if (b == null) return false;
+        if (SERVICE_ID.equals(b.getString("KEY_SERVICE_ID", ""))) return true;
+        String pkg = b.getString("KEY_DATA_SOURCE_PKG", "");
+        if ((pkg == null || pkg.isEmpty()) && bean != null) {
+            try {
+                final Object pkgObj = bean.getClass().getMethod("getPackageName").invoke(bean);
+                if (pkgObj != null) pkg = String.valueOf(pkgObj);
+            } catch (Throwable ignored) {
+            }
+        }
+        return DATA_SOURCE_PKG.equals(pkg);
     }
 
     private static void applyWatchBundle(Bundle data) {

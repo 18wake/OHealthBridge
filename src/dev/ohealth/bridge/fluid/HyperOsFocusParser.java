@@ -84,6 +84,8 @@ final class HyperOsFocusParser {
         String islandLeftText = "";
         /** 超级岛大岛右侧文案（如淘宝闪购「17:01送达」「待接单」「已送达」）。 */
         String islandRightText = "";
+        /** 超级岛图标资源键（如 {@code "queue"}）。 */
+        String islandPicKey = "";
         /** 场景/业务标识（如 "foodDelivery" / "food_delivery"）。 */
         String scene = "";
         String business = "";
@@ -110,9 +112,39 @@ final class HyperOsFocusParser {
 
         int contentFingerprint() {
             return Objects.hash(title, subTitle, content, subContent, desc1, highlightTitle,
-                    highlightContent, islandText, islandLeftText, islandRightText, scene, business,
+                    highlightContent, islandText, islandLeftText, islandRightText, islandPicKey, scene, business,
                     progress, progressPoints, progressColor, islandTimeoutSec, brandName, rvTexts, rvViews,
                     Arrays.hashCode(mainIconPng), Arrays.hashCode(progressIconPng), Arrays.hashCode(productRawPng));
+        }
+
+        boolean isQueueIsland() {
+            return "queue".equalsIgnoreCase(islandPicKey);
+        }
+
+        boolean isMemoryBusiness() {
+            return "memory".equalsIgnoreCase(business);
+        }
+
+        boolean isMemoryLockerIsland() {
+            return "locker".equalsIgnoreCase(islandPicKey);
+        }
+
+        boolean isMemoryMealIsland() {
+            return "drink".equalsIgnoreCase(islandPicKey)
+                    || "food".equalsIgnoreCase(islandPicKey);
+        }
+
+        boolean isMemoryDeliveryIsland() {
+            return "pickup_code".equalsIgnoreCase(islandPicKey);
+        }
+
+        boolean isMemoryCalendarIsland() {
+            return "calendar".equalsIgnoreCase(islandPicKey);
+        }
+
+        boolean isMemoryCodeIsland() {
+            return isQueueIsland() || isMemoryLockerIsland()
+                    || isMemoryMealIsland() || isMemoryDeliveryIsland();
         }
 
         boolean hasText() {
@@ -133,6 +165,12 @@ final class HyperOsFocusParser {
             return "carHailing".equalsIgnoreCase(scene)
                     || "taxi".equalsIgnoreCase(business)
                     || "ride_hailing".equalsIgnoreCase(business);
+        }
+
+        boolean isVerificationCode() {
+            return "verifyCode".equalsIgnoreCase(scene)
+                    || "verificationCode".equalsIgnoreCase(business)
+                    || "verify_code".equalsIgnoreCase(business);
         }
     }
 
@@ -217,6 +255,12 @@ final class HyperOsFocusParser {
                     data.title = firstNonEmpty(data.title, coverInfo.optString("title"));
                     data.content = firstNonEmpty(data.content, coverInfo.optString("content"));
                 }
+                final JSONObject iconTextInfo = src.optJSONObject("iconTextInfo");
+                if (iconTextInfo != null) {
+                    data.title = firstNonEmpty(data.title, iconTextInfo.optString("title"));
+                    data.content = firstNonEmpty(data.content, iconTextInfo.optString("content"));
+                    data.subContent = firstNonEmpty(data.subContent, iconTextInfo.optString("subContent"));
+                }
                 final JSONObject hintInfo = src.optJSONObject("hintInfo");
                 if (hintInfo != null) {
                     data.subContent = firstNonEmpty(data.subContent,
@@ -284,8 +328,7 @@ final class HyperOsFocusParser {
                 // 5) param_island（HyperOS 2/3 超级岛）与 ticker / aodTitle
                 String islandPicKey = "";
                 JSONObject island = src.optJSONObject("param_island");
-                if (island == null && v2 != null && data.isFoodDelivery()
-                        && TaobaoSeedlingData.PACKAGE_NAME.equals(packageName)) {
+                if (island == null && v2 != null) {
                     island = root.optJSONObject("param_island");
                 }
                 if (island != null) {
@@ -360,12 +403,17 @@ final class HyperOsFocusParser {
                                             inner.optString("picDark"));
                                 }
                             }
+                            if (islandPicKey.isEmpty()) {
+                                islandPicKey = firstNonEmpty(small.optString("pic"),
+                                        small.optString("picDark"), small.optString("picLight"));
+                            }
                         }
                     }
                 }
                 if (data.islandRightText.isEmpty()) {
                     data.islandRightText = firstNonEmpty(src.optString("aodTitle"), root.optString("aodTitle"));
                 }
+                data.islandPicKey = islandPicKey;
                 if (data.islandText.isEmpty()) {
                     data.islandText = firstNonEmpty(
                             src.optString("aodTitle"), root.optString("aodTitle"),
@@ -384,11 +432,11 @@ final class HyperOsFocusParser {
                 data.islandLeftText = stripHtml(data.islandLeftText);
                 data.islandRightText = stripHtml(data.islandRightText);
 
-                // 6) 主图标 key：导航类应用优先取手机超级岛左侧的实时转向箭头（islandPicKey），
+                // 6) 主图标 key：导航类应用及短信验证码优先取手机超级岛左侧图标（islandPicKey），
                 //    其次再取 picInfo / highlightInfo.picFunction / tickerPic。
                 final boolean isMapPkg = "com.baidu.BaiduMap".equals(packageName)
                         || "com.autonavi.minimap".equals(packageName);
-                if (isMapPkg && !islandPicKey.isEmpty()) {
+                if ((isMapPkg || data.isVerificationCode()) && !islandPicKey.isEmpty()) {
                     mainPicKey = islandPicKey;
                 }
                 if (mainPicKey.isEmpty()) {
@@ -407,6 +455,12 @@ final class HyperOsFocusParser {
                 if (mainPicKey.isEmpty() && coverInfo != null) {
                     mainPicKey = firstNonEmpty(coverInfo.optString("picCover"));
                 }
+                if (mainPicKey.isEmpty() && iconTextInfo != null) {
+                    final JSONObject animIconInfo = iconTextInfo.optJSONObject("animIconInfo");
+                    if (animIconInfo != null) {
+                        mainPicKey = firstNonEmpty(animIconInfo.optString("src"));
+                    }
+                }
                 if (mainPicKey.isEmpty()) {
                     mainPicKey = firstNonEmpty(islandPicKey, src.optString("tickerPic"),
                             src.optString("pic"), root.optString("pic"));
@@ -421,12 +475,35 @@ final class HyperOsFocusParser {
                                 stripHtml(baseInfo.optString("subContent")), data);
                     }
                     data.brandName = firstNonEmpty(PickupCardHelper.merchantFromState(shop),
-                            PickupCardHelper.extractBrandNameFromPics(pics, ""));
+                            PickupCardHelper.extractBrandNameFromPics(pics, data.islandPicKey, mainPicKey, ""));
                 } else {
-                    data.brandName = PickupCardHelper.extractBrandNameFromPics(pics, rawJson);
+                    data.brandName = PickupCardHelper.extractBrandNameFromPics(
+                            pics, data.islandPicKey, mainPicKey, rawJson);
                 }
             } else if (pics != null) {
-                data.brandName = PickupCardHelper.extractBrandNameFromPics(pics, "");
+                data.brandName = PickupCardHelper.extractBrandNameFromPics(
+                        pics, data.islandPicKey, mainPicKey, "");
+            }
+            if (data.islandPicKey.isEmpty() && pics != null) {
+                for (String sceneKey : new String[]{"queue", "locker", "drink", "food", "pickup_code", "calendar"}) {
+                    if (pics.containsKey(sceneKey)) {
+                        data.islandPicKey = sceneKey;
+                        break;
+                    }
+                }
+            }
+            if (data.isVerificationCode() && extras != null) {
+                final String vc = firstNonEmpty(
+                        extras.getString("verify_code"),
+                        extras.getString("vc_copy_text"));
+                if (!vc.isEmpty()) {
+                    data.highlightTitle = firstNonEmpty(data.highlightTitle, vc);
+                }
+                if (data.content.isEmpty()) {
+                    data.content = firstNonEmpty(
+                            data.desc1,
+                            AmapFluidBridge.clean(extras.getCharSequence(Notification.EXTRA_TITLE)));
+                }
             }
 
             // 7) 标准 Notification.EXTRA_PROGRESS 兜底
@@ -449,7 +526,10 @@ final class HyperOsFocusParser {
                     }
                 }
                 data.mainIconPng = extractPicPng(pics, mainPicKey, ctx, packageName);
-                if (data.mainIconPng == null) {
+                if (data.isVerificationCode()) {
+                    dev.ohealth.bridge.Xp.log(TAG, "[FOCUS] verifyCode icon key=" + mainPicKey
+                            + " bytes=" + (data.mainIconPng == null ? 0 : data.mainIconPng.length));
+                } else if (data.mainIconPng == null) {
                     data.mainIconPng = findFallbackFocusPic(pics, progressPicKey, ctx, packageName);
                 }
                 data.progressIconPng = extractPicPng(pics, progressPicKey, ctx, packageName);
@@ -499,36 +579,123 @@ final class HyperOsFocusParser {
             if (obj == null) {
                 return null;
             }
-            Bitmap bmp = null;
             if (obj instanceof Bitmap) {
-                bmp = (Bitmap) obj;
-            } else if (obj instanceof Icon && ctx != null) {
-                Drawable d = null;
-                try {
-                    d = ((Icon) obj).loadDrawable(ctx);
-                } catch (Throwable ignored) {
-                    // 部分资源型 Icon 需要源应用 Context
+                final Bitmap bmp = (Bitmap) obj;
+                if (bmp.isRecycled()) {
+                    return null;
                 }
-                if (d == null && srcPkg != null && !srcPkg.isEmpty()) {
+                return FluidNotificationContent.bitmapToPng(bmp);
+            }
+            if (obj instanceof Icon && ctx != null) {
+                final Icon icon = (Icon) obj;
+                String resPkg = srcPkg;
+                int resId = 0;
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
                     try {
-                        final Context pkgCtx = ctx.createPackageContext(
-                                srcPkg, Context.CONTEXT_IGNORE_SECURITY);
-                        d = ((Icon) obj).loadDrawable(pkgCtx);
+                        if (icon.getType() == Icon.TYPE_RESOURCE) {
+                            resId = icon.getResId();
+                            final String iconPkg = icon.getResPackage();
+                            if (iconPkg != null && !iconPkg.isEmpty()) {
+                                resPkg = iconPkg;
+                            }
+                        }
                     } catch (Throwable ignored) {
-                        // 忽略
                     }
                 }
-                if (d != null) {
-                    bmp = drawableToBitmap(d);
+                byte[] fallbackPng = null;
+                if (resPkg != null && !resPkg.isEmpty() && !resPkg.equals(ctx.getPackageName())) {
+                    try {
+                        final Context pkgCtx = ctx.createPackageContext(
+                                resPkg, Context.CONTEXT_IGNORE_SECURITY);
+                        final Drawable d = icon.loadDrawable(pkgCtx);
+                        final byte[] candidate = renderDrawableToPng(d, true);
+                        if (candidate != null) {
+                            return candidate;
+                        }
+                        if (fallbackPng == null) {
+                            fallbackPng = renderDrawableToPng(d, false);
+                        }
+                    } catch (Throwable ignored) {
+                    }
                 }
+                try {
+                    final Drawable d = icon.loadDrawable(ctx);
+                    final byte[] candidate = renderDrawableToPng(d, true);
+                    if (candidate != null) {
+                        return candidate;
+                    }
+                    if (fallbackPng == null) {
+                        fallbackPng = renderDrawableToPng(d, false);
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (resId != 0 && resPkg != null && !resPkg.isEmpty()) {
+                    try {
+                        final Drawable d = ctx.getPackageManager()
+                                .getResourcesForApplication(resPkg).getDrawable(resId, null);
+                        final byte[] candidate = renderDrawableToPng(d, true);
+                        if (candidate != null) {
+                            return candidate;
+                        }
+                        if (fallbackPng == null) {
+                            fallbackPng = renderDrawableToPng(d, false);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return fallbackPng;
             }
-            if (bmp == null || bmp.isRecycled()) {
-                return null;
-            }
-            return FluidNotificationContent.bitmapToPng(bmp);
+            return null;
         } catch (Throwable t) {
             Log.d(TAG, "[FOCUS] pic extract failed key=" + key + ": " + t.getClass().getSimpleName());
             return null;
+        }
+    }
+
+    private static byte[] renderDrawableToPng(Drawable d) {
+        return renderDrawableToPng(d, true);
+    }
+
+    private static byte[] renderDrawableToPng(Drawable d, boolean requireVisible) {
+        if (d == null) {
+            return null;
+        }
+        final boolean isBitmap = d instanceof BitmapDrawable;
+        final Bitmap bmp = drawableToBitmap(d);
+        if (bmp == null || bmp.isRecycled()) {
+            return null;
+        }
+        try {
+            if (requireVisible && !isBitmapVisible(bmp)) {
+                return null;
+            }
+            return FluidNotificationContent.bitmapToPng(bmp);
+        } finally {
+            if (!isBitmap && !bmp.isRecycled()) {
+                bmp.recycle();
+            }
+        }
+    }
+
+    private static boolean isBitmapVisible(Bitmap bmp) {
+        final int w = bmp.getWidth();
+        final int h = bmp.getHeight();
+        if (w <= 0 || h <= 0) {
+            return false;
+        }
+        try {
+            for (int iy = 0; iy < 5; iy++) {
+                final int y = Math.min(h - 1, (h * (iy * 2 + 1)) / 10);
+                for (int ix = 0; ix < 5; ix++) {
+                    final int x = Math.min(w - 1, (w * (ix * 2 + 1)) / 10);
+                    if (((bmp.getPixel(x, y) >>> 24) & 0xFF) > 8) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return true;
         }
     }
 
@@ -541,7 +708,9 @@ final class HyperOsFocusParser {
                 continue;
             }
             final String low = k.toLowerCase();
-            if (low.contains("bg") || low.contains("app_icon") || low.contains("logo") || low.contains("mark")) {
+            if (low.contains("bg") || low.contains("app_icon") || low.contains("logo") || low.contains("mark")
+                    || low.contains("copy") || low.contains("satellite") || low.contains("action")
+                    || low.contains("close") || low.contains("dismiss")) {
                 continue;
             }
             if (low.contains("turn") || low.contains("arrow") || low.contains("nav")
@@ -562,8 +731,24 @@ final class HyperOsFocusParser {
         if (d instanceof BitmapDrawable) {
             return ((BitmapDrawable) d).getBitmap();
         }
-        final int w = Math.max(1, d.getIntrinsicWidth());
-        final int h = Math.max(1, d.getIntrinsicHeight());
+        final int target = 96;
+        final int iw = d.getIntrinsicWidth();
+        final int ih = d.getIntrinsicHeight();
+        final int w;
+        final int h;
+        if (iw <= 0 || ih <= 0) {
+            w = target;
+            h = target;
+        } else {
+            final int maxSide = Math.max(iw, ih);
+            if (maxSide < target) {
+                w = Math.max(1, Math.round((float) iw * target / maxSide));
+                h = Math.max(1, Math.round((float) ih * target / maxSide));
+            } else {
+                w = iw;
+                h = ih;
+            }
+        }
         final Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         final Canvas c = new Canvas(bmp);
         d.setBounds(0, 0, w, h);

@@ -188,10 +188,13 @@ final class FluidNotificationContent {
         if (view instanceof TextView) {
             String text = AmapFluidBridge.clean(((TextView) view).getText());
             if (!text.isEmpty()) {
+                String idName = entryName(pkgCtx, view.getId());
+                if (isIgnoredActionTextView(idName, text)) {
+                    return;
+                }
                 if (!data.rvTexts.contains(text)) {
                     data.rvTexts.add(text);
                 }
-                String idName = entryName(pkgCtx, view.getId());
                 if (!"no_id".equals(idName) && !idName.startsWith("0x")
                         && !data.rvViews.containsKey(idName)) {
                     data.rvViews.put(idName, text);
@@ -260,6 +263,9 @@ final class FluidNotificationContent {
                     String text = AmapFluidBridge.clean((CharSequence) valueObj);
                     if (!text.isEmpty()) {
                         if (("setText".equals(methodName) || "setContentDescription".equals(methodName))) {
+                            if (isIgnoredActionTextView(idName, text)) {
+                                continue;
+                            }
                             if (data.rvTexts.size() < MAX_TEXTS && !data.rvTexts.contains(text)) {
                                 data.rvTexts.add(text);
                                 added = true;
@@ -275,6 +281,25 @@ final class FluidNotificationContent {
         } catch (Throwable ignored) {
         }
         return added;
+    }
+
+    private static boolean isIgnoredActionTextView(String idName, String text) {
+        if ("memory_scene_focus_action".equals(idName)
+                || "memory_scene_rear_action".equals(idName)) {
+            return true;
+        }
+        if (idName == null || text == null) {
+            return false;
+        }
+        String lowerId = idName.toLowerCase(java.util.Locale.US);
+        if (!lowerId.contains("action") && !lowerId.contains("btn") && !lowerId.contains("button")) {
+            return false;
+        }
+        String t = text.trim();
+        return "已取餐".equals(t) || "已取件".equals(t) || "已完成".equals(t)
+                || "添加日程".equals(t) || "查看".equals(t) || "点击查看".equals(t)
+                || "立即查看".equals(t) || "去查看".equals(t) || "查看详情".equals(t)
+                || "知道了".equals(t) || "关闭".equals(t);
     }
 
     private static Object readField(Object target, String name) {

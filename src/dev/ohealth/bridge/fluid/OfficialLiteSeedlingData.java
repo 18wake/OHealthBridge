@@ -87,7 +87,7 @@ final class OfficialLiteSeedlingData {
     private static final Pattern SEAT_PATTERN = Pattern.compile(
             "(\\d+排\\d+座(?:\\s*[、,]?\\s*\\d+排\\d+座)*|\\d+排\\s*\\d+号|\\d+层\\d+排)");
     private static final Pattern HALL_PATTERN = Pattern.compile(
-            "([0-9A-Za-z一二三四五六七八九十]+号?厅|IMAX厅|巨幕厅|杜比厅|VIP厅)");
+            "([0-9A-Za-z一二三四五六七八九十]+号?厅|IMAX厅|巨幕厅|杜比厅|VIP厅|激光厅|Laser厅|CINITY厅|4DX厅)");
 
     private static final String[][] AMAP_CAR_COLORS = new String[][]{
             {"taxi", "出租车"},
@@ -466,6 +466,18 @@ final class OfficialLiteSeedlingData {
     static String amapCarProgressAsset(String text) {
         String s = TaobaoSeedlingData.safe(text);
         for (String[] pair : AMAP_CAR_COLORS) {
+            if ("taxi".equals(pair[0])) {
+                if (s.contains(pair[1])) {
+                    return "assets/images/car_progress_taxi.png";
+                }
+                continue;
+            }
+            if (s.contains(pair[1] + "色") || s.contains(pair[1] + "·")
+                    || s.contains(pair[1] + "车")) {
+                return "assets/images/car_progress_" + pair[0] + ".png";
+            }
+        }
+        for (String[] pair : AMAP_CAR_COLORS) {
             if (s.contains(pair[1])) {
                 return "assets/images/car_progress_" + pair[0] + ".png";
             }
@@ -822,9 +834,12 @@ final class OfficialLiteSeedlingData {
             status = cancelled ? "已取消" : completed ? "已到达" : calling ? "呼叫中"
                     : arrived ? "已到上车点" : inTrip ? "行程中" : "接驾中";
         }
-        String clock = extractClockText(rawText);
-        boolean showCapsuleIcon = clock.isEmpty();
-        String capsuleRight = showCapsuleIcon ? status : clock;
+        String etaMetric = extractClockText(rawText);
+        if (etaMetric.isEmpty() && !cancelled && !completed && !calling && !arrived) {
+            etaMetric = extractDuration(rawText);
+        }
+        boolean showCapsuleIcon = etaMetric.isEmpty();
+        String capsuleRight = showCapsuleIcon ? status : etaMetric;
         return new TaxiParts(title, title, detail, status, capsuleRight,
                 showCapsuleIcon, showProgress, step, percent, cancelled, rawText);
     }
@@ -900,10 +915,13 @@ final class OfficialLiteSeedlingData {
     }
 
     private static boolean isPickupCodeOnly(String text) {
-        boolean hasPickup = text.contains("取件码") || text.contains("快递柜")
-                || text.contains("驿站") || (text.contains("取餐码") && !text.contains("骑手")
-                && !text.contains("配送中") && !text.contains("送达"));
-        return hasPickup;
+        return text.contains("取件码") || text.contains("快递柜") || text.contains("驿站")
+                || ((text.contains("取餐码") || text.contains("取单码")
+                || text.contains("排队号") || text.contains("排队码")
+                || text.contains("寄存柜"))
+                && !text.contains("骑手")
+                && !text.contains("配送中")
+                && !text.contains("送达"));
     }
 
     private static boolean isBikeEnded(FocusData source, FocusData fallback, String text) {
