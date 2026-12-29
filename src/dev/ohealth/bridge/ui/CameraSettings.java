@@ -123,6 +123,30 @@ public final class CameraSettings {
         return value == null || value;
     }
 
+    /**
+     * 读取远端 SharedPreferences 中按应用切换兼容卡的 CSV 字符串。
+     * 仅在远端不可用或键尚未写入时返回 {@code null}，由调用方回退到 {@code Config.get()}。
+     */
+    public static String readFluidCompatApps(Context context) {
+        XposedModule module = sModule;
+        if (module == null) {
+            return null;
+        }
+        try {
+            long caps = module.getFrameworkProperties();
+            if ((caps & XposedInterface.PROP_CAP_REMOTE) == 0) {
+                return null;
+            }
+            SharedPreferences prefs = module.getRemotePreferences(REMOTE_GROUP);
+            if (prefs == null || !prefs.contains("fluid_compat_apps")) {
+                return null;
+            }
+            return prefs.getString("fluid_compat_apps", "");
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     /** 读取失败或字段缺失时返回 null，调用方可据此决定回退策略。 */
     public static Boolean read(Context context, String key) {
         RemoteProbe probe = probeRemote(key);

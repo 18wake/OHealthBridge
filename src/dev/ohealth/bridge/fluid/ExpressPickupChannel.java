@@ -17,15 +17,14 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import dev.ohealth.bridge.Xp;
 import dev.ohealth.bridge.fluid.ExpressPickupData.Result;
 import dev.ohealth.bridge.fluid.HyperOsFocusParser.FocusData;
 import dev.ohealth.bridge.miums.ExpressPickupStandardTree;
-import dev.ohealth.bridge.miums.NativeSeedlingClient;
 import dev.ohealth.bridge.miums.NavigationTransport;
-import dev.ohealth.bridge.miums.SeedlingOutputModifier;
+import dev.ohealth.bridge.miums.UmsChannel;
+import dev.ohealth.bridge.miums.UmsRenderHook;
 import io.github.libxposed.api.XposedInterface;
 
 /**
@@ -48,16 +47,19 @@ public final class ExpressPickupChannel {
     private static final int MAX_PRODUCT_PNG_BYTES = 48000;
 
     private static volatile boolean sRegistered;
-    private static volatile boolean sConverterHooked;
     private static long eventEpoch;
 
+    private static final UmsChannel CHANNEL = UmsChannel.of(ExpressPickupData.SERVICE_ID);
     private static final SlotTable SLOTS = new SlotTable(SLOT_COUNT);
     private static final byte[][] SLOT_ICONS = new byte[SLOT_COUNT][];
     private static final byte[][] SLOT_PRODUCT_RAW = new byte[SLOT_COUNT][];
     private static final byte[][] SLOT_PRODUCT_WEBP = new byte[SLOT_COUNT][];
     private static final byte[][] SLOT_PRODUCT_PNG = new byte[SLOT_COUNT][];
     private static final String[] SLOT_CODES = new String[SLOT_COUNT];
-    private static final AtomicInteger PENDING_VIBRATE_COUNT = new AtomicInteger(0);
+    private static final int[] SLOT_QUALITY = new int[SLOT_COUNT];
+    @SuppressWarnings("unchecked")
+    private static final Set<String>[] SLOT_ALIAS_KEYS = new Set[SLOT_COUNT];
+    private static final boolean[] SLOT_PENDING_VIBRATE = new boolean[SLOT_COUNT];
     @SuppressWarnings("unchecked")
     private static final TaobaoSeedlingPolicy<Result>[] POLICIES =
             new TaobaoSeedlingPolicy[SLOT_COUNT];
@@ -65,28 +67,25 @@ public final class ExpressPickupChannel {
     static {
         for (int i = 0; i < SLOT_COUNT; i++) {
             final int slot = i;
+            SLOT_ALIAS_KEYS[i] = new HashSet<String>();
             POLICIES[i] = new TaobaoSeedlingPolicy<Result>(new TaobaoSeedlingPolicy.Publisher<Result>() {
                 @Override public int publish(String key, Result data, String fingerprint) {
-                    if (!NativeSeedlingClient.isReady()) {
+                    if (!CHANNEL.isReady(slot)) {
                         return TaobaoSeedlingPolicy.NOT_READY;
                     }
-                    NativeSeedlingClient client = clientForSlot(slot);
-                    if (client == null) {
-                        return TaobaoSeedlingPolicy.NOT_READY;
-                    }
-                    client.setNotificationKey(key);
-                    boolean accepted = client.publish(
-                            data.json, fingerprint, "express pickup slot=" + slot);
-                    return accepted && !client.hasPendingWrite()
+                    CHANNEL.setNotificationKey(slot, key);
+                    boolean vibrate = SLOT_PENDING_VIBRATE[slot];
+                    SLOT_PENDING_VIBRATE[slot] = false;
+                    boolean accepted = CHANNEL.publish(slot,
+                            data.json, fingerprint, "express pickup slot=" + slot, vibrate);
+                    return accepted && !CHANNEL.hasPendingWrite(slot)
                             ? TaobaoSeedlingPolicy.PUBLISHED
                             : TaobaoSeedlingPolicy.PENDING;
                 }
 
                 @Override public void clear() {
-                    NativeSeedlingClient client = clientForSlot(slot);
-                    if (client != null) {
-                        client.clear();
-                    }
+                    SLOT_PENDING_VIBRATE[slot] = false;
+                    CHANNEL.clear(slot);
                 }
             });
         }
@@ -287,6 +286,37 @@ public final class ExpressPickupChannel {
         if (data == null) {
             return releaseOwnedSlotLocked(key, postTime, bumpEpoch);
         }
+        String normCode = normalizeCode(data.pickupCode);
+        int quality = computeQuality(focus, icon, rawProduct, data.station);
+        if (existingSlot < 0 && !data.ended && !normCode.isEmpty()) {
+            int sameCodeSlot = findSlotByCodeLocked(normCode);
+            if (sameCodeSlot >= 0) {
+                SLOT_ALIAS_KEYS[sameCodeSlot].add(key);
+                if (quality < SLOT_QUALITY[sameCodeSlot]) {
+                    return true;
+                }
+                String prevKey = SLOTS.keys[sameCodeSlot];
+                if (prevKey != null && !prevKey.isEmpty()) {
+                    SLOT_ALIAS_KEYS[sameCodeSlot].add(prevKey);
+                }
+                long effectivePostTime = Math.max(postTime, SLOTS.postTimes[sameCodeSlot] + 1L);
+                SLOTS.keys[sameCodeSlot] = key;
+                SLOTS.postTimes[sameCodeSlot] = effectivePostTime;
+                if (icon != null && icon.length > 0) {
+                    SLOT_ICONS[sameCodeSlot] = icon;
+                }
+                if (rawProduct != null && productChanged) {
+                    SLOT_PRODUCT_RAW[sameCodeSlot] = rawProduct;
+                    SLOT_PRODUCT_WEBP[sameCodeSlot] = productWebp;
+                    SLOT_PRODUCT_PNG[sameCodeSlot] = productStaticPng;
+                }
+                SLOT_CODES[sameCodeSlot] = data.pickupCode;
+                SLOT_QUALITY[sameCodeSlot] = quality;
+                if (bumpEpoch) bumpEventEpochLocked();
+                return POLICIES[sameCodeSlot].handleFlash(key, effectivePostTime,
+                        new TaobaoSeedlingPolicy.Frame<Result>(data, data.fingerprint, data.ended));
+            }
+        }
         int slot = SLOTS.allocate(key, postTime);
         if (slot < 0) {
             return false;
@@ -298,7 +328,10 @@ public final class ExpressPickupChannel {
             SLOT_PRODUCT_WEBP[slot] = null;
             SLOT_PRODUCT_PNG[slot] = null;
             SLOT_CODES[slot] = null;
+            SLOT_QUALITY[slot] = 0;
+            SLOT_ALIAS_KEYS[slot].clear();
         }
+        SLOT_ALIAS_KEYS[slot].add(key);
         if (icon != null && icon.length > 0) {
             SLOT_ICONS[slot] = icon;
         }
@@ -311,8 +344,9 @@ public final class ExpressPickupChannel {
                 && (existingSlot != slot || SLOT_CODES[slot] == null
                 || !SLOT_CODES[slot].equals(data.pickupCode));
         SLOT_CODES[slot] = data.pickupCode;
-        if (newLiveCard) {
-            PENDING_VIBRATE_COUNT.incrementAndGet();
+        SLOT_QUALITY[slot] = quality;
+        if (newLiveCard && !CompatFluidChannel.hasActiveCode(normCode)) {
+            SLOT_PENDING_VIBRATE[slot] = true;
         }
         if (newLiveCard || productChanged) {
             Xp.log(TAG, "slot=" + slot + " icon=" + byteLen(icon)
@@ -327,17 +361,96 @@ public final class ExpressPickupChannel {
     private static boolean releaseOwnedSlotLocked(String key, long postTime, boolean bumpEpoch) {
         int slot = SLOTS.find(key);
         if (slot < 0) {
+            for (int i = 0; i < SLOT_COUNT; i++) {
+                SLOT_ALIAS_KEYS[i].remove(key);
+            }
             return false;
         }
         boolean lost = POLICIES[slot].handleLost(key, postTime);
         SLOTS.release(slot);
+        clearSlotStateLocked(slot);
+        if (bumpEpoch && lost) bumpEventEpochLocked();
+        return lost;
+    }
+
+    private static void clearSlotStateLocked(int slot) {
         SLOT_ICONS[slot] = null;
         SLOT_PRODUCT_RAW[slot] = null;
         SLOT_PRODUCT_WEBP[slot] = null;
         SLOT_PRODUCT_PNG[slot] = null;
         SLOT_CODES[slot] = null;
-        if (bumpEpoch && lost) bumpEventEpochLocked();
-        return lost;
+        SLOT_QUALITY[slot] = 0;
+        SLOT_ALIAS_KEYS[slot].clear();
+    }
+
+    private static int findSlotByCodeLocked(String normCode) {
+        if (normCode == null || normCode.isEmpty()) {
+            return -1;
+        }
+        for (int i = 0; i < SLOT_COUNT; i++) {
+            if (SLOTS.keys[i] != null && normCode.equals(normalizeCode(SLOT_CODES[i]))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    static String normalizeCode(String code) {
+        if (code == null) {
+            return "";
+        }
+        String trimmed = code.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        return trimmed.replaceAll("\\s+", "").toUpperCase(java.util.Locale.US);
+    }
+
+    static int computeQuality(FocusData focus, byte[] icon, byte[] rawProduct, String station) {
+        int score = 0;
+        if (focus != null) {
+            if (focus.isMemoryBusiness()) {
+                score += 4;
+            }
+            score += 2;
+        }
+        if (icon != null && icon.length > 0) {
+            score += 2;
+        }
+        if (rawProduct != null && rawProduct.length > 0) {
+            score += 1;
+        }
+        if (station != null && !station.isEmpty()) {
+            score += 1;
+        }
+        return score;
+    }
+
+    static boolean hasActiveCode(String normalizedCode) {
+        if (normalizedCode == null || normalizedCode.isEmpty()) {
+            return false;
+        }
+        synchronized (ExpressPickupChannel.class) {
+            return findSlotByCodeLocked(normalizedCode) >= 0;
+        }
+    }
+
+    static String activeCodeForKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return "";
+        }
+        synchronized (ExpressPickupChannel.class) {
+            int slot = SLOTS.find(key);
+            if (slot >= 0) {
+                return normalizeCode(SLOT_CODES[slot]);
+            }
+            for (int i = 0; i < SLOT_COUNT; i++) {
+                if (SLOTS.keys[i] != null && SLOT_ALIAS_KEYS[i].contains(key)) {
+                    return normalizeCode(SLOT_CODES[i]);
+                }
+            }
+        }
+        return "";
     }
 
     static final class ReplayResult {
@@ -382,16 +495,18 @@ public final class ExpressPickupChannel {
         synchronized (ExpressPickupChannel.class) {
             int slot = SLOTS.find(key);
             if (slot < 0) {
-                return false;
+                boolean removedAlias = false;
+                for (int i = 0; i < SLOT_COUNT; i++) {
+                    if (SLOT_ALIAS_KEYS[i].remove(key)) {
+                        removedAlias = true;
+                    }
+                }
+                return removedAlias;
             }
             bumpEventEpochLocked();
             POLICIES[slot].remove(key);
             SLOTS.release(slot);
-            SLOT_ICONS[slot] = null;
-            SLOT_PRODUCT_RAW[slot] = null;
-            SLOT_PRODUCT_WEBP[slot] = null;
-            SLOT_PRODUCT_PNG[slot] = null;
-            SLOT_CODES[slot] = null;
+            clearSlotStateLocked(slot);
             return true;
         }
     }
@@ -432,11 +547,7 @@ public final class ExpressPickupChannel {
                 POLICIES[i].reconcileReplay(keys);
                 if (SLOTS.keys[i] != null && !keys.contains(SLOTS.keys[i])) {
                     SLOTS.release(i);
-                    SLOT_ICONS[i] = null;
-                    SLOT_PRODUCT_RAW[i] = null;
-                    SLOT_PRODUCT_WEBP[i] = null;
-                    SLOT_PRODUCT_PNG[i] = null;
-                    SLOT_CODES[i] = null;
+                    clearSlotStateLocked(i);
                 }
             }
             Set<String> handled = new HashSet<String>();
@@ -465,10 +576,10 @@ public final class ExpressPickupChannel {
     public static synchronized void install(ClassLoader cl, XposedInterface xp) {
         if (!sRegistered) {
             sRegistered = true;
-            NavigationTransport.registerModifier(
+            NavigationTransport.registerHook(
                     ExpressPickupData.SERVICE_ID,
                     ExpressPickupData.DATA_SOURCE_PKG,
-                    new SeedlingOutputModifier() {
+                    new UmsRenderHook.Adapter() {
                         @Override public void onSeedlingTree(Object seedlingUIData, boolean isTransit) {
                             captureTreeC2(seedlingUIData);
                         }
@@ -476,41 +587,20 @@ public final class ExpressPickupChannel {
                         @Override public void onWatchOutput(Bundle data, boolean isTransit) {
                             applyWatchOutput(data, true);
                         }
-                    });
-        }
-        if (sConverterHooked || cl == null || xp == null) {
-            return;
-        }
-        try {
-            final Method convM = OHealthCompat.resolveConvertFluidNew(cl);
-            if (convM == null) {
-                Xp.log(TAG, "express converter hook unavailable");
-                return;
-            }
-            convM.setAccessible(true);
-            xp.hook(convM).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    final Object arg1 = chain.getArg(1);
-                    if (arg1 instanceof Bundle) {
-                        final Bundle b = (Bundle) arg1;
-                        if (isExpressSeedlingBundle(chain.getArg(0), b)) {
-                            applyWatchOutput(b, false);
+
+                        @Override public void onConvertBundle(Bundle data) {
+                            applyWatchOutput(data, false);
                         }
-                    }
-                    return chain.proceed();
-                }
-            });
-            sConverterHooked = true;
-            Xp.log(TAG, "express converter hook ready: "
-                    + convM.getDeclaringClass().getName() + "#" + convM.getName());
-        } catch (Throwable t) {
-            Xp.log(TAG, "express converter hook failed " + t.getClass().getSimpleName());
+
+                        @Override public boolean matchesBundle(Object bean, Bundle data) {
+                            return isExpressSeedlingBundle(bean, data);
+                        }
+                    }, true);
         }
     }
 
     private static boolean isExpressSeedlingBundle(Object bean, Bundle b) {
-        if (b == null || b.containsKey(FluidCardPayload.NOTIFY_LEVEL_KEY)) return false;
+        if (b == null) return false;
         if (ExpressPickupData.SERVICE_ID.equals(b.getString("KEY_SERVICE_ID", ""))) return true;
         String pkg = b.getString("KEY_DATA_SOURCE_PKG", "");
         if ((pkg == null || pkg.isEmpty()) && bean != null) {
@@ -523,28 +613,16 @@ public final class ExpressPickupChannel {
         return ExpressPickupData.DATA_SOURCE_PKG.equals(pkg);
     }
 
-    private static boolean consumePendingVibrate() {
-        while (true) {
-            int current = PENDING_VIBRATE_COUNT.get();
-            if (current <= 0) return false;
-            if (PENDING_VIBRATE_COUNT.compareAndSet(current, current - 1)) {
-                return true;
-            }
-        }
-    }
-
     private static void applyWatchOutput(Bundle data, boolean fromTransport) {
-        if (data == null || data.containsKey(FluidCardPayload.NOTIFY_LEVEL_KEY)) return;
+        if (data == null) return;
         data.putString("KEY_TYPES", "center:access-code");
         data.putBoolean("KEY_NOTIFY_FORCE_SHOW", true);
         data.putInt("F1_COLOR", ExpressPickupStandardTree.BG_COLOR_START);
         data.putInt("F1_COLOR_START", ExpressPickupStandardTree.BG_COLOR_START);
         data.putInt("F1_COLOR_END", ExpressPickupStandardTree.BG_COLOR_END);
         data.remove("B");
+        MiumsCompatBridge.pruneAccessCodeBundle(data);
         restoreC2Text(data);
-        if (fromTransport) {
-            data.putInt("KEY_NOTIFY_LEVEL", consumePendingVibrate() ? 1 : 0);
-        }
     }
 
     private static void captureTreeC2(Object seedlingUIData) {
@@ -734,11 +812,20 @@ public final class ExpressPickupChannel {
         if (extras == null) {
             return false;
         }
-        String raw = extras.getString("miui.focus.param");
-        if (raw == null || raw.trim().isEmpty()) {
-            raw = extras.getString("miui.focus.param.custom");
+        String param = extras.getString("miui.focus.param");
+        String custom = extras.getString("miui.focus.param.custom");
+        if (isTransientVoiceAssistRaw(param) || isTransientVoiceAssistRaw(custom)) {
+            return true;
         }
-        return isTransientVoiceAssistRaw(raw);
+        Bundle pics = extras.getBundle("miui.focus.pics");
+        if (pics != null && (pics.containsKey("miui.focus.pic_start")
+                || pics.containsKey("xiaoai_thinking"))) {
+            return true;
+        }
+        return param != null && !param.trim().isEmpty()
+                && (custom == null || custom.trim().isEmpty())
+                && param.contains("\"business\":\"memory\"")
+                && param.contains("\"param_v2\"");
     }
 
     static boolean isTransientVoiceAssistRaw(String raw) {
@@ -749,7 +836,12 @@ public final class ExpressPickupChannel {
                 || raw.contains("\"autoplay\":true")
                 || raw.contains("\"islandProperty\":0")
                 || raw.contains("\"islandTimeout\":10")
-                || raw.contains("\"记忆中\"");
+                || raw.contains("\"记忆中\"")
+                || raw.contains("\"已记住\"")
+                || raw.contains("miui.focus.pic_start")
+                || raw.contains("miui.focus.action_view")
+                || raw.contains("miui.focus.pic_state_recording")
+                || raw.contains("miui.focus.pic_state_pausing");
     }
 
     private static String[] extractText(Notification n) {
@@ -782,14 +874,6 @@ public final class ExpressPickupChannel {
     private static FocusData parsePublicSafely(Notification n, Context context, String pkg) {
         try {
             return HyperOsFocusParser.parse(n, context, pkg, null);
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    private static NativeSeedlingClient clientForSlot(int slot) {
-        try {
-            return NativeSeedlingClient.forSlot(ExpressPickupData.SERVICE_ID, slot);
         } catch (Throwable ignored) {
             return null;
         }

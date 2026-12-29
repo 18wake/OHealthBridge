@@ -47,7 +47,6 @@ public final class FluidGates {
             sInstalled = true;
         }
         hookGates(cl, xp);
-        InAppFluidDetailPage.installWatchSendGate(cl, xp);
         if (isMainProcess) {
             scheduleOHealthHealthCheck(cl);
         }
@@ -65,9 +64,6 @@ public final class FluidGates {
                             return;
                         }
                         final List<String> failed = new ArrayList<>();
-                        if (OHealthCompat.resolveDoInject(cl) == null) {
-                            failed.add("ExternalFluidCloudInjector#doInject");
-                        }
                         if (OHealthCompat.resolveDoRemove(cl) == null) {
                             failed.add("ExternalFluidCloudInjector#doRemove");
                         }
@@ -159,9 +155,6 @@ public final class FluidGates {
         // 6) 兜底：FluidManager.supportFluid = true
         hookSupportFlag(cl, xp);
 
-        // 7) 震动档位覆写
-        hookNotifyLevel(cl, xp);
-
         // 8) 桌面指示窗持续刷新
         hookForceIndicator(cl, xp);
 
@@ -244,59 +237,6 @@ public final class FluidGates {
             Xp.log(TAG, "hooked indicator: " + cls + "#isDuplicateFluidSeedingCard -> updateIndicator=2");
         } catch (Throwable t) {
             logSoft("hookForceIndicator", cls + "#isDuplicateFluidSeedingCard", t);
-        }
-    }
-
-    private static void hookNotifyLevel(ClassLoader cl, XposedInterface xp) {
-        final String cls = "com.heytap.health.watch.notification.impl.fluid.external"
-                + ".ExternalFluidCloudInjector";
-        try {
-            final Class<?> c = Class.forName(cls, false, cl);
-            final Method m = c.getDeclaredMethod("normalizeFluidBundle", Bundle.class, String.class);
-            m.setAccessible(true);
-            xp.hook(m).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    final Object result = chain.proceed();
-                    if (result instanceof Bundle) {
-                        applyDesiredNotifyLevel((Bundle) result);
-                    }
-                    return result;
-                }
-            });
-            Xp.log(TAG, "hooked level : " + cls + "#normalizeFluidBundle");
-        } catch (Throwable t) {
-            logSoft("hookNotifyLevel", cls + "#normalizeFluidBundle", t);
-        }
-
-        try {
-            final Method convM = OHealthCompat.resolveConvertFluidNew(cl);
-            if (convM != null) {
-                convM.setAccessible(true);
-                xp.hook(convM).intercept(new XposedInterface.Hooker() {
-                    @Override
-                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                        final Object arg1 = chain.getArg(1);
-                        if (arg1 instanceof Bundle) {
-                            applyDesiredNotifyLevel((Bundle) arg1);
-                        }
-                        return chain.proceed();
-                    }
-                });
-                Xp.log(TAG, "hooked level : " + convM.getDeclaringClass().getName()
-                        + "#" + convM.getName());
-            }
-        } catch (Throwable t) {
-            logSoft("hookNotifyLevel", "ConverterWorker#convertFluidNew", t);
-        }
-    }
-
-    private static void applyDesiredNotifyLevel(Bundle b) {
-        if (b.containsKey(FluidCardPayload.NOTIFY_LEVEL_KEY)) {
-            final int level = b.getInt(FluidCardPayload.NOTIFY_LEVEL_KEY, 1);
-            b.putInt("KEY_NOTIFY_LEVEL", level);
-            logOnce("normalizeFluidBundle", "[GATE] KEY_NOTIFY_LEVEL -> " + level
-                    + " (injector would force 1)");
         }
     }
 

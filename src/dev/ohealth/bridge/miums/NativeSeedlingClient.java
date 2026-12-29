@@ -47,7 +47,7 @@ public final class NativeSeedlingClient {
     private static final Object WATCH_CARD_LEDGER_LOCK = new Object();
     private static volatile boolean sOrphanSweepDone = false;
     private static final String SUBSCRIBER = "com.heytap.health";
-    private static final long HOT_PROVIDER_SYNC_INTERVAL_MS = 15_000L;
+    private static final long HOT_PROVIDER_SYNC_INTERVAL_MS = 6_000L;
     private static final String SERVER = "provider";
     private static final String LOCAL = "local";
 
@@ -65,6 +65,47 @@ public final class NativeSeedlingClient {
     private static final AtomicLong NONCE = new AtomicLong();
     private static final Object SESSION_LOCK = new Object();
     private static volatile String sSessionId;
+    private static volatile android.content.ContentProviderClient sKeepAliveProviderClient;
+    private static volatile boolean sKeepAliveBound;
+    private static volatile long sBindCooldownUntil;
+    private static volatile int sBindFailCount;
+    private static volatile long sProviderCooldownUntil;
+    private static volatile int sReconnectAttempt;
+    private static final java.util.concurrent.atomic.AtomicBoolean sKeepAliveReconnectQueued =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final long[] BIND_BACKOFF_MS = {60_000L, 300_000L, 1_800_000L};
+    private static final long[] RECONNECT_BACKOFF_MS = {5_000L, 30_000L, 120_000L};
+    private static final long PROVIDER_BACKOFF_MS = 30_000L;
+    private static final android.content.ServiceConnection KEEP_ALIVE_CONN =
+            new android.content.ServiceConnection() {
+                @Override
+                public void onServiceConnected(android.content.ComponentName name, android.os.IBinder service) {
+                    sKeepAliveBound = true;
+                    sBindFailCount = 0;
+                    sBindCooldownUntil = 0L;
+                    sReconnectAttempt = 0;
+                    log("provider keep-alive service connected");
+                }
+
+                @Override
+                public void onServiceDisconnected(android.content.ComponentName name) {
+                    sKeepAliveBound = false;
+                    sKeepAliveProviderClient = null;
+                    scheduleKeepAliveReconnect();
+                }
+
+                @Override
+                public void onBindingDied(android.content.ComponentName name) {
+                    sKeepAliveBound = false;
+                    sKeepAliveProviderClient = null;
+                    scheduleKeepAliveReconnect();
+                }
+
+                @Override
+                public void onNullBinding(android.content.ComponentName name) {
+                    sKeepAliveBound = false;
+                }
+            };
 
     private static final ScheduledExecutorService WORKER = Executors.newSingleThreadScheduledExecutor(
             new java.util.concurrent.ThreadFactory() {
@@ -92,7 +133,7 @@ public final class NativeSeedlingClient {
     private long lastPrefsSave;
     private long lastProviderSyncAt;
     private long lastLocalHotUpdateAt;
-    private volatile boolean pendingWrite, pendingClear;
+    private volatile boolean pendingWrite, hotProviderSyncPending, pendingClear;
     private final java.util.concurrent.atomic.AtomicBoolean fastInjectQueued =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     // 同一 Provider 的某个请求失败，不代表其他卡位也丢失了确认或需要重投。
@@ -104,9 +145,17 @@ public final class NativeSeedlingClient {
     private final NativePublishPolicy.TransitRefresh transitRefresh = new NativePublishPolicy.TransitRefresh();
     private android.os.IBinder hostToken;
     private String notificationKey;
+    private String navSessionId = "";
+    private static final java.util.concurrent.atomic.AtomicBoolean sTransportHelloSent =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private NativeSeedlingClient(ServiceSlot slot) {
         this.slot = slot;
+    }
+
+    /** 记录源地图进程的导航会话 ID，供健康重启后 {@code :ums} 审查是否为同一次导航。 */
+    public synchronized void setNavSessionId(String id) {
+        this.navSessionId = id == null ? "" : id.trim();
     }
 
     /** 绑定源业务进程的匿名 Binder 令牌，供独立 UMS 进程通过 linkToDeath 监听进程存活。 */
@@ -325,6 +374,21 @@ public final class NativeSeedlingClient {
         return pendingWrite;
     }
 
+    static int findSlotByCardId(String serviceId, int cardId) {
+        if (serviceId == null || cardId < 0) return -1;
+        for (NativeSeedlingClient client : CLIENTS.values()) {
+            if (!client.slot.serviceId.equals(serviceId)) continue;
+            for (Endpoint endpoint : client.endpoints()) {
+                synchronized (endpoint) {
+                    if (!endpoint.closed && callbackCardId(endpoint.callbackId) == cardId) {
+                        return client.slot.index;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
     public boolean hasActiveEndpoint() {
         for (Endpoint endpoint : endpoints()) {
             synchronized (endpoint) {
@@ -424,9 +488,11 @@ public final class NativeSeedlingClient {
         log("channel hook=" + channelHook);
         WORKER.scheduleWithFixedDelay(new Runnable() {
             @Override public void run() {
+                ensureProviderKeepAlive(currentApplication());
                 pump();
             }
         }, 2, 2, TimeUnit.SECONDS);
+        ensureProviderKeepAlive(currentApplication());
         installed += hookInitialData(appCl, xp);
         installed += hookReceiveAck(appCl, xp);
         log("initial-data hook installed=" + installed);
@@ -595,7 +661,8 @@ public final class NativeSeedlingClient {
             recordActiveWatchCard(pkg, cardId);
         }
         log("channel ready " + callbackId);
-        if (slot.business == NavigationBusiness.INSTANCE && cardId >= 0) {
+        if ((slot.business == NavigationBusiness.INSTANCE
+                || slot.business == BaiduBusiness.INSTANCE) && cardId >= 0) {
             synchronized (this) {
                 if (cardId > pendingStaleCleanupCardId) pendingStaleCleanupCardId = cardId;
             }
@@ -636,20 +703,23 @@ public final class NativeSeedlingClient {
     }
 
     /**
-     * 健康每次重建卡都会拿到新的 cardId；进程被杀或升级安装后旧表项不会再被关闭。
-     * 按递增水位补发旧 ID 的逐卡移除，只处理高德包，不碰其他通知。
+     * 健康每次重建卡（如切换 UPK 页面/变体）都会拿到新的 cardId；进程被杀、升级或页面切换后
+     * 旧表项可能残留在手表上。按递增水位补发旧 ID 的逐卡移除，只处理对应地图包，不碰其他通知。
      * 窗口限制在最近 64 个 ID，避免异常大的计数一次阻塞蓝牙发送队列。
      */
-    private static void sweepStaleAmapCards(ClassLoader cl, int currentCardId) {
+    private static void sweepStaleWatchCards(final ClassLoader cl, final String pkg,
+                                             final String prefKey, final int currentCardId) {
         Context context = currentApplication();
         if (context == null || cl == null) {
             WORKER.schedule(new Runnable() {
-                @Override public void run() { sweepStaleAmapCards(cl, currentCardId); }
+                @Override public void run() {
+                    sweepStaleWatchCards(cl, pkg, prefKey, currentCardId);
+                }
             }, 500L, TimeUnit.MILLISECONDS);
             return;
         }
         SharedPreferences prefs = context.getSharedPreferences(CLEANUP_PREFS, Context.MODE_PRIVATE);
-        int last = prefs.getInt("amap_card_sweep_through", 63);
+        int last = prefs.getInt(prefKey, 63);
         int windowStart = Math.max(64, currentCardId - 64);
         if (last < windowStart - 1) last = windowStart - 1;
         int end = currentCardId - 1;
@@ -663,12 +733,14 @@ public final class NativeSeedlingClient {
             int firstRemoved = last + 1;
             for (int id = firstRemoved; id <= end; id++) {
                 Bundle bundle = new Bundle();
-                bundle.putString("sbn_package", dev.ohealth.bridge.fluid.AmapRouteSource.AMAP_PACKAGE);
+                bundle.putString("sbn_package", pkg);
                 bundle.putInt("sbn_id", id);
                 remove.invoke(instance, bundle);
+                forgetActiveWatchCard(pkg, id);
             }
-            prefs.edit().putInt("amap_card_sweep_through", end).apply();
-            log("stale cards removed=" + firstRemoved + ".." + end + " keep=" + currentCardId);
+            prefs.edit().putInt(prefKey, end).apply();
+            log("stale cards removed pkg=" + pkg + " range=" + firstRemoved + ".." + end
+                    + " keep=" + currentCardId);
         } catch (Throwable t) {
             log("stale card cleanup unavailable " + t.getClass().getSimpleName());
         }
@@ -874,6 +946,7 @@ public final class NativeSeedlingClient {
                 Snapshot hot = new Snapshot(slot, json, local.generation + 1L,
                         local.instance, deadline, LOCAL, null);
                 lastLocalHotUpdateAt = elapsed;
+                hotProviderSyncPending = true;
                 remember(hot, false);
                 cancelNativeCleanupForOpenEndpoints();
                 lastSave = now;
@@ -892,9 +965,11 @@ public final class NativeSeedlingClient {
                 state = new Snapshot(slot, json, continuing ? local.generation + 1 : 1L,
                         instance, deadline, LOCAL, null);
                 pendingWrite = true;
+                hotProviderSyncPending = false;
                 providerDown = true;
             } else {
                 pendingWrite = false;
+                hotProviderSyncPending = false;
                 providerDown = false;
                 lastProviderSyncAt = SystemClock.elapsedRealtime();
                 if (slot.business == NavigationBusiness.INSTANCE) {
@@ -932,9 +1007,11 @@ public final class NativeSeedlingClient {
     public synchronized void clear() {
         transitRefresh.cancel();
         pendingWrite = false;
+        hotProviderSyncPending = false;
         fingerprint = null;
         hostToken = null;
         notificationKey = null;
+        navSessionId = "";
         lastProviderSyncAt = 0L;
         lastLocalHotUpdateAt = 0L;
         remember(null);
@@ -962,11 +1039,89 @@ public final class NativeSeedlingClient {
         return call(method, null, extras);
     }
 
+    private static void scheduleKeepAliveReconnect() {
+        int attempt = sReconnectAttempt;
+        if (attempt >= RECONNECT_BACKOFF_MS.length) {
+            return;
+        }
+        if (!sKeepAliveReconnectQueued.compareAndSet(false, true)) {
+            return;
+        }
+        sReconnectAttempt = attempt + 1;
+        long delay = RECONNECT_BACKOFF_MS[attempt];
+        WORKER.schedule(new Runnable() {
+            @Override public void run() {
+                sKeepAliveReconnectQueued.set(false);
+                ensureProviderKeepAlive(currentApplication());
+            }
+        }, delay, TimeUnit.MILLISECONDS);
+    }
+
+    private static synchronized void ensureProviderKeepAlive(Context context) {
+        if (context == null) return;
+        Context appCtx = context.getApplicationContext();
+        if (appCtx == null) appCtx = context;
+        long now = SystemClock.elapsedRealtime();
+
+        if (sKeepAliveProviderClient == null && now >= sProviderCooldownUntil) {
+            try {
+                android.content.ContentProviderClient client = appCtx.getContentResolver()
+                        .acquireContentProviderClient(STATE_URI);
+                if (client != null) {
+                    sKeepAliveProviderClient = client;
+                    sProviderCooldownUntil = 0L;
+                } else {
+                    sProviderCooldownUntil = now + PROVIDER_BACKOFF_MS;
+                }
+            } catch (Throwable ignored) {
+                sProviderCooldownUntil = now + PROVIDER_BACKOFF_MS;
+            }
+        }
+
+        if (!sKeepAliveBound && sBindFailCount < BIND_BACKOFF_MS.length && now >= sBindCooldownUntil) {
+            try {
+                android.content.Intent intent = new android.content.Intent();
+                intent.setClassName("dev.ohealth.bridge",
+                        "dev.ohealth.bridge.miums.VirtualUmsKeepAliveService");
+                boolean ok = appCtx.bindService(intent, KEEP_ALIVE_CONN,
+                        Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
+                if (ok) {
+                    sKeepAliveBound = true;
+                } else {
+                    long backoff = BIND_BACKOFF_MS[Math.min(sBindFailCount, BIND_BACKOFF_MS.length - 1)];
+                    sBindFailCount++;
+                    sBindCooldownUntil = now + backoff;
+                }
+            } catch (Throwable ignored) {
+                long backoff = BIND_BACKOFF_MS[Math.min(sBindFailCount, BIND_BACKOFF_MS.length - 1)];
+                sBindFailCount++;
+                sBindCooldownUntil = now + backoff;
+            }
+        }
+    }
+
     private static Bundle call(String method, String arg, Bundle extras) {
         try {
             Context c = currentApplication();
-            if (c != null) return c.getContentResolver().call(STATE_URI, method, arg, extras);
+            if (c != null) {
+                ensureProviderKeepAlive(c);
+                android.content.ContentProviderClient client = sKeepAliveProviderClient;
+                if (client != null) {
+                    return client.call(method, arg, extras);
+                }
+                return c.getContentResolver().call(STATE_URI, method, arg, extras);
+            }
         } catch (Exception t) {
+            android.content.ContentProviderClient stale = sKeepAliveProviderClient;
+            sKeepAliveProviderClient = null;
+            if (stale != null) {
+                try {
+                    stale.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            sProviderCooldownUntil = SystemClock.elapsedRealtime() + PROVIDER_BACKOFF_MS;
+            scheduleKeepAliveReconnect();
             long now = SystemClock.elapsedRealtime();
             if (now - lastProviderFailureLog >= 1000L) {
                 lastProviderFailureLog = now;
@@ -981,6 +1136,9 @@ public final class NativeSeedlingClient {
         if (!slot.isLegacy()) input.put("serviceId", slot.serviceId).put("slot", slot.index);
         if (notificationKey != null && !notificationKey.isEmpty()) {
             input.put("notificationKey", notificationKey);
+        }
+        if (navSessionId != null && !navSessionId.isEmpty()) {
+            input.put("navSessionId", navSessionId);
         }
         Bundle extras = null;
         if (hostToken != null) {
@@ -1123,7 +1281,7 @@ public final class NativeSeedlingClient {
     // 只有 Provider 无法访问时才读本卡位的镜像。明确的 inactive 必须覆盖旧镜像。
     private Snapshot readState(Context context) {
         Snapshot state = local;
-        if (!pendingWrite && !pendingClear) {
+        if (!pendingWrite && !hotProviderSyncPending && !pendingClear) {
             Bundle b = stateCall("miumsGetState");
             if (b != null) {
                 providerDown = false;
@@ -1396,10 +1554,41 @@ public final class NativeSeedlingClient {
         }
     }
 
+    private static void sendTransportHelloIfNeeded(Context context) {
+        if (sTransportHelloSent.get() || context == null) {
+            return;
+        }
+        Bundle extras = new Bundle();
+        extras.putString("transportUuid", sessionId());
+        Bundle reply = call("miumsTransportHello", null, extras);
+        if (reply == null || !reply.getBoolean("result", false)) {
+            return;
+        }
+        sTransportHelloSent.set(true);
+        boolean restarted = reply.getBoolean("restarted", false);
+        ArrayList<String> syncPackages = reply.getStringArrayList("syncPackages");
+        log("transport hello ok restarted=" + restarted
+                + " syncPackages=" + (syncPackages == null ? 0 : syncPackages.size()));
+        if (syncPackages != null) {
+            for (String pkg : syncPackages) {
+                if (pkg == null || pkg.isEmpty()) continue;
+                try {
+                    android.content.Intent sync = new android.content.Intent(
+                            NavProbeProtocol.ACTION_REQUEST_SYNC);
+                    sync.setPackage(pkg);
+                    sync.addFlags(android.content.Intent.FLAG_RECEIVER_FOREGROUND);
+                    context.sendBroadcast(sync);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     private static void pumpAll() {
-        if (!hasWork()) return;
         Context context = currentApplication();
         if (context == null) return;
+        sendTransportHelloIfNeeded(context);
+        if (!hasWork()) return;
         boolean online = dev.ohealth.bridge.Targets.isCurrentConnected();
         boolean reconnected = online && !connected;
         connected = online;
@@ -1423,7 +1612,8 @@ public final class NativeSeedlingClient {
         if (online && !reconnected && !pendingClear && !pendingWrite && !providerDown
                 && !umsReconnectNeeded && !rebindEndpointsToActive
                 && hotLocal != null && hotLocal.valid() && LOCAL.equals(hotLocal.source)
-                && (SystemClock.elapsedRealtime() - lastLocalHotUpdateAt) < HOT_PROVIDER_SYNC_INTERVAL_MS
+                && lastProviderSyncAt > 0L
+                && (SystemClock.elapsedRealtime() - lastProviderSyncAt) < HOT_PROVIDER_SYNC_INTERVAL_MS
                 && hasRegisteredEndpoint(hotLocal.instanceId())) {
             return;
         }
@@ -1444,15 +1634,22 @@ public final class NativeSeedlingClient {
                     log("deferred clear delivered");
                 }
             }
-            if (!pendingClear && pendingWrite && local != null && local.valid()) {
+            if (!pendingClear && (pendingWrite || hotProviderSyncPending) && local != null && local.valid()) {
+                boolean wasPendingWrite = pendingWrite;
                 Snapshot back = writeProvider(local.uiData, local.deadline);
                 if (back != null) {
                     remember(back);
                     pendingWrite = false;
+                    hotProviderSyncPending = false;
                     providerDown = false;
-                    umsReconnectNeeded = true;
-                    log("provider recovered generation=" + back.generation);
+                    lastProviderSyncAt = SystemClock.elapsedRealtime();
+                    if (wasPendingWrite) {
+                        umsReconnectNeeded = true;
+                        log("provider recovered generation=" + back.generation);
+                    }
                 } else {
+                    pendingWrite = true;
+                    hotProviderSyncPending = false;
                     providerDown = true;
                 }
             }
@@ -1466,6 +1663,7 @@ public final class NativeSeedlingClient {
                 if (!pendingClear) {
                     closeEndpointsForInactiveState();
                     pendingWrite = false;
+                    hotProviderSyncPending = false;
                     if (local != null) remember(null);
                     fingerprint = null;
                 }
@@ -1510,7 +1708,8 @@ public final class NativeSeedlingClient {
             umsReconnectNeeded = true;
             log("watch online, local redelivery armed");
         }
-        if (online && slot.business == NavigationBusiness.INSTANCE) {
+        if (online && (slot.business == NavigationBusiness.INSTANCE
+                || slot.business == BaiduBusiness.INSTANCE)) {
             boolean ready = watchNotificationReady(sAppCl);
             int keepCardId = -1;
             synchronized (this) {
@@ -1522,7 +1721,12 @@ public final class NativeSeedlingClient {
                 }
             }
             if (keepCardId > 0) {
-                sweepStaleAmapCards(sAppCl, keepCardId);
+                boolean isBaidu = slot.business == BaiduBusiness.INSTANCE;
+                String pkg = isBaidu
+                        ? dev.ohealth.bridge.fluid.BaiduTransitHook.BAIDU_MAP_PKG
+                        : dev.ohealth.bridge.fluid.AmapRouteSource.AMAP_PACKAGE;
+                String prefKey = isBaidu ? "baidu_card_sweep_through" : "amap_card_sweep_through";
+                sweepStaleWatchCards(sAppCl, pkg, prefKey, keepCardId);
             } else if (keepCardId == 0) {
                 schedule(500L);
             }
@@ -1603,6 +1807,7 @@ public final class NativeSeedlingClient {
                 int attempt = response.getInt("attempts", 0);
                 String uiData = response.getString("uiData");
                 boolean current;
+                boolean alreadyAckedLocally = false;
                 synchronized (endpoint) {
                     current = !endpoint.closed && token.equals(endpoint.token)
                             && endpoint.serviceId.equals(response.getString("serviceId"))
@@ -1612,9 +1817,20 @@ public final class NativeSeedlingClient {
                         endpoint.grantGeneration = generation;
                         endpoint.grantDigest = digest;
                         endpoint.grantSource = SERVER;
+                        alreadyAckedLocally = ackHook && digest != null && !digest.isEmpty()
+                                && digest.equals(endpoint.localAckDigest);
                     }
                 }
                 if (!current) continue;
+                if (alreadyAckedLocally) {
+                    Bundle ackExtras = subscriptionExtras(token);
+                    ackExtras.putLong("generation", generation);
+                    ackExtras.putString("digest", digest);
+                    if (call("miumsAck", null, ackExtras) == null) {
+                        providerDown = true;
+                    }
+                    continue;
+                }
                 int result = -3;
                 try {
                     result = inject(context, endpoint.callbackId, uiData);

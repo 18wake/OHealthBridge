@@ -138,12 +138,25 @@ final class FluidTemplateRouter {
             return null;
         }
 
-        // 1) 取餐码 / 取件码（跨 App 识别：奶茶/咖啡/麦当劳/瑞幸/菜鸟/小爱记忆取餐码等；外卖配送流程不动）
+        // 0.2) 短信验证码超级岛（com.android.mms / verifyCode）：桌面指示窗只显示验证码
+        if ((focus != null && focus.isVerificationCode())
+                || "com.heytap.health:verify_code".equals(pkg)) {
+            return buildVerifyCode(safeTitle, safeBody, appIcon, notifIcon, focus);
+        }
+
+        // 0.5) 小爱记忆日程提醒（calendar 超级岛，非码类）
+        if ((focus != null && focus.isMemoryCalendarIsland())
+                || "com.heytap.health:calendar".equals(pkg)) {
+            return buildMemoryCalendar(safeTitle, safeBody, appIcon, notifIcon, focus);
+        }
+
+        // 1) 取餐码 / 取件码 / 排队号 / 寄存柜（跨 App 识别；外卖配送流程与打车排队不动）
         String pickupCode = extractPickupCode(all);
-        if (pickupCode.isEmpty() && focus != null && !focus.isFoodDelivery()) {
+        if (pickupCode.isEmpty() && focus != null && !focus.isFoodDelivery() && !focus.isCarHailing()) {
             final String pLabel = PickupCardHelper.extractPickupLabel(
                     focus.islandLeftText, focus.islandText, safeTitle, safeBody);
-            if (pLabel != null) {
+            final boolean isMemoryCode = focus.isMemoryCodeIsland();
+            if (pLabel != null || isMemoryCode) {
                 if (PickupCardHelper.looksLikeCode(focus.islandRightText)) {
                     pickupCode = focus.islandRightText.trim();
                 } else if (PickupCardHelper.looksLikeCode(focus.highlightTitle)) {
@@ -152,6 +165,11 @@ final class FluidTemplateRouter {
                     pickupCode = safeTitle;
                 } else {
                     pickupCode = PickupCardHelper.findCodeInText(all);
+                }
+                if (pickupCode.isEmpty()
+                        && (focus.isQueueIsland() || focus.isMemoryLockerIsland())
+                        && !focus.islandRightText.isEmpty()) {
+                    pickupCode = focus.islandRightText.trim();
                 }
             }
         }
@@ -228,6 +246,15 @@ final class FluidTemplateRouter {
         // C1（商户名）：pic_key 映射品牌 > 副文提取 > 正文提取 > 同码缓存 > 标签兜底，绝不用「实时活动」
         String merchantCandidate = (focus != null && !focus.brandName.isEmpty())
                 ? focus.brandName : "";
+        if (merchantCandidate.isEmpty() && focus != null && focus.isMemoryCodeIsland()
+                && !focus.islandLeftText.isEmpty()
+                && PickupCardHelper.extractPickupLabel(focus.islandLeftText) == null) {
+            merchantCandidate = PickupCardHelper.merchantFromState(focus.islandLeftText);
+        }
+        if (merchantCandidate.isEmpty() && focus != null && !focus.rvViews.isEmpty()) {
+            merchantCandidate = PickupCardHelper.merchantFromState(
+                    focus.rvViews.get("memory_scene_focus_subtitle"));
+        }
         if (merchantCandidate.isEmpty() && focus != null && !focus.subContent.isEmpty()) {
             merchantCandidate = PickupCardHelper.merchantFromState(focus.subContent);
         }
@@ -253,15 +280,18 @@ final class FluidTemplateRouter {
             }
         }
 
-        // 码值强调色（B1 & B0）：超级岛主题色 > 品牌映射 > 白色兜底
+        // 码值强调色（B1 & B0）：超级岛主题色 > 品牌映射 > 亮蓝兜底 > 白色兜底
         final int focusColor = focus != null ? focus.progressColor : 0;
-        if (focusColor != 0 && (focusColor & 0xFFFFFF) != 0xFFFFFF
-                && (focusColor & 0xFFFFFF) != 0x3482FF) {
+        final int focusRgb = focusColor & 0xFFFFFF;
+        if (focusColor != 0 && focusRgb != 0xFFFFFF && focusRgb != 0x3482FF) {
             assets.color = focusColor;
         }
         int codeColor = assets.color;
         if (codeColor == 0) {
             codeColor = PickupCardHelper.brandAccentColor(merchant, title + " " + body);
+        }
+        if (codeColor == 0 && focusRgb == 0x3482FF) {
+            codeColor = 0xFF4DA3FF;
         }
         if (codeColor == 0) {
             codeColor = 0xFFFFFFFF;
@@ -311,7 +341,7 @@ final class FluidTemplateRouter {
             if (webp19 != null) {
                 webp19 = PickupCardHelper.webpWithNonce(webp19, PickupCardHelper.nextWebpNonce());
             }
-            final String md519 = (webp19 == null) ? null : (FluidCardPayload.md5Hex(webp19) + "_webp");
+            final String md519 = (webp19 == null) ? null : (PickupCardHelper.md5Hex(webp19) + "_webp");
             spec.addWebpImage("D19", pngSrc, webp19, md519, 130);
         }
 
@@ -332,6 +362,17 @@ final class FluidTemplateRouter {
                 title,
                 body);
         if (found == null) {
+            if (focus != null) {
+                if (focus.isQueueIsland()) {
+                    return "排队号";
+                }
+                if (focus.isMemoryLockerIsland()) {
+                    return "寄存柜";
+                }
+                if (focus.isMemoryDeliveryIsland()) {
+                    return "取件码";
+                }
+            }
             return "取餐码";
         }
         if ("取餐".equals(found)) {
@@ -340,7 +381,173 @@ final class FluidTemplateRouter {
         if ("取件".equals(found)) {
             return "取件码";
         }
+        if ("排号".equals(found)) {
+            return "排队号";
+        }
+        if ("储物柜".equals(found) || "存包柜".equals(found) || "存包码".equals(found)) {
+            return "寄存柜";
+        }
         return found;
+    }
+
+    private static FluidTemplateSpec buildVerifyCode(String title, String body,
+                                                     byte[] appIcon, byte[] notifIcon,
+                                                     HyperOsFocusParser.FocusData focus) {
+        String code = "";
+        final String[] codeCandidates = {
+                focus != null ? focus.highlightTitle : "",
+                focus != null ? focus.islandRightText : "",
+                focus != null ? focus.title : "",
+                title
+        };
+        for (String c : codeCandidates) {
+            final String t = c == null ? "" : c.trim();
+            if (PickupCardHelper.looksLikeCode(t)) {
+                code = t;
+                break;
+            }
+        }
+        if (code.isEmpty()) {
+            code = PickupCardHelper.findCodeInText((title == null ? "" : title) + " "
+                    + (body == null ? "" : body));
+        }
+        if (code.isEmpty()) {
+            return null;
+        }
+
+        String sender = "";
+        final String[] senderCandidates = {
+                focus != null ? focus.content : "",
+                focus != null ? focus.desc1 : "",
+                title,
+                body
+        };
+        for (String raw : senderCandidates) {
+            String s = raw == null ? "" : raw.trim();
+            if (s.isEmpty()) {
+                continue;
+            }
+            s = s.replace(code, "").replace("验证码", "")
+                    .replaceAll("[·•・:：\\s]+", " ").trim();
+            if (s.isEmpty() || "短信".equals(s) || "实时活动".equals(s) || s.equals(code)) {
+                continue;
+            }
+            sender = s;
+            break;
+        }
+        if (sender.isEmpty()) {
+            sender = "短信验证码";
+        }
+
+        final int focusColor = focus != null ? focus.progressColor : 0;
+        final int codeColor = (focusColor != 0 && (focusColor & 0xFFFFFF) != 0xFFFFFF)
+                ? focusColor : 0xFF1DCD3A;
+
+        final FluidTemplateSpec spec = new FluidTemplateSpec("verify-code", "center:access-code");
+        spec.addText("C1", sender, 0xFFE7E7E7, 0);
+        spec.addText("C2", "验证码", 0xFF8F8F8F, 0);
+        spec.addText("B1", code, codeColor, 0);
+
+        // 桌面指示窗只显示验证码（不带“验证码”前缀），改用 A+B+A1 避免与 A0/A1 冲突并同时覆盖简略/详细指示窗
+        spec.indicatorText = code;
+        spec.suppressArcIcon = false;
+        spec.addText("B", code, codeColor, 0);
+        spec.indicatorRightText = "";
+        spec.indicatorRightColor = 0;
+
+        byte[] logo = (focus != null && focus.mainIconPng != null && focus.mainIconPng.length > 0)
+                ? focus.mainIconPng
+                : (notifIcon != null && notifIcon.length > 0 ? notifIcon : appIcon);
+        if (logo == null || logo.length == 0) {
+            logo = drawBadgePng("验", codeColor, 120);
+        }
+        if (logo != null && logo.length > 0) {
+            final byte[] aPng = PickupCardHelper.pngWithNonce(logo, PickupCardHelper.nextPngNonce());
+            final byte[] a1Png = PickupCardHelper.pngWithNonce(logo, PickupCardHelper.nextPngNonce());
+            final byte[] d1Png = PickupCardHelper.pngWithNonce(logo, PickupCardHelper.nextPngNonce());
+            spec.addImage("A", aPng, false);
+            spec.addImage("A1", a1Png, false);
+            spec.addImage("D1", d1Png, false);
+
+            final byte[] d19Base = PickupCardHelper.scaleIconForD19(logo, 130);
+            final byte[] d19Png = PickupCardHelper.pngWithNonce(d19Base, PickupCardHelper.nextPngNonce());
+            byte[] d19Webp = PickupCardHelper.toWebPForBigCard(d19Base);
+            if (d19Webp != null) {
+                d19Webp = PickupCardHelper.webpWithNonce(d19Webp, PickupCardHelper.nextWebpNonce());
+            }
+            final String d19Md5 = (d19Webp == null) ? null : (PickupCardHelper.md5Hex(d19Webp) + "_webp");
+            spec.addWebpImage("D19", d19Png, d19Webp, d19Md5, 130);
+        }
+
+        spec.setGradient(0xFF2B2B2E, 0xFF141416);
+        spec.legacyB1 = code;
+        spec.legacyC1 = sender;
+        spec.defaultC = code;
+        spec.stateFingerprint = ("vc:" + code + "|" + sender).hashCode();
+        return spec;
+    }
+
+    private static FluidTemplateSpec buildMemoryCalendar(String title, String body,
+                                                         byte[] appIcon, byte[] notifIcon,
+                                                         HyperOsFocusParser.FocusData focus) {
+        final FluidTemplateSpec spec = new FluidTemplateSpec("memory-calendar", "center:common");
+        String mainTitle = title == null ? "" : title.trim();
+        if (mainTitle.isEmpty() || "日程".equals(mainTitle) || "添加日程".equals(mainTitle)) {
+            final String fb = focus != null && !focus.content.isEmpty()
+                    ? focus.content.trim() : (body == null ? "" : body.trim());
+            mainTitle = !fb.isEmpty() ? fb : "日程";
+        }
+        String detail = body == null ? "" : body.trim();
+        if (detail.isEmpty() && focus != null && !focus.subContent.isEmpty()) {
+            detail = focus.subContent.trim();
+        }
+        while (detail.startsWith("日程") || detail.startsWith("添加日程")
+                || detail.startsWith("·") || detail.startsWith("•")
+                || detail.startsWith("・") || detail.startsWith(" ")) {
+            if (detail.startsWith("添加日程")) {
+                detail = detail.substring(4);
+            } else if (detail.startsWith("日程")) {
+                detail = detail.substring(2);
+            } else {
+                detail = detail.substring(1);
+            }
+        }
+        detail = detail.trim();
+        if (detail.equals(mainTitle)) {
+            detail = "";
+        }
+        final int focusColor = focus != null ? focus.progressColor : 0;
+        final int accentColor = (focusColor != 0 && (focusColor & 0xFFFFFF) != 0xFFFFFF)
+                ? focusColor : 0xFF3482FF;
+
+        spec.addText("B1", mainTitle, 0xFFFFFFFF, 0);
+        spec.addText("C1", !detail.isEmpty() ? detail : "日程提醒", 0xCCFFFFFF, 0);
+        spec.addText("C2", "日程", 0xFF8F8F8F, 0);
+        spec.indicatorText = "日程";
+        spec.addText("B", "日程", 0xFFFFFFFF, 0);
+        final String right = shortSummary(mainTitle, 6);
+        if (!right.isEmpty() && !"日程".equals(right)) {
+            spec.addText("B0", right, accentColor, 0);
+            spec.indicatorRightText = right;
+            spec.indicatorRightColor = accentColor;
+        }
+
+        byte[] icon = (focus != null && focus.mainIconPng != null && focus.mainIconPng.length > 0)
+                ? focus.mainIconPng
+                : (notifIcon != null && notifIcon.length > 0 ? notifIcon : appIcon);
+        if (icon == null || icon.length == 0) {
+            icon = drawBadgePng("日", accentColor, 120);
+        }
+        if (icon != null && icon.length > 0) {
+            spec.addImage("D1", icon, false);
+            spec.addImage("A1", icon, false);
+        }
+        spec.setGradient(0xFF0A2447, 0xFF061326);
+        spec.legacyB1 = mainTitle;
+        spec.legacyC1 = detail.isEmpty() ? "日程" : detail;
+        spec.defaultC = mainTitle;
+        spec.stateFingerprint = ("cal:" + mainTitle + "|" + detail).hashCode();
+        return spec;
     }
 
     // ------------------------------------------------------------------

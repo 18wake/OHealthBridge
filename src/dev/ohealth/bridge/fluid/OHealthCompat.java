@@ -50,7 +50,7 @@ public final class OHealthCompat {
     private OHealthCompat() {
     }
 
-    static Context appContext() {
+    public static Context appContext() {
         final Context ctx = Targets.appContext();
         if (ctx != null) {
             return ctx;
@@ -150,32 +150,6 @@ public final class OHealthCompat {
             } catch (NoSuchMethodException ignored) {
             } catch (Throwable t) {
                 Xp.log(TAG, "findFirstMethod(" + cls.getName() + "#" + name + "): " + t);
-            }
-        }
-        return null;
-    }
-
-    public static Object[] resolveDoInject(ClassLoader cl) {
-        try {
-            Method hit = FluidMethods.resolve(cl, "inject", EXTERNAL_INJECTOR_CLASSES[1], "a",
-                    void.class, Bundle.class);
-            Object singleton = getSingleton(hit.getDeclaringClass());
-            if (singleton != null || Modifier.isStatic(hit.getModifiers())) return new Object[]{singleton, hit};
-        } catch (ReflectiveOperationException | LinkageError ignored) {}
-        final Class<?> cls = findFirstClass(cl, EXTERNAL_INJECTOR_CLASSES);
-        if (cls != null) {
-            final Object inst = getSingleton(cls);
-            final Method m = findFirstMethod(cls, new String[]{"doInject", "a"}, Bundle.class);
-            if (m != null && (inst != null || Modifier.isStatic(m.getModifiers()))) {
-                return new Object[]{inst, m};
-            }
-        }
-        final DexKitResolver.TargetMethod tm = dexKitTargets().get("do_inject");
-        final Method m = DexKitResolver.loadMethod(cl, tm, Bundle.class);
-        if (m != null) {
-            final Object inst = getSingleton(m.getDeclaringClass());
-            if (inst != null || Modifier.isStatic(m.getModifiers())) {
-                return new Object[]{inst, m};
             }
         }
         return null;

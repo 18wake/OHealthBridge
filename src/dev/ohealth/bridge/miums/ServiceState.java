@@ -24,6 +24,7 @@ final class ServiceState {
     String variant;
     long overrideVersion;
     String notificationKey = "";
+    String navSessionId = "";
     long lastTtlMs;
     boolean terminal;
 
@@ -113,6 +114,7 @@ final class ServiceState {
         decisionTime = deadline = 0L;
         variant = business.defaultVariant();
         notificationKey = "";
+        navSessionId = "";
         lastTtlMs = 0L;
         terminal = false;
         generation++;
@@ -123,6 +125,7 @@ final class ServiceState {
                 .put("generation", generation).put("decisionTime", decisionTime)
                 .put("deadline", deadline).put("variant", variant)
                 .put("notificationKey", notificationKey == null ? "" : notificationKey)
+                .put("navSessionId", navSessionId == null ? "" : navSessionId)
                 .put("lastTtlMs", lastTtlMs).put("terminal", terminal).toString();
     }
 
@@ -152,6 +155,7 @@ final class ServiceState {
         deadline = saved.optLong("deadline", 0L);
         variant = template;
         notificationKey = saved.optString("notificationKey", "");
+        navSessionId = saved.optString("navSessionId", "");
         lastTtlMs = saved.optLong("lastTtlMs", 0L);
         terminal = saved.optBoolean("terminal", false);
         return legacy;

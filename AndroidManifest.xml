@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.ohealth.bridge"
-    android:versionCode="250"
-    android:versionName="2.105.5">
+    android:versionCode="251"
+    android:versionName="2.106.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:name="dev.ohealth.bridge.ui.BridgeApp"
@@ -33,12 +35,29 @@
             android:authorities="dev.ohealth.bridge.watch.state"
             android:exported="true" />
 
-        <!-- 虚拟 UMS 只在原生模式下向健康提供业务决策、快照和 UPK。 -->
+        <!-- 虚拟 UMS 常驻后台向健康提供业务决策、快照和 UPK（独立精简 :ums 进程）。 -->
         <provider
             android:name="dev.ohealth.bridge.miums.VirtualUmsProvider"
+            android:process=":ums"
             android:authorities="com.oplus.pantanal.ums.decision;com.oplus.pantanal.ums.scenedecision;com.oplus.pantanal.ums.statictis;com.oplus.pantanal.ums.IntentProvider"
-            android:enabled="false"
+            android:enabled="true"
             android:exported="true" />
+
+        <!-- 由 com.heytap.health:transport 持久绑定并配合 Root 白名单保活，与 UI 主进程隔离。 -->
+        <service
+            android:name="dev.ohealth.bridge.miums.VirtualUmsKeepAliveService"
+            android:process=":ums"
+            android:exported="true" />
+
+        <receiver
+            android:name="dev.ohealth.bridge.miums.VirtualUmsBootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <activity
             android:name="dev.ohealth.bridge.ui.ConfigActivity"

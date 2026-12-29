@@ -55,6 +55,7 @@ public final class VirtualUmsProvider extends ContentProvider {
     private static final String AUTHORITY_STATS = "com.oplus.pantanal.ums.statictis";
 
     private static final String UPK_OVERRIDE_PREFS = "virtual_ums_upk_override";
+    private static final String DISABLED_MARKER = "ums_disabled";
     private static final long SUBSCRIPTION_LEASE_MS = UmsSubscriptionLedger.DEFAULT_LEASE_MS;
 
     /** 来自交接包中真实 UMS 决策 Cursor 的完整列集合。 */
@@ -97,6 +98,18 @@ public final class VirtualUmsProvider extends ContentProvider {
     private static final Object SUBSCRIPTION_PERSIST_LOCK = new Object();
     private static long sPersistedSubscriptionRevision = -1L;
     // 用状态对象作为消息标记，续期和撤销只移除本卡位的计时消息。
+    private static final long EXPIRY_PROBE_GRACE_MS = 10_000L;
+    private static final Set<ServiceSlot> PROBING_SLOTS =
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<ServiceSlot, Boolean>());
+    private static final java.util.concurrent.ExecutorService PROBE_EXECUTOR =
+            java.util.concurrent.Executors.newSingleThreadExecutor(
+                    new java.util.concurrent.ThreadFactory() {
+                        @Override public Thread newThread(Runnable r) {
+                            Thread t = new Thread(r, "MiUMS-expiry-probe");
+                            t.setDaemon(true);
+                            return t;
+                        }
+                    });
     private static final android.os.Handler TIMER = new android.os.Handler(android.os.Looper.getMainLooper()) {
         @Override public void handleMessage(android.os.Message message) {
             expire((ServiceState) message.obj);
@@ -104,7 +117,7 @@ public final class VirtualUmsProvider extends ContentProvider {
     };
     private static Context sContext;
 
-    private static boolean expireLocked(ServiceState state, long now) {
+    private static boolean expireLocked(final ServiceState state, long now) {
         if (sContext == null || !state.active) return false;
         long delay = state.deadline - now;
         TIMER.removeMessages(0, state);
@@ -115,12 +128,58 @@ public final class VirtualUmsProvider extends ContentProvider {
         HostDeathLink link = HOST_LINKS.get(state.slot);
         if (link != null && link.binder.isBinderAlive() && !state.terminal
                 && state.lastTtlMs > 10000L) {
-            long newDeadline = now + state.business.maxTtlMs();
-            state.deadline = newDeadline;
-            persistState(sContext, state, false);
-            TIMER.sendMessageDelayed(TIMER.obtainMessage(0, state), newDeadline - now);
-            Log.i(TAG, "host alive, renewed sid=" + state.slot.serviceId + " slot=" + state.slot.index);
-            return false;
+            if (PROBING_SLOTS.add(state.slot)) {
+                final IBinder binder = link.binder;
+                final String expectedSession = state.navSessionId == null ? "" : state.navSessionId;
+                final long expectedDecisionTime = state.decisionTime;
+                final long expectedGeneration = state.generation;
+                state.deadline = now + EXPIRY_PROBE_GRACE_MS;
+                TIMER.sendMessageDelayed(TIMER.obtainMessage(0, state), EXPIRY_PROBE_GRACE_MS);
+                PROBE_EXECUTOR.execute(new Runnable() {
+                    @Override public void run() {
+                        boolean cleared = false;
+                        try {
+                            NavProbeProtocol.ProbeResult pr =
+                                    NavProbeProtocol.probe(binder, expectedSession);
+                            boolean keep = pr.alive && pr.active
+                                    && (expectedSession.isEmpty() || expectedSession.equals(pr.navSessionId));
+                            synchronized (STATE_LOCK) {
+                                if (!state.active
+                                        || state.decisionTime != expectedDecisionTime
+                                        || state.generation != expectedGeneration
+                                        || !expectedSession.equals(state.navSessionId == null ? "" : state.navSessionId)) {
+                                    return;
+                                }
+                                TIMER.removeMessages(0, state);
+                                if (keep) {
+                                    long doneNow = System.currentTimeMillis();
+                                    long newDeadline = doneNow + state.business.maxTtlMs();
+                                    state.deadline = newDeadline;
+                                    persistState(sContext, state, false);
+                                    TIMER.sendMessageDelayed(TIMER.obtainMessage(0, state), newDeadline - doneNow);
+                                    Log.i(TAG, "expiry probe kept sid=" + state.slot.serviceId
+                                            + " slot=" + state.slot.index
+                                            + " session=" + expectedSession);
+                                } else {
+                                    Log.i(TAG, "expiry probe cleared sid=" + state.slot.serviceId
+                                            + " slot=" + state.slot.index
+                                            + " alive=" + pr.alive + " active=" + pr.active
+                                            + " session=" + expectedSession);
+                                    resetState(sContext, state);
+                                    cleared = true;
+                                }
+                            }
+                            if (cleared) {
+                                notifyDecision(sContext);
+                            }
+                        } finally {
+                            PROBING_SLOTS.remove(state.slot);
+                        }
+                    }
+                });
+                return false;
+            }
+            // Probe already running past the 10s grace window: treat as hung/stale and reset.
         }
         resetState(sContext, state);
         return true;
@@ -173,6 +232,14 @@ public final class VirtualUmsProvider extends ContentProvider {
             return;
         }
         try {
+            File marker = new File(context.getFilesDir(), DISABLED_MARKER);
+            if (enabled) {
+                if (marker.exists()) marker.delete();
+            } else {
+                File dir = marker.getParentFile();
+                if (dir != null && !dir.exists()) dir.mkdirs();
+                marker.createNewFile();
+            }
             ComponentName component = new ComponentName(context, VirtualUmsProvider.class);
             int state = enabled ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
                     : PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
@@ -194,8 +261,13 @@ public final class VirtualUmsProvider extends ContentProvider {
         if (context == null) {
             return false;
         }
-        SharedPreferences prefs = context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE);
-        return prefs.getBoolean("enabled", true) && prefs.getBoolean(NATIVE_KEY, false);
+        try {
+            if (new File(context.getFilesDir(), DISABLED_MARKER).exists()) {
+                return false;
+            }
+        } catch (Throwable ignored) {
+        }
+        return true;
     }
 
     private boolean isDecisionAuthority(Uri uri) {
@@ -467,6 +539,9 @@ public final class VirtualUmsProvider extends ContentProvider {
             String nKey = input.optString("notificationKey", "");
             if (nKey == null) nKey = "";
             nKey = nKey.trim();
+            String navSessionId = input.optString("navSessionId", "");
+            if (navSessionId == null) navSessionId = "";
+            navSessionId = navSessionId.trim();
             IBinder hostToken = extras == null ? null : extras.getBinder("hostToken");
             UmsBusiness.Frame frame = state.business.accept(uiData);
             long now = System.currentTimeMillis();
@@ -489,6 +564,11 @@ public final class VirtualUmsProvider extends ContentProvider {
                     String previous = state.instanceId();
                     restart = state.update(frame, uiData, digest, now, deadline);
                     state.notificationKey = nKey;
+                    if (!navSessionId.isEmpty()) {
+                        state.navSessionId = navSessionId;
+                    } else if (!nKey.isEmpty()) {
+                        state.navSessionId = "";
+                    }
                     if (restart && !previous.isEmpty()) SUBSCRIPTIONS.closeService(state.slot.serviceId, previous);
                     persistState(getContext(), state, false);
                 }
@@ -776,11 +856,112 @@ public final class VirtualUmsProvider extends ContentProvider {
         return result.toString();
     }
 
+    private static final String KEY_LAST_TRANSPORT_UUID = "last_transport_uuid";
+    private static final long RESTART_SYNC_GRACE_MS = 8000L;
+
+    private static final class PendingProbe {
+        final ServiceState state;
+        final IBinder binder;
+        final String expectedSessionId;
+
+        PendingProbe(ServiceState state, IBinder binder, String expectedSessionId) {
+            this.state = state;
+            this.binder = binder;
+            this.expectedSessionId = expectedSessionId;
+        }
+    }
+
+    private Bundle handleTransportHello(Bundle extras) {
+        Bundle out = new Bundle();
+        String transportUuid = extras == null ? "" : extras.getString("transportUuid", "");
+        if (transportUuid == null || transportUuid.trim().isEmpty()) {
+            out.putBoolean("result", false);
+            return out;
+        }
+        transportUuid = transportUuid.trim();
+        Context ctx = getContext();
+        SharedPreferences prefs = ctx == null ? null
+                : ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE);
+        String previousUuid = prefs == null ? "" : prefs.getString(KEY_LAST_TRANSPORT_UUID, "");
+        boolean restarted = !previousUuid.isEmpty() && !previousUuid.equals(transportUuid);
+        if (prefs != null && !transportUuid.equals(previousUuid)) {
+            prefs.edit().putString(KEY_LAST_TRANSPORT_UUID, transportUuid).commit();
+        }
+        ArrayList<String> clearedSlots = new ArrayList<>();
+        ArrayList<String> syncPackages = new ArrayList<>();
+        Set<String> syncPkgSet = new HashSet<>();
+        boolean changed = false;
+        if (restarted) {
+            Log.i(TAG, "transport restarted prev=" + previousUuid + " cur=" + transportUuid);
+            long now = System.currentTimeMillis();
+            ArrayList<PendingProbe> probes = new ArrayList<>();
+            // 第 1 段：持锁仅拷贝待探测列表与设置宽限期，绝不在锁内发起跨进程 transact
+            synchronized (STATE_LOCK) {
+                for (ServiceState state : STATES.values()) {
+                    if (!state.active) continue;
+                    HostDeathLink link = HOST_LINKS.get(state.slot);
+                    if (link != null) {
+                        probes.add(new PendingProbe(state, link.binder, state.navSessionId));
+                    } else if (state.navSessionId != null && !state.navSessionId.isEmpty()) {
+                        String syncPkg = state.business.syncPackage();
+                        if (syncPkg != null && !syncPkg.isEmpty() && syncPkgSet.add(syncPkg)) {
+                            syncPackages.add(syncPkg);
+                        }
+                        long graceDeadline = now + RESTART_SYNC_GRACE_MS;
+                        if (state.deadline > graceDeadline) {
+                            state.deadline = graceDeadline;
+                            persistState(ctx, state, false);
+                            TIMER.removeMessages(0, state);
+                            TIMER.sendMessageDelayed(
+                                    TIMER.obtainMessage(0, state), RESTART_SYNC_GRACE_MS);
+                        }
+                    }
+                }
+            }
+            // 第 2 段：无锁执行跨进程 Binder 活卡审查，防止冻结的目标进程拖死整个 :ums
+            ArrayList<PendingProbe> deadProbes = new ArrayList<>();
+            for (PendingProbe item : probes) {
+                NavProbeProtocol.ProbeResult pr =
+                        NavProbeProtocol.probe(item.binder, item.expectedSessionId);
+                boolean sessionMismatch = !item.expectedSessionId.isEmpty()
+                        && !item.expectedSessionId.equals(pr.navSessionId);
+                if (!pr.alive || !pr.active || sessionMismatch) {
+                    Log.i(TAG, "probe cleared sid=" + item.state.slot.serviceId
+                            + " alive=" + pr.alive + " active=" + pr.active
+                            + " mismatch=" + sessionMismatch);
+                    deadProbes.add(item);
+                } else {
+                    Log.i(TAG, "probe kept sid=" + item.state.slot.serviceId
+                            + " session=" + item.expectedSessionId);
+                }
+            }
+            // 第 3 段：重新加锁二次校验状态未被新帧接管，再清理失效槽位
+            if (!deadProbes.isEmpty()) {
+                synchronized (STATE_LOCK) {
+                    for (PendingProbe item : deadProbes) {
+                        if (!item.state.active) continue;
+                        if (!item.expectedSessionId.equals(item.state.navSessionId)) continue;
+                        resetState(ctx, item.state);
+                        clearedSlots.add(item.state.slot.storageId);
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) notifyDecision(ctx);
+        }
+        out.putBoolean("result", true);
+        out.putBoolean("restarted", restarted);
+        out.putStringArrayList("clearedSlots", clearedSlots);
+        out.putStringArrayList("syncPackages", syncPackages);
+        return out;
+    }
+
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
         if (!permitted(false) || !nativeEnabled()) {
             return null;
         }
+        if ("miumsTransportHello".equals(method)) return handleTransportHello(extras);
         if ("miumsSetState".equals(method)) return applyState(arg, extras);
         if ("miumsReconcileNotifications".equals(method)) return reconcileNotifications(extras);
         if ("miumsGetState".equals(method) || "miumsClear".equals(method) || "miumsRefresh".equals(method)) {

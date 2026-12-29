@@ -171,7 +171,7 @@ final class TravelSeedlingData {
 
         final boolean ended = statusTitle.contains("已到达") || statusTitle.contains("已结束")
                 || statusTitle.contains("已取消") || statusTitle.contains("已退票")
-                || statusTitle.contains("已降落");
+                || statusTitle.contains("退票成功") || statusTitle.contains("已降落");
 
         final String resolvedTitle = statusTitle.isEmpty() ? (isFlight ? "航班提醒" : "行程提醒") : statusTitle;
 
@@ -213,6 +213,7 @@ final class TravelSeedlingData {
         final JSONObject options = new JSONObject();
         options.put("pageId", PAGE_INDEX);
         options.put("isMilestone", true);
+        options.put("grade", 4);
         options.put("requestHideStatusBar", false);
         options.put("importance", 4);
         options.put("dataSourcePkgName", safe(dataSourcePkg));

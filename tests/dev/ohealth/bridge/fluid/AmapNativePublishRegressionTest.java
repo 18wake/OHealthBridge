@@ -111,10 +111,10 @@ public final class AmapNativePublishRegressionTest {
         check(!publish.contains("if (t.end || post == null || remove == null) return;"),
                 "retry skipped without compat channel");
         String failure = section(publish, "boolean firstFailure = nativePending == null;",
-                "if (t.end) {");
+                "cancelNativeRetry();");
         String startRetry = braceBlock(failure, "if (!t.end) {");
         check(failure.contains("nativePending = change;"), "failure keeps latest frame");
-        check(failure.contains("if (nativeRetry.arm(now))"), "retry is armed before compat check");
+        check(failure.contains("if (nativeRetry.arm(now))"), "retry is armed before return");
         check(startRetry.contains("nativePending = change;")
                         && startRetry.contains("if (nativeRetry.arm(now))")
                         && startRetry.contains("mainHandler.postDelayed(nativeRetryTask, delay);"),
@@ -126,42 +126,17 @@ public final class AmapNativePublishRegressionTest {
                         && failure.indexOf("nativePending = change;", pending + 1) < 0,
                 "end frames never arm or replace start retry");
 
-        // 重试耗尽且无兼容通道：先返回，不清原生卡，不进入会锁死新帧的 compatFallback。
-        int noCompat = failure.indexOf("if (post == null || remove == null) return;");
-        int clear = failure.indexOf("NavigationDelegate.clear();");
-        int fallback = failure.indexOf("compatFallback = true;");
-        check(noCompat >= 0 && clear > noCompat && fallback > noCompat,
-                "no channel exhaustion must return before clear/fallback");
-        check(!failure.substring(0, noCompat).contains("NavigationDelegate.clear()"),
-                "no clear before no-channel return");
+        // 纯 MiUMS：旧 doInject 兼容回退已彻底移除。
+        check(!source.contains("compatFallback"), "compatFallback removed");
+        check(!source.contains("applyTripCard("), "applyTripCard removed");
+        check(!source.contains("applyNavigation("), "applyNavigation removed");
+        check(!source.contains("nativeTransit("), "nativeTransit removed");
 
-        // 兼容回退只走专用公交卡；结束和轮次变化完整撤销兼容公交卡。
-        check(failure.contains("compatTransitFallback = t.type == AmapSceneSource.TRANSIT && !t.end;"),
-                "track transit compat fallback");
-        String fallbackBranch = section(publish, "if (t.end) {", "} catch (ReflectiveOperationException");
-        check(fallbackBranch.contains("if (t.type == AmapSceneSource.TRANSIT) {"),
-                "transit branch exists");
-        String transitBranch = section(fallbackBranch, "} else if (t.type == AmapSceneSource.TRANSIT) {",
-                "} else {");
-        check(transitBranch.contains("applyTripCard(t, null);"), "transit uses applyTripCard");
-        check(!transitBranch.contains("applyNavigation("), "transit never uses drive navigation");
-        check(!publish.contains("nativeTransit("), "publishNative never resets session via nativeTransit");
-        check(publish.contains("if (compatTransitFallback) withdrawTrip(TRANSIT_CARD_ID, true);"),
-                "round change withdraws compat transit card");
-        String endBranch = section(fallbackBranch, "if (t.end) {", "} else if (t.type == AmapSceneSource.TRANSIT)");
-        check(endBranch.contains("withdrawTrip(TRANSIT_CARD_ID, true);"),
-                "transit end withdraws compat transit card");
-
-        // 驾驶分支保留。
-        String driveBranch = braceBlock(fallbackBranch, "} else {");
-        check(driveBranch.contains("applyNavigation(NATIVE_DRIVE_KEY"), "drive compat preserved");
-
-        // 原生发布始终优先，失败后才进入兼容回退。
-        int localPublish = publish.indexOf("if (!compatFallback) {");
+        // 原生发布始终优先，结束帧直接清理重试。
         int delegate = publish.indexOf("NavigationDelegate.publish(");
-        int fallbackAssign = publish.indexOf("compatFallback = true;");
-        check(localPublish >= 0 && delegate > localPublish && fallbackAssign > delegate,
-                "NavigationDelegate.publish stays first");
+        int cancelAfter = publish.indexOf("cancelNativeRetry();", delegate);
+        check(delegate >= 0 && cancelAfter > delegate,
+                "NavigationDelegate.publish stays first and clears retry");
         System.out.println("AmapNativePublishRegressionTest checks=" + checks);
     }
 }

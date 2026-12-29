@@ -88,6 +88,8 @@ public final class BaiduTransitHook {
             "com.baidu.baidumaps.desktopwidget.walkinfo.BusOemRealtimeInfo";
     private static final String CLS_BUS_OEM_GUIDE_MANAGER =
             "com.baidu.baidumaps.route.busnavi.oem.BusOemGuideManager";
+    private static final String CLS_BUS_POSITION_MANAGER =
+            "com.baidu.baidumaps.route.bus.position.BusPositionManager";
     private static final String CLS_BSD_WIDGET2 =
             "com.baidu.baidumaps.route.bus.detail2.BSDWidget2";
     private static final String CLS_BSD_TIMER_CALLBACK =
@@ -119,7 +121,93 @@ public final class BaiduTransitHook {
             "com.baidu.walknavi.WNavigator";
 
     static final int MAX_PAYLOAD = 380_000;
-    private static final android.os.Binder HOST_TOKEN = new android.os.Binder();
+    private static final Object PROBE_LOCK = new Object();
+
+    private static final class ActiveSession {
+        final String mainScene;
+        final String navSessionId;
+        String scene = "";
+        int type = -1;
+        String payload = "";
+        String proc = "";
+        XposedInterface xp;
+
+        ActiveSession(String mainScene, String navSessionId) {
+            this.mainScene = mainScene;
+            this.navSessionId = navSessionId;
+        }
+    }
+
+    private static final Map<String, ActiveSession> ACTIVE_SESSIONS =
+            new java.util.LinkedHashMap<String, ActiveSession>();
+    private static final AtomicBoolean sSyncReceiverRegistered = new AtomicBoolean(false);
+    private static final android.os.Handler PROBE_HANDLER =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
+    private static final android.os.Binder HOST_TOKEN = new android.os.Binder() {
+        @Override
+        protected boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply,
+                                     int flags) throws android.os.RemoteException {
+            if (dev.ohealth.bridge.miums.NavProbeProtocol.dispatchProbeTransact(
+                    code, data, reply, new dev.ohealth.bridge.miums.NavProbeProtocol.ProbeHandler() {
+                        @Override
+                        public String onProbe(String expectedSessionId) {
+                            final String matchedMainScene;
+                            final String matchedSessionId;
+                            synchronized (PROBE_LOCK) {
+                                ActiveSession matched = findActiveSessionLocked(expectedSessionId);
+                                if (matched != null) {
+                                    matchedMainScene = matched.mainScene;
+                                    matchedSessionId = matched.navSessionId;
+                                } else {
+                                    matchedMainScene = "";
+                                    matchedSessionId = "";
+                                }
+                            }
+                            if (!matchedSessionId.isEmpty()) {
+                                PROBE_HANDLER.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        repushSession(matchedMainScene, "probe");
+                                    }
+                                });
+                            }
+                            return matchedSessionId;
+                        }
+                    })) {
+                return true;
+            }
+            return super.onTransact(code, data, reply, flags);
+        }
+    };
+
+    private static ActiveSession findActiveSessionLocked(String expectedSessionId) {
+        if (ACTIVE_SESSIONS.isEmpty()) {
+            return null;
+        }
+        if (expectedSessionId != null && !expectedSessionId.isEmpty()) {
+            for (ActiveSession s : ACTIVE_SESSIONS.values()) {
+                if (expectedSessionId.equals(s.navSessionId)) {
+                    return s;
+                }
+            }
+            return null;
+        }
+        for (ActiveSession s : ACTIVE_SESSIONS.values()) {
+            return s;
+        }
+        return null;
+    }
+
+    private static String mainSceneFor(String scene) {
+        if (SCENE_WALK_TRAFFIC.equals(scene)) {
+            return SCENE_WALK;
+        }
+        if (SCENE_CAR_TRAFFIC.equals(scene)) {
+            return SCENE_CAR;
+        }
+        return (scene == null || scene.isEmpty()) ? "unknown" : scene;
+    }
 
     private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
     private static volatile Context sAppContext;
@@ -402,6 +490,8 @@ public final class BaiduTransitHook {
                                 sBusNavActive = true;
                                 sPendingInitialRealtime = true;
                                 sLastOemRealtimeJson = "";
+                                sLastBusRouteIndex = 0;
+                                resetBsdlState();
                                 scheduleRtBusKeepalive(xp);
                             } else if (type == 3) {
                                 sBusNavActive = true;
@@ -416,10 +506,17 @@ public final class BaiduTransitHook {
                             } else if (type == 8 || type == 11 || type == 12) {
                                 sBusNavActive = false;
                                 sPendingInitialRealtime = false;
+                                sLastBusRouteIndex = 0;
+                                resetBsdlState();
                                 stopRtBusKeepalive();
                             }
-                            final String json = serializeJson(toJson, info);
+                            String json = serializeJson(toJson, info);
                             if (json != null && !json.isEmpty()) {
+                                if (type == 2) {
+                                    updateLastBusRouteIndex(json);
+                                } else if (type == 3) {
+                                    json = enrichBindDataWithHasPassed(cl, json, xp);
+                                }
                                 sendToOHealth(SCENE_BUS, type, json, proc, xp);
                             }
                         }
@@ -455,6 +552,363 @@ public final class BaiduTransitHook {
     private static volatile int sSavedBusStepIndex = 0;
     private static volatile Method sFindBusStepsMethod;
     private static volatile Method sProcessPushRtMethod;
+    private static final class BindBsdlSnapshot {
+        final int routeIndex;
+        final int stepIndex;
+        final int stationIndexInStep;
+        final boolean hasPassedForBsdl;
+        final long updatedElapsedMs;
+
+        BindBsdlSnapshot(int routeIndex, int stepIndex, int stationIndexInStep,
+                         boolean hasPassedForBsdl, long updatedElapsedMs) {
+            this.routeIndex = routeIndex;
+            this.stepIndex = stepIndex;
+            this.stationIndexInStep = stationIndexInStep;
+            this.hasPassedForBsdl = hasPassedForBsdl;
+            this.updatedElapsedMs = updatedElapsedMs;
+        }
+    }
+
+    private static final long BSDL_SNAPSHOT_MAX_AGE_MS = 15_000L;
+    private static final long BSDL_PASSED_HOLD_MS = 3_000L;
+    private static final long BSDL_PASSED_MAX_GAP_MS = 10_000L;
+    private static final Object BSDL_LOCK = new Object();
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, BindBsdlSnapshot> sLatestBsdlByRoute =
+            new java.util.concurrent.ConcurrentHashMap<Integer, BindBsdlSnapshot>();
+    private static volatile Field sBusOemRouteIndexField;
+    private static volatile Method sStationGetIndexInStep;
+    private static String sLastBusBindJson = "";
+    private static int sLastBusBindStepIndex = -1;
+    private static boolean sLastBusBindSentConfirmed = false;
+    private static int sPassedHoldStepIndex = -1;
+    private static long sPassedHoldSinceMs = 0L;
+    private static long sPassedHoldLastMs = 0L;
+    private static String sLastLoggedBsdlDiag = "";
+
+    private static volatile int sLastBusRouteIndex = 0;
+    private static volatile Method sPosMgrGetInstance;
+    private static volatile Method sPosMgrGetResult;
+    private static volatile Field sPosResultMapField;
+    private static volatile Method sBindDataGetStepIndex;
+    private static volatile Method sBindDataGetStationBean;
+    private static volatile Method sStationGetHasPassedForBsdl;
+
+    private static void resetBsdlState() {
+        sLatestBsdlByRoute.clear();
+        synchronized (BSDL_LOCK) {
+            sLastBusBindJson = "";
+            sLastBusBindStepIndex = -1;
+            sLastBusBindSentConfirmed = false;
+            sPassedHoldStepIndex = -1;
+            sPassedHoldSinceMs = 0L;
+            sPassedHoldLastMs = 0L;
+            sLastLoggedBsdlDiag = "";
+        }
+    }
+
+    private static int readActiveBusRouteIndex() {
+        final Field f = sBusOemRouteIndexField;
+        if (f != null) {
+            try {
+                final int r = f.getInt(null);
+                if (r >= 0) {
+                    return r;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return sLastBusRouteIndex;
+    }
+
+    private static String patchBindJsonHasPassed(String json, boolean passed, boolean confirmed) {
+        if (json == null || json.isEmpty()) {
+            return json;
+        }
+        try {
+            final JSONObject root = new JSONObject(json);
+            final JSONObject bind = root.optJSONObject("extBindDataInfo");
+            if (bind == null) {
+                return json;
+            }
+            bind.put("has_passed_for_bsdl", passed);
+            if (confirmed) {
+                bind.put("has_passed_confirmed", true);
+            }
+            return root.toString();
+        } catch (Throwable ignored) {
+            return json;
+        }
+    }
+
+    private static void handleBusOemBindDataUpdate(Object bindData, Object routeIdxObj,
+                                                   String proc, XposedInterface xp) {
+        if (bindData == null || !(routeIdxObj instanceof Integer)) {
+            return;
+        }
+        final int routeIdx = ((Integer) routeIdxObj).intValue();
+        final int stepIndex;
+        final Object station;
+        final Boolean passed;
+        final int stationIdx;
+        try {
+            stepIndex = invokeGetStepIndex(bindData);
+            if (stepIndex < 0) {
+                return;
+            }
+            station = invokeGetBindStationBean(bindData);
+            if (station == null) {
+                return;
+            }
+            passed = invokeGetHasPassedForBsdl(station);
+            if (passed == null) {
+                return;
+            }
+            stationIdx = invokeGetStationIndexInStep(station);
+        } catch (Throwable ignored) {
+            return;
+        }
+        final long nowMs = android.os.SystemClock.elapsedRealtime();
+        sLatestBsdlByRoute.put(Integer.valueOf(routeIdx),
+                new BindBsdlSnapshot(routeIdx, stepIndex, stationIdx, passed.booleanValue(), nowMs));
+        final int activeRouteIdx = readActiveBusRouteIndex();
+        if (!sBusNavActive || routeIdx != activeRouteIdx) {
+            return;
+        }
+        String repushJson = null;
+        synchronized (BSDL_LOCK) {
+            if (stepIndex != sPassedHoldStepIndex) {
+                sPassedHoldStepIndex = stepIndex;
+                sPassedHoldSinceMs = 0L;
+                sPassedHoldLastMs = 0L;
+            }
+            if (stationIdx == 0 && passed.booleanValue()) {
+                if (sPassedHoldSinceMs <= 0L
+                        || sPassedHoldLastMs <= 0L
+                        || nowMs < sPassedHoldLastMs
+                        || (nowMs - sPassedHoldLastMs) > BSDL_PASSED_MAX_GAP_MS) {
+                    sPassedHoldSinceMs = nowMs;
+                    sPassedHoldLastMs = nowMs;
+                } else {
+                    sPassedHoldLastMs = nowMs;
+                    if ((nowMs - sPassedHoldSinceMs) > BSDL_PASSED_HOLD_MS
+                            && sLastBusBindStepIndex == stepIndex
+                            && !sLastBusBindSentConfirmed
+                            && !sLastBusBindJson.isEmpty()) {
+                        sLastBusBindSentConfirmed = true;
+                        repushJson = sLastBusBindJson;
+                    }
+                }
+            } else if (stationIdx == 0) {
+                sPassedHoldSinceMs = 0L;
+                sPassedHoldLastMs = 0L;
+            }
+        }
+        if (repushJson != null) {
+            final String patched = patchBindJsonHasPassed(repushJson, true, true);
+            xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] repush confirmed boarding step=" + stepIndex);
+            sendToOHealth(SCENE_BUS, 3, patched, proc, xp);
+        }
+    }
+
+    private static void updateLastBusRouteIndex(String json) {
+        try {
+            final JSONObject root = new JSONObject(json);
+            final JSONObject overview = root.optJSONObject("overviewInfo");
+            if (overview != null && overview.has("route_index")) {
+                sLastBusRouteIndex = overview.optInt("route_index", sLastBusRouteIndex);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String enrichBindDataWithHasPassed(ClassLoader cl, String json,
+                                                      XposedInterface xp) {
+        if (cl == null || json == null || json.isEmpty()) {
+            return json;
+        }
+        try {
+            final JSONObject root = new JSONObject(json);
+            final JSONObject bind = root.optJSONObject("extBindDataInfo");
+            if (bind == null) {
+                return json;
+            }
+            final int stepIndex = bind.optInt("step_index", -1);
+            if (stepIndex < 0) {
+                return json;
+            }
+            final int activeRoute = readActiveBusRouteIndex();
+            final long nowMs = android.os.SystemClock.elapsedRealtime();
+            Boolean passed = null;
+            final BindBsdlSnapshot exactSnap = sLatestBsdlByRoute.get(Integer.valueOf(activeRoute));
+            if (exactSnap != null
+                    && exactSnap.stepIndex == stepIndex
+                    && nowMs >= exactSnap.updatedElapsedMs
+                    && (nowMs - exactSnap.updatedElapsedMs) < BSDL_SNAPSHOT_MAX_AGE_MS) {
+                passed = Boolean.valueOf(exactSnap.hasPassedForBsdl);
+            }
+            if (passed == null) {
+                for (BindBsdlSnapshot snap : sLatestBsdlByRoute.values()) {
+                    if (snap != null
+                            && snap.stepIndex == stepIndex
+                            && nowMs >= snap.updatedElapsedMs
+                            && (nowMs - snap.updatedElapsedMs) < BSDL_SNAPSHOT_MAX_AGE_MS) {
+                        passed = Boolean.valueOf(snap.hasPassedForBsdl);
+                        break;
+                    }
+                }
+            }
+            if (passed == null) {
+                passed = readHasPassedForBsdl(cl, activeRoute, stepIndex);
+            }
+            final String outJson;
+            final String diagToLog;
+            synchronized (BSDL_LOCK) {
+                final boolean confirmed = Boolean.TRUE.equals(passed)
+                        && sPassedHoldStepIndex == stepIndex
+                        && sPassedHoldSinceMs > 0L
+                        && sPassedHoldLastMs > 0L
+                        && nowMs >= sPassedHoldLastMs
+                        && (nowMs - sPassedHoldLastMs) <= BSDL_PASSED_MAX_GAP_MS
+                        && (nowMs - sPassedHoldSinceMs) > BSDL_PASSED_HOLD_MS;
+                if (passed != null) {
+                    bind.put("has_passed_for_bsdl", passed.booleanValue());
+                }
+                if (confirmed) {
+                    bind.put("has_passed_confirmed", true);
+                }
+                outJson = root.toString();
+                sLastBusBindJson = outJson;
+                sLastBusBindStepIndex = stepIndex;
+                sLastBusBindSentConfirmed = confirmed;
+                final String diag = "[BAIDU_GUIDE] bind bsdl step=" + stepIndex
+                        + " route=" + activeRoute
+                        + " passed=" + passed
+                        + " confirmed=" + confirmed;
+                if (!diag.equals(sLastLoggedBsdlDiag)) {
+                    sLastLoggedBsdlDiag = diag;
+                    diagToLog = diag;
+                } else {
+                    diagToLog = null;
+                }
+            }
+            if (diagToLog != null && xp != null) {
+                xp.log(Log.INFO, TAG, diagToLog);
+            }
+            return outJson;
+        } catch (Throwable ignored) {
+            return json;
+        }
+    }
+
+    private static Boolean readHasPassedForBsdl(ClassLoader cl, int routeIndex, int stepIndex) {
+        try {
+            Method getInst = sPosMgrGetInstance;
+            Method getResult = sPosMgrGetResult;
+            if (getInst == null || getResult == null) {
+                final Class<?> mgrCls = Class.forName(CLS_BUS_POSITION_MANAGER, false, cl);
+                getInst = mgrCls.getMethod("getInstance");
+                getResult = mgrCls.getMethod("getPositionResult");
+                getInst.setAccessible(true);
+                getResult.setAccessible(true);
+                sPosMgrGetInstance = getInst;
+                sPosMgrGetResult = getResult;
+            }
+            final Object mgr = getInst.invoke(null);
+            if (mgr == null) {
+                return null;
+            }
+            final Object posResult = getResult.invoke(mgr);
+            if (posResult == null) {
+                return null;
+            }
+            Field mapField = sPosResultMapField;
+            if (mapField == null) {
+                mapField = posResult.getClass().getDeclaredField("mPositionResultHashMap");
+                mapField.setAccessible(true);
+                sPosResultMapField = mapField;
+            }
+            final Object mapObj = mapField.get(posResult);
+            if (!(mapObj instanceof Map<?, ?>)) {
+                return null;
+            }
+            final Map<?, ?> map = (Map<?, ?>) mapObj;
+            if (map.isEmpty()) {
+                return null;
+            }
+            Object bindData = map.get(Integer.valueOf(routeIndex));
+            if (bindData != null) {
+                final int bdStep = invokeGetStepIndex(bindData);
+                if (bdStep != stepIndex) {
+                    bindData = null;
+                }
+            }
+            if (bindData == null) {
+                for (Object cand : map.values()) {
+                    if (cand != null && invokeGetStepIndex(cand) == stepIndex) {
+                        bindData = cand;
+                        break;
+                    }
+                }
+            }
+            if (bindData == null) {
+                return null;
+            }
+            final Object station = invokeGetBindStationBean(bindData);
+            if (station == null) {
+                return null;
+            }
+            return invokeGetHasPassedForBsdl(station);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static int invokeGetStepIndex(Object bindData) throws Exception {
+        Method m = sBindDataGetStepIndex;
+        if (m == null) {
+            m = bindData.getClass().getMethod("getStepIndex");
+            m.setAccessible(true);
+            sBindDataGetStepIndex = m;
+        }
+        final Object v = m.invoke(bindData);
+        return (v instanceof Integer) ? ((Integer) v).intValue() : -1;
+    }
+
+    private static Object invokeGetBindStationBean(Object bindData) throws Exception {
+        Method m = sBindDataGetStationBean;
+        if (m == null) {
+            m = bindData.getClass().getMethod("getBindStationBean");
+            m.setAccessible(true);
+            sBindDataGetStationBean = m;
+        }
+        return m.invoke(bindData);
+    }
+
+    private static Boolean invokeGetHasPassedForBsdl(Object station) throws Exception {
+        Method m = sStationGetHasPassedForBsdl;
+        if (m == null) {
+            m = station.getClass().getMethod("getHasPassedForBSDL");
+            m.setAccessible(true);
+            sStationGetHasPassedForBsdl = m;
+        }
+        final Object ret = m.invoke(station);
+        return (ret instanceof Boolean) ? (Boolean) ret : null;
+    }
+
+    private static int invokeGetStationIndexInStep(Object station) {
+        try {
+            Method m = sStationGetIndexInStep;
+            if (m == null) {
+                m = station.getClass().getMethod("getStationIndexInStep");
+                m.setAccessible(true);
+                sStationGetIndexInStep = m;
+            }
+            final Object v = m.invoke(station);
+            return (v instanceof Integer) ? ((Integer) v).intValue() : -1;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
 
     private static void hookBusOemRealtime(ClassLoader cl, final String proc, final XposedInterface xp) {
         try {
@@ -527,6 +981,12 @@ public final class BaiduTransitHook {
             final Field instField = cls.getDeclaredField("INSTANCE");
             instField.setAccessible(true);
             sBusOemGuideInstance = instField.get(null);
+            try {
+                final Field rIdxField = cls.getDeclaredField("mRouteIndex");
+                rIdxField.setAccessible(true);
+                sBusOemRouteIndexField = rIdxField;
+            } catch (Throwable ignored) {
+            }
 
             final Method onRt = cls.getDeclaredMethod("onRealtimeInfo");
             onRt.setAccessible(true);
@@ -541,6 +1001,23 @@ public final class BaiduTransitHook {
                             && cand.getParameterCount() == 1) {
                         cand.setAccessible(true);
                         sProcessPushRtMethod = cand;
+                    } else if ("onBindDataUpdate".equals(cand.getName())
+                            && cand.getParameterCount() == 2
+                            && cand.getParameterTypes()[1] == int.class) {
+                        cand.setAccessible(true);
+                        xp.hook(cand).intercept(new XposedInterface.Hooker() {
+                            @Override
+                            public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                                try {
+                                    handleBusOemBindDataUpdate(
+                                            chain.getArg(0), chain.getArg(1), proc, xp);
+                                } catch (Throwable ignored) {
+                                }
+                                return chain.proceed();
+                            }
+                        });
+                        xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc
+                                + "] hooked BusOemGuideManager#onBindDataUpdate");
                     } else if ("access$setLeg$p".equals(cand.getName())
                             && cand.getParameterCount() == 1) {
                         cand.setAccessible(true);
@@ -1466,11 +1943,115 @@ public final class BaiduTransitHook {
         return json;
     }
 
+    private static void ensureSyncReceiver(Context ctx) {
+        if (ctx == null || !sSyncReceiverRegistered.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            final android.content.BroadcastReceiver receiver = new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null
+                            || !dev.ohealth.bridge.miums.NavProbeProtocol.ACTION_REQUEST_SYNC
+                                    .equals(intent.getAction())) {
+                        return;
+                    }
+                    repushAllSessions("request_sync");
+                }
+            };
+            final android.content.IntentFilter filter = new android.content.IntentFilter(
+                    dev.ohealth.bridge.miums.NavProbeProtocol.ACTION_REQUEST_SYNC);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ctx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                ctx.registerReceiver(receiver, filter);
+            }
+        } catch (Throwable ignored) {
+            sSyncReceiverRegistered.set(false);
+        }
+    }
+
+    private static void repushSession(String mainScene, String reason) {
+        final String scene;
+        final int type;
+        final String payload;
+        final String proc;
+        final XposedInterface xp;
+        final String sessionId;
+        synchronized (PROBE_LOCK) {
+            ActiveSession s = ACTIVE_SESSIONS.get(mainScene);
+            if (s == null || s.payload.isEmpty()) {
+                return;
+            }
+            scene = s.scene;
+            type = s.type;
+            payload = s.payload;
+            proc = s.proc;
+            xp = s.xp;
+            sessionId = s.navSessionId;
+        }
+        if (xp != null) {
+            xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] repush session reason=" + reason
+                    + " scene=" + scene + " session=" + sessionId);
+            sendToOHealth(scene, type, payload, proc, xp);
+        }
+    }
+
+    private static void repushAllSessions(String reason) {
+        final List<String> keys;
+        synchronized (PROBE_LOCK) {
+            keys = new ArrayList<String>(ACTIVE_SESSIONS.keySet());
+        }
+        for (String key : keys) {
+            repushSession(key, reason);
+        }
+    }
+
     private static void sendToOHealth(String scene, int type, String payload,
                                       String proc, XposedInterface xp) {
         final Context ctx = resolveContext();
         if (ctx == null) {
             return;
+        }
+        ensureSyncReceiver(ctx);
+        final String sessionId;
+        synchronized (PROBE_LOCK) {
+            if (SCENE_END.equals(scene)) {
+                boolean endAll = END_ALL.equals(payload)
+                        || (payload != null && payload.contains("\"scene\":\"*\""));
+                String endedSession = "";
+                if (endAll) {
+                    ACTIVE_SESSIONS.clear();
+                } else if (payload != null) {
+                    java.util.Iterator<Map.Entry<String, ActiveSession>> it =
+                            ACTIVE_SESSIONS.entrySet().iterator();
+                    while (it.hasNext()) {
+                        Map.Entry<String, ActiveSession> entry = it.next();
+                        if (payload.contains("\"scene\":\"" + entry.getKey() + "\"")) {
+                            endedSession = entry.getValue().navSessionId;
+                            it.remove();
+                        }
+                    }
+                }
+                sessionId = endedSession;
+            } else {
+                String mainScene = mainSceneFor(scene);
+                ActiveSession s = ACTIVE_SESSIONS.get(mainScene);
+                if (s == null) {
+                    s = new ActiveSession(mainScene, java.util.UUID.randomUUID().toString());
+                    ACTIVE_SESSIONS.put(mainScene, s);
+                }
+                boolean isTrafficSub = SCENE_WALK_TRAFFIC.equals(scene)
+                        || SCENE_CAR_TRAFFIC.equals(scene);
+                if (!isTrafficSub || s.payload.isEmpty()) {
+                    s.scene = scene == null ? "" : scene;
+                    s.type = type;
+                    s.payload = payload == null ? "" : payload;
+                    s.proc = proc == null ? "" : proc;
+                    s.xp = xp;
+                }
+                sessionId = s.navSessionId;
+            }
         }
         final Intent intent = new Intent(ACTION);
         intent.setPackage(OHEALTH_PKG);
@@ -1479,6 +2060,7 @@ public final class BaiduTransitHook {
         intent.putExtra("type", type);
         intent.putExtra("json", payload);
         intent.putExtra("sentAt", android.os.SystemClock.elapsedRealtime());
+        intent.putExtra("navSessionId", sessionId);
         final android.os.Bundle hostBundle = new android.os.Bundle();
         hostBundle.putBinder("hostToken", HOST_TOKEN);
         intent.putExtra("hostBundle", hostBundle);

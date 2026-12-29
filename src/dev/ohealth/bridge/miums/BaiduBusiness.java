@@ -22,6 +22,7 @@ final class BaiduBusiness implements UmsBusiness {
     @Override public boolean acceptsCardType(int type) { return type == CARD_TYPE; }
     @Override public String defaultVariant() { return DEFAULT_PAGE; }
     @Override public long maxTtlMs() { return ACTIVE_TTL_MS; }
+    @Override public String syncPackage() { return PACKAGE; }
 
     @Override public Frame accept(String uiData) {
         if (uiData == null) throw new IllegalArgumentException("missing baidu UIData");
