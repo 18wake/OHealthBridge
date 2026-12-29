@@ -116,7 +116,7 @@ public final class ExternalFeedClient {
                     }
                     if (Build.VERSION.SDK_INT >= 34) {
                         String sender = getSentFromPackage();
-                        if (!FeedProtocolV1.isAllowedProviderPackage(sender)) {
+                        if (sender != null && !FeedProtocolV1.isAllowedProviderPackage(sender)) {
                             return;
                         }
                     }

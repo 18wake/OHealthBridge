@@ -233,6 +233,13 @@ public class ConfigActivity extends Activity {
                     public void onNonXiaomiOsToggled(boolean checked) {
                         vNonXiaomiOs = checked;
                         draftValues.putBoolean(Config.NON_XIAOMI_OS_KEY, checked);
+                        if (checked && !vFluid) {
+                            if (swFluidDetail != null) {
+                                swFluidDetail.setCheckedImmediate(true);
+                            }
+                            setFluidChecked(true, false);
+                            return;
+                        }
                         onSettingChanged(true);
                     }
 

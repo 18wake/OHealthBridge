@@ -196,7 +196,7 @@ final class FluidPageBuilder {
         // 1b) 非小米系统开关卡片（单一开关，默认关闭）
         LinearLayout nonXiaomiCard = Miuix.card(ctx);
         View nonXiaomiRow = Miuix.switchRow(ctx, "非小米系统",
-                "开启后从 MiUMS 数据提供端（MiUmsVerifier）获取流体云通知；小米 HyperOS 请保持关闭",
+                "开启后自动启用多应用流体云，并从 MiUMS 数据提供端（MiUmsVerifier）获取流体云通知；小米 HyperOS 请保持关闭",
                 nonXiaomiOs, new Miuix.SwitchRowListener() {
                     @Override
                     public void onChanged(boolean checked) {
