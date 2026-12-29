@@ -1,5 +1,15 @@
 # 变更记录
 
+## 2.107.0（252，新增「非小米系统」开关与 MiUMS Feed Protocol v1 外部获取层）
+
+- **保留小米 HyperOS 原有架构，新增单一「非小米系统」开关（默认关闭）**：
+  - 位于「多应用流体云」二级设置页，默认关闭（fail-closed）；关闭时零监听、零线程、零行为变更，100% 保持原架构。
+  - 开启后在**消息获取层**接入 MiUMS Feed Protocol v1（`content://dev.miums.provider.feed`），开关下方附一行异步提供端连接状态提示（不额外增加模式子开关）。
+- **零改动下游转发与渲染通道**：
+  - 新增纯获取转换与适配层（`dev.ohealth.bridge.feed.*`、`ExternalFeedConverter`、`ExternalFeedSource`），将外部提供端的标准化 CH2/CH4/CH6 实时通知转换为标准 `StatusBarNotification` 或 `AmapSceneData`，原封不动送入既有 `AmapFluidBridge` 入口处理；全部下游 MiUMS 转发、渲染与保活通道代码保持零修改。
+  - 在线时按 `pkg + notificationId` 与高德导航/打车状态自动抑制重复原生通知，提供端断开或会话过期时自动回退原生通知；开启时同步跳过高德进程内 `AmapRouteSource` 避免双重 Hook 冲突。
+- **验证状态**：本轮已完成跨仓库主机 JVM 单测与 Linux `--compile-only` 未签名编译校验；本机无匹配官方 Release 签名密钥，尚未签名发布与实机验证。
+
 ## 2.106.0（251，9 款官方 WATCH Lite UPK 升级、兼容卡片统一接入 MiUMS、流体云二级设置页）
 
 - **9 款应用升级为官方已签名 OPPO WATCH Lite UPK**（保留原始 `META-INF/*.RSA` 签名字节不变）：美团 / 美团外卖（`536878029`，`pages/index2`）、饿了么（`536878973`）、京东外卖（`536878631`）、朴朴生鲜（`536878835`，5 节点 4 步进度）、滴滴出行（`536879187`）、高德打车（`536879321`，13 色官方车型图）、哈啰单车（`536878855`）、淘票票（`536878360`）、大麦（`536878300`）。

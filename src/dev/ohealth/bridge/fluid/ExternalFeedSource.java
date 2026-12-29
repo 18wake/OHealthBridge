@@ -1,0 +1,444 @@
+package dev.ohealth.bridge.fluid;
+
+import android.app.Notification;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.os.Bundle;
+import android.os.Process;
+import android.service.notification.StatusBarNotification;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import dev.ohealth.bridge.Xp;
+import dev.ohealth.bridge.feed.FeedDedupPolicy;
+import dev.ohealth.bridge.feed.FeedEnvelope;
+import dev.ohealth.bridge.feed.FeedProtocolV1;
+import dev.ohealth.bridge.feed.LiveCardSink;
+
+/**
+ * Pure acquisition adapter converting normalized MiUMS Feed Protocol v1 events into
+ * standard {@link StatusBarNotification} or {@link AmapSceneData} inputs for
+ * {@link AmapFluidBridge}, without modifying any downstream forwarding channel.
+ */
+final class ExternalFeedSource implements LiveCardSink {
+
+    private static final String TAG = "OHealthBridge.ExtFeed";
+    private static final String AMAP_PKG = OfficialLiteSeedlingData.PKG_AMAP;
+    private static final String ROUTE_CHANNEL = "ROUTE_CHANNEL_ID";
+    private static final String FOCUS_PARAM = "miui.focus.param";
+    private static final String FOCUS_PARAM_CUSTOM = "miui.focus.param.custom";
+    private static final String FOCUS_PICS = "miui.focus.pics";
+    static final String EXT_TAG_PREFIX = "miums_ext:";
+    private static final int MAX_POST_TIME_ENTRIES = 256;
+
+    private final AmapFluidBridge mBridge;
+    private final FeedDedupPolicy mDedupPolicy = new FeedDedupPolicy();
+    private final Object mStateLock = new Object();
+    private final Map<String, StatusBarNotification> mActiveSbns =
+            new LinkedHashMap<String, StatusBarNotification>();
+    private final Map<String, Long> mLastPostTimes =
+            new LinkedHashMap<String, Long>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+                    return size() > MAX_POST_TIME_ENTRIES;
+                }
+            };
+    private final Map<String, Integer> mActiveAmapScenes =
+            new LinkedHashMap<String, Integer>();
+    private final Set<String> mCruiseTrafficKeys = new HashSet<String>();
+
+    ExternalFeedSource(AmapFluidBridge bridge) {
+        mBridge = bridge;
+    }
+
+    boolean shouldSuppressNativeSbn(StatusBarNotification sbn) {
+        if (sbn == null) {
+            return false;
+        }
+        String tag = sbn.getTag();
+        if (tag != null && tag.startsWith(EXT_TAG_PREFIX)) {
+            return false;
+        }
+        String pkg = sbn.getPackageName();
+        Notification n = sbn.getNotification();
+        boolean hasFocus = n != null && n.extras != null && n.extras.containsKey(FOCUS_PARAM);
+        boolean isAmapNavOrTaxi = false;
+        if (AMAP_PKG.equals(pkg) && n != null) {
+            isAmapNavOrTaxi = hasFocus
+                    || Notification.CATEGORY_NAVIGATION.equals(n.category)
+                    || ROUTE_CHANNEL.equals(n.getChannelId());
+        }
+        return mDedupPolicy.shouldSuppressNativeSbn(
+                pkg, sbn.getId(), hasFocus, isAmapNavOrTaxi, System.currentTimeMillis());
+    }
+
+    StatusBarNotification[] mergeActiveNotifications(StatusBarNotification[] nativeActive) {
+        List<StatusBarNotification> externalCopy;
+        synchronized (mStateLock) {
+            if (mActiveSbns.isEmpty()) {
+                externalCopy = Collections.emptyList();
+            } else {
+                externalCopy = new ArrayList<StatusBarNotification>(mActiveSbns.values());
+            }
+        }
+        if ((nativeActive == null || nativeActive.length == 0) && externalCopy.isEmpty()) {
+            return nativeActive;
+        }
+        List<StatusBarNotification> merged = new ArrayList<StatusBarNotification>(
+                (nativeActive == null ? 0 : nativeActive.length) + externalCopy.size());
+        if (nativeActive != null) {
+            for (StatusBarNotification sbn : nativeActive) {
+                if (sbn != null && !shouldSuppressNativeSbn(sbn)) {
+                    merged.add(sbn);
+                }
+            }
+        }
+        merged.addAll(externalCopy);
+        return merged.toArray(new StatusBarNotification[0]);
+    }
+
+    @Override
+    public void onProviderStateChanged(final boolean connected, final String detail) {
+        mDedupPolicy.setProviderConnected(connected);
+        Xp.log(TAG, "provider connected=" + connected + " detail=" + detail);
+        if (!connected) {
+            mBridge.queueFocus(new Runnable() {
+                @Override
+                public void run() {
+                    clearAllOnWorker();
+                }
+            });
+        }
+    }
+
+    @Override
+    public void onClearAll() {
+        mDedupPolicy.onExternalClearAll();
+        mBridge.queueFocus(new Runnable() {
+            @Override
+            public void run() {
+                clearAllOnWorker();
+            }
+        });
+    }
+
+    @Override
+    public void onEnvelopeRemove(final FeedEnvelope envelope) {
+        if (envelope == null || envelope.sessionKey.isEmpty()) {
+            return;
+        }
+        mDedupPolicy.onExternalRemove(envelope.sessionKey);
+        final String sessionKey = envelope.sessionKey;
+        mBridge.queueFocus(new Runnable() {
+            @Override
+            public void run() {
+                removeSessionOnWorker(sessionKey);
+            }
+        });
+    }
+
+    @Override
+    public void onEnvelopeUpsert(final FeedEnvelope envelope, final Map<String, byte[]> resolvedAssets) {
+        if (envelope == null || envelope.sessionKey.isEmpty()) {
+            return;
+        }
+        mDedupPolicy.onExternalUpsert(envelope);
+        mBridge.queueFocus(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    upsertSessionOnWorker(envelope, resolvedAssets);
+                } catch (Throwable t) {
+                    Xp.log(TAG, "external upsert failed: " + t.getClass().getSimpleName());
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onSnapshotSync(final List<FeedEnvelope> activeSessions,
+                               final Map<String, Map<String, byte[]>> resolvedAssets) {
+        final long now = System.currentTimeMillis();
+        mDedupPolicy.replaceSnapshot(activeSessions, now);
+        mBridge.queueFocus(new Runnable() {
+            @Override
+            public void run() {
+                Set<String> nextKeys = new HashSet<String>();
+                if (activeSessions != null) {
+                    for (FeedEnvelope env : activeSessions) {
+                        if (env != null && !env.sessionKey.isEmpty()) {
+                            nextKeys.add(env.sessionKey);
+                        }
+                    }
+                }
+                List<String> stale = new ArrayList<String>();
+                synchronized (mStateLock) {
+                    for (String k : mActiveSbns.keySet()) {
+                        if (!nextKeys.contains(k)) {
+                            stale.add(k);
+                        }
+                    }
+                    for (String k : mActiveAmapScenes.keySet()) {
+                        if (!nextKeys.contains(k) && !stale.contains(k)) {
+                            stale.add(k);
+                        }
+                    }
+                }
+                for (String key : stale) {
+                    removeSessionOnWorker(key);
+                }
+                if (activeSessions != null) {
+                    for (FeedEnvelope env : activeSessions) {
+                        if (env == null || env.sessionKey.isEmpty()) {
+                            continue;
+                        }
+                        try {
+                            Map<String, byte[]> assets = resolvedAssets == null
+                                    ? Collections.<String, byte[]>emptyMap()
+                                    : resolvedAssets.get(env.sessionKey);
+                            upsertSessionOnWorker(env, assets);
+                        } catch (Throwable t) {
+                            Xp.log(TAG, "snapshot upsert failed: " + t.getClass().getSimpleName());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    private void upsertSessionOnWorker(FeedEnvelope env, Map<String, byte[]> assets) {
+        if (FeedProtocolV1.EVENT_REMOVE.equals(env.eventType)
+                || FeedProtocolV1.STATE_CANCELLED.equals(env.lifecycle.state)) {
+            removeSessionOnWorker(env.sessionKey);
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (ExternalFeedConverter.isAmapDirectScene(env)) {
+            StatusBarNotification staleSbn;
+            synchronized (mStateLock) {
+                staleSbn = mActiveSbns.remove(env.sessionKey);
+            }
+            if (staleSbn != null) {
+                mBridge.onExternalNotificationRemoved(staleSbn);
+            }
+            if (ExternalFeedConverter.isCruiseTraffic(env)) {
+                boolean hasActiveNav = false;
+                synchronized (mStateLock) {
+                    for (Map.Entry<String, Integer> entry : mActiveAmapScenes.entrySet()) {
+                        if (!mCruiseTrafficKeys.contains(entry.getKey())
+                                && entry.getValue() != null
+                                && (AmapSceneData.isNavigation(entry.getValue())
+                                || entry.getValue() == AmapSceneSource.TRANSIT)) {
+                            hasActiveNav = true;
+                            break;
+                        }
+                    }
+                }
+                if (hasActiveNav) {
+                    return;
+                }
+                String[] parts = ExternalFeedConverter.formatCruiseTrafficText(env, now);
+                int remainSec = ExternalFeedConverter.extractTrafficLightRemainSeconds(env, now);
+                AmapSceneData scene = new AmapSceneData(
+                        AmapSceneSource.DRIVE, false, parts[0], parts[1], -1, remainSec, -1, null);
+                synchronized (mStateLock) {
+                    mActiveAmapScenes.put(env.sessionKey, scene.type);
+                    mCruiseTrafficKeys.add(env.sessionKey);
+                }
+                mBridge.onExternalAmapScene(scene);
+                return;
+            }
+            AmapSceneData scene = ExternalFeedConverter.toAmapSceneData(env, assets);
+            if (scene != null) {
+                synchronized (mStateLock) {
+                    mActiveAmapScenes.put(env.sessionKey, scene.type);
+                    mCruiseTrafficKeys.remove(env.sessionKey);
+                }
+                mBridge.onExternalAmapScene(scene);
+            }
+            return;
+        }
+
+        // Switching from Amap direct scene to SBN (rare) — close previous scene first.
+        Integer prevSceneType;
+        long postTime;
+        synchronized (mStateLock) {
+            prevSceneType = mActiveAmapScenes.remove(env.sessionKey);
+            mCruiseTrafficKeys.remove(env.sessionKey);
+            Long prevPostTime = mLastPostTimes.get(env.sessionKey);
+            postTime = ExternalFeedConverter.monotonicPostTime(
+                    env, prevPostTime == null ? 0L : prevPostTime, now);
+            mLastPostTimes.put(env.sessionKey, postTime);
+        }
+        if (prevSceneType != null && prevSceneType > 0) {
+            mBridge.onExternalAmapScene(AmapSceneData.end(prevSceneType));
+        }
+        StatusBarNotification sbn = buildSyntheticSbn(env, assets, postTime, now);
+        if (sbn == null) {
+            return;
+        }
+        synchronized (mStateLock) {
+            mActiveSbns.put(env.sessionKey, sbn);
+        }
+        mBridge.onExternalNotificationPosted(sbn);
+    }
+
+    private void removeSessionOnWorker(String sessionKey) {
+        StatusBarNotification sbn;
+        Integer sceneType;
+        synchronized (mStateLock) {
+            sbn = mActiveSbns.remove(sessionKey);
+            sceneType = mActiveAmapScenes.remove(sessionKey);
+            mCruiseTrafficKeys.remove(sessionKey);
+        }
+        if (sbn != null) {
+            mBridge.onExternalNotificationRemoved(sbn);
+        }
+        if (sceneType != null && sceneType > 0) {
+            mBridge.onExternalAmapScene(AmapSceneData.end(sceneType));
+        }
+    }
+
+    private void clearAllOnWorker() {
+        List<StatusBarNotification> sbns;
+        List<Integer> scenes;
+        synchronized (mStateLock) {
+            sbns = new ArrayList<StatusBarNotification>(mActiveSbns.values());
+            scenes = new ArrayList<Integer>(mActiveAmapScenes.values());
+            mActiveSbns.clear();
+            mActiveAmapScenes.clear();
+            mCruiseTrafficKeys.clear();
+        }
+        for (StatusBarNotification sbn : sbns) {
+            mBridge.onExternalNotificationRemoved(sbn);
+        }
+        for (Integer sceneType : scenes) {
+            if (sceneType != null && sceneType > 0) {
+                mBridge.onExternalAmapScene(AmapSceneData.end(sceneType));
+            }
+        }
+    }
+
+    private static StatusBarNotification buildSyntheticSbn(FeedEnvelope env,
+                                                           Map<String, byte[]> assets,
+                                                           long postTime,
+                                                           long nowMs) {
+        String pkg = env.effectivePkg;
+        if (pkg == null || pkg.isEmpty()) {
+            return null;
+        }
+        Map<String, byte[]> safeAssets = assets == null
+                ? Collections.<String, byte[]>emptyMap()
+                : assets;
+        byte[] mainBytes = safeAssets.get(FeedProtocolV1.ASSET_MAIN_ICON);
+        if (mainBytes == null || mainBytes.length == 0) {
+            mainBytes = safeAssets.get(FeedProtocolV1.ASSET_TURN_ICON);
+        }
+        byte[] progressBytes = safeAssets.get(FeedProtocolV1.ASSET_PROGRESS_ICON);
+        byte[] productBytes = safeAssets.get(FeedProtocolV1.ASSET_PRODUCT_IMAGE);
+
+        boolean hasMain = mainBytes != null && mainBytes.length > 0;
+        boolean hasProgress = progressBytes != null && progressBytes.length > 0;
+        String focusParamJson = ExternalFeedConverter.buildFocusParamJson(env, hasMain, hasProgress, nowMs);
+        String rawCustom = FeedEnvelope.optStr(env.payload, "rawFocusCustom", "");
+
+        String title = FeedEnvelope.optStr(env.payload, "title", "");
+        if (title.isEmpty()) {
+            title = FeedEnvelope.optStr(env.payload, "mainTitle", "");
+        }
+        String content = FeedEnvelope.optStr(env.payload, "content", "");
+        if (content.isEmpty()) {
+            content = FeedEnvelope.optStr(env.payload, "subTitle", "");
+        }
+        if (ExternalFeedConverter.isCruiseTraffic(env)) {
+            String[] parts = ExternalFeedConverter.formatCruiseTrafficText(env, nowMs);
+            title = parts[0];
+            content = parts[1];
+        }
+
+        Notification n = new Notification();
+        Bundle extras = new Bundle();
+        if (!title.isEmpty()) {
+            extras.putCharSequence(Notification.EXTRA_TITLE, title);
+        }
+        if (!content.isEmpty()) {
+            extras.putCharSequence(Notification.EXTRA_TEXT, content);
+        }
+        if (!focusParamJson.isEmpty()) {
+            extras.putString(FOCUS_PARAM, focusParamJson);
+        }
+        if (!rawCustom.isEmpty()) {
+            extras.putString(FOCUS_PARAM_CUSTOM, rawCustom);
+        }
+
+        Bundle pics = new Bundle();
+        String[] picKeys = ExternalFeedConverter.extractReferencedPicKeys(focusParamJson, pkg);
+        String mainPicKey = picKeys[0];
+        String progressPicKey = picKeys[1];
+        if (hasMain) {
+            Bitmap bmp = decodeBitmap(mainBytes);
+            if (bmp != null) {
+                pics.putParcelable(ExternalFeedConverter.DEFAULT_MAIN_PIC_KEY, bmp);
+                if (!mainPicKey.isEmpty()
+                        && !ExternalFeedConverter.DEFAULT_MAIN_PIC_KEY.equals(mainPicKey)) {
+                    pics.putParcelable(mainPicKey, bmp);
+                }
+            }
+        }
+        if (hasProgress) {
+            Bitmap bmp = decodeBitmap(progressBytes);
+            if (bmp != null) {
+                pics.putParcelable(ExternalFeedConverter.DEFAULT_PROGRESS_PIC_KEY, bmp);
+                if (!progressPicKey.isEmpty()
+                        && !ExternalFeedConverter.DEFAULT_PROGRESS_PIC_KEY.equals(progressPicKey)) {
+                    pics.putParcelable(progressPicKey, bmp);
+                }
+            }
+        }
+        if (productBytes != null && productBytes.length > 0) {
+            Bitmap bmp = decodeBitmap(productBytes);
+            if (bmp != null) {
+                pics.putParcelable(ExternalFeedConverter.DEFAULT_PRODUCT_PIC_KEY, bmp);
+            }
+        }
+        if (!pics.isEmpty()) {
+            extras.putBundle(FOCUS_PICS, pics);
+        }
+
+        n.extras = extras;
+        n.visibility = Notification.VISIBILITY_PUBLIC;
+        boolean terminal = FeedProtocolV1.STATE_TERMINAL.equals(env.lifecycle.state)
+                || FeedProtocolV1.STATE_CANCELLED.equals(env.lifecycle.state);
+        if (!terminal) {
+            n.flags |= Notification.FLAG_ONGOING_EVENT;
+        }
+        return new StatusBarNotification(
+                pkg,
+                pkg,
+                ExternalFeedConverter.stableNotificationId(env),
+                EXT_TAG_PREFIX + env.sessionKey,
+                0,
+                0,
+                0,
+                n,
+                Process.myUserHandle(),
+                postTime);
+    }
+
+    private static Bitmap decodeBitmap(byte[] png) {
+        if (png == null || png.length == 0) {
+            return null;
+        }
+        try {
+            return BitmapFactory.decodeByteArray(png, 0, png.length);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+}

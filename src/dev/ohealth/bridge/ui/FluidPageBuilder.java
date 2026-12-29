@@ -1,6 +1,9 @@
 package dev.ohealth.bridge.ui;
 
 import android.content.Context;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
@@ -15,33 +18,76 @@ import java.util.Map;
 import java.util.Set;
 
 import dev.ohealth.bridge.Config;
+import dev.ohealth.bridge.feed.ExternalFeedClient;
 import dev.ohealth.bridge.fluid.FluidCardStyleConfig;
 import dev.ohealth.bridge.fluid.FluidCardStyleConfig.AppEntry;
 
 /**
  * Miuix 风格的「多应用流体云」二级设置页：
  * - 顶部核心开关（启用多应用流体云 + 原生 Seedling 引擎）
+ * - 非小米系统开关（默认关闭；开启后从 MiUMS 数据提供端获取流体云通知）
  * - 仅展示本地已安装且走我们流体云通道的应用（未安装自动隐藏）
  * - 左侧显示系统真实应用图标，右侧显示当前模式胶囊 + 箭头，点击跳转对比详情页
  */
 final class FluidPageBuilder {
     interface Callbacks {
         void onFluidToggled(boolean checked);
+        void onNonXiaomiOsToggled(boolean checked);
         void onCompatAppsChanged(String csv);
         void onOpenAppDetail(AppEntry app, String installedPkg);
     }
 
     static final class Controller {
         final Miuix.Switch swFluid;
+        final Miuix.Switch swNonXiaomiOs;
         private final Context ctx;
+        private final TextView providerStatusView;
+        private final Handler mainHandler = new Handler(Looper.getMainLooper());
         private final Map<String, TextView> modePills = new LinkedHashMap<String, TextView>();
         private final Set<String> compatIds = new LinkedHashSet<String>();
         private final List<AppEntry> visibleApps = new ArrayList<AppEntry>();
 
-        Controller(Context ctx, Miuix.Switch swFluid, String initialCsv) {
+        Controller(Context ctx, Miuix.Switch swFluid, Miuix.Switch swNonXiaomiOs,
+                   TextView providerStatusView, String initialCsv) {
             this.ctx = ctx;
             this.swFluid = swFluid;
+            this.swNonXiaomiOs = swNonXiaomiOs;
+            this.providerStatusView = providerStatusView;
             this.compatIds.addAll(Config.parseCsvSet(initialCsv));
+        }
+
+        void refreshProviderStatusAsync() {
+            if (providerStatusView == null) {
+                return;
+            }
+            providerStatusView.setText("正在检测 MiUMS 数据提供端…");
+            providerStatusView.setTextColor(Miuix.textSub(ctx));
+            final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            Thread probe = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    final Bundle caps = ExternalFeedClient.probeCapabilities(appCtx);
+                    final boolean ok = caps != null && caps.getBoolean("ok", false);
+                    final String version = caps == null ? "" : caps.getString("providerVersion", "");
+                    final int activeCount = caps == null ? 0 : caps.getInt("activeCount", 0);
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (ok) {
+                                String verPart = (version == null || version.isEmpty()) ? "" : (" v" + version);
+                                providerStatusView.setText(
+                                        "已连接 MiUMS 提供端" + verPart + " · 活跃会话 " + activeCount + " 个");
+                                providerStatusView.setTextColor(Miuix.dark(ctx) ? 0xFF34D399 : 0xFF0B875B);
+                            } else {
+                                providerStatusView.setText("未检测到 MiUMS 数据提供端（未安装或未启用）");
+                                providerStatusView.setTextColor(Miuix.textSub(ctx));
+                            }
+                        }
+                    });
+                }
+            }, "OHealthBridge-FeedProbe");
+            probe.setDaemon(true);
+            probe.start();
         }
 
         void registerAppRow(AppEntry app, TextView modePill) {
@@ -117,7 +163,7 @@ final class FluidPageBuilder {
     private FluidPageBuilder() {
     }
 
-    static BuiltPage build(final Context ctx, boolean fluidEnabled,
+    static BuiltPage build(final Context ctx, boolean fluidEnabled, boolean nonXiaomiOs,
                            String initialCompatCsv, final Callbacks callbacks) {
         LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -147,7 +193,28 @@ final class FluidPageBuilder {
         coreCard.addView(fluidRow);
         root.addView(coreCard);
 
-        final Controller controller = new Controller(ctx, swFluid, initialCompatCsv);
+        // 1b) 非小米系统开关卡片（单一开关，默认关闭）
+        LinearLayout nonXiaomiCard = Miuix.card(ctx);
+        View nonXiaomiRow = Miuix.switchRow(ctx, "非小米系统",
+                "开启后从 MiUMS 数据提供端（MiUmsVerifier）获取流体云通知；小米 HyperOS 请保持关闭",
+                nonXiaomiOs, new Miuix.SwitchRowListener() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        callbacks.onNonXiaomiOsToggled(checked);
+                    }
+                });
+        Miuix.Switch swNonXiaomiOs = (Miuix.Switch) nonXiaomiRow.getTag();
+        nonXiaomiCard.addView(nonXiaomiRow);
+        Miuix.addDivider(ctx, nonXiaomiCard, 18);
+        TextView providerStatusView = Miuix.label(ctx, "正在检测 MiUMS 数据提供端…",
+                12f, Miuix.textSub(ctx), false);
+        providerStatusView.setPadding(Miuix.dp(ctx, 18), Miuix.dp(ctx, 10),
+                Miuix.dp(ctx, 18), Miuix.dp(ctx, 12));
+        nonXiaomiCard.addView(providerStatusView);
+        root.addView(nonXiaomiCard);
+
+        final Controller controller = new Controller(
+                ctx, swFluid, swNonXiaomiOs, providerStatusView, initialCompatCsv);
 
         // 2) 筛选本地已安装的双模式应用
         String[] groups = new String[]{"外卖与生鲜", "打车与骑行", "影音与票务"};

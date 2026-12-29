@@ -32,6 +32,8 @@ public class Config {
     public static final String FLUID_SYNC_KEY = "fluid_sync";
     /** 按应用切换到 MiUMS 兼容卡片（逗号分隔的 appId 或 serviceId，空字符串表示全部使用官方原生卡）。 */
     public static final String FLUID_COMPAT_APPS_KEY = "fluid_compat_apps";
+    /** 非小米系统：开启后从 MiUMS Feed Protocol v1 数据提供端获取流体云通知（默认关闭）。 */
+    public static final String NON_XIAOMI_OS_KEY = "non_xiaomi_os";
     /** 实验：由 OHealthBridge 在健康进程内模拟 UMS 环境，运行原生 Seedling 引擎。 */
     public static final String NATIVE_SEEDLING_KEY = "native_seedling";
     public static final String CAMERA_KEY = "camera_sync";
@@ -51,6 +53,7 @@ public class Config {
     public final boolean alarmSync;
     public final boolean fluidSync;
     public final java.util.Set<String> fluidCompatApps;
+    public final boolean nonXiaomiOs;
     public final boolean nativeSeedling;
     public final boolean cameraSync;
     public final boolean batteryReminder;
@@ -87,7 +90,7 @@ public class Config {
                    boolean audioBridge, boolean audioPreferPhone, boolean watchCard,
                    boolean watchLowBattery, int watchLowBatteryThreshold,
                    boolean hourlyCharts, boolean autoSnoreOnSleep,
-                   java.util.Set<String> fluidCompatApps) {
+                   java.util.Set<String> fluidCompatApps, boolean nonXiaomiOs) {
         this.enabled = enabled;
         this.dndSync = dnd;
         this.alarmSync = alarm;
@@ -95,6 +98,7 @@ public class Config {
         this.fluidCompatApps = fluidCompatApps == null
                 ? java.util.Collections.<String>emptySet()
                 : java.util.Collections.unmodifiableSet(new java.util.LinkedHashSet<String>(fluidCompatApps));
+        this.nonXiaomiOs = nonXiaomiOs;
         this.nativeSeedling = nativeSeedling;
         this.cameraSync = cameraSync;
         this.batteryReminder = batteryReminder;
@@ -202,6 +206,7 @@ public class Config {
         boolean autoSnoreOnSleep = false;
         String batteryGeneration = "0";
         String fluidCompatAppsCsv = "";
+        boolean nonXiaomiOs = false;
         String mode = "auto", pkgs = DEFAULT_CLOCK_PKGS;
 
         // 目标 App 私有 prefs 文件(UI root 写入并 chown; hook 侧同 uid 直读)
@@ -221,6 +226,7 @@ public class Config {
                 alarm = parseBool(xml, "alarm_sync", alarm);
                 fluidSync = readFluidSync(xml, fluidSync);
                 fluidCompatAppsCsv = parseString(xml, FLUID_COMPAT_APPS_KEY, "");
+                nonXiaomiOs = parseBool(xml, NON_XIAOMI_OS_KEY, false);
                 nativeSeedling = parseBool(xml, NATIVE_SEEDLING_KEY, false);
                 cameraSync = parseBool(xml, CAMERA_KEY, true);
                 batteryReminder = parseBool(xml, BATTERY_KEY, true);
@@ -248,7 +254,7 @@ public class Config {
                 mode, parsePkgs(pkgs), fluidSync, fluidSync, cameraSync,
                 batteryReminder, musicControl, batteryGeneration, audioBridge, audioPreferPhone, watchCard,
                 watchLowBattery, watchLowBatteryThreshold, hourlyCharts, autoSnoreOnSleep,
-                parseCsvSet(fluidCompatAppsCsv));
+                parseCsvSet(fluidCompatAppsCsv), nonXiaomiOs);
     }
 
     public static java.util.Set<String> parseCsvSet(String csv) {

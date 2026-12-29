@@ -116,6 +116,14 @@ public final class RemoteSettings {
                                      boolean audioBridgeEnabled, boolean audioPreferPhoneEnabled,
                                      boolean watchCardEnabled, boolean nativeSeedlingEnabled,
                                      String fluidCompatAppsCsv) {
+        return writeFlags(enabled, fluidEnabled, audioBridgeEnabled, audioPreferPhoneEnabled,
+                watchCardEnabled, nativeSeedlingEnabled, fluidCompatAppsCsv, false);
+    }
+
+    public static boolean writeFlags(boolean enabled, boolean fluidEnabled,
+                                     boolean audioBridgeEnabled, boolean audioPreferPhoneEnabled,
+                                     boolean watchCardEnabled, boolean nativeSeedlingEnabled,
+                                     String fluidCompatAppsCsv, boolean nonXiaomiOsEnabled) {
         try {
             XposedService service = awaitService();
             if (service == null) {
@@ -134,7 +142,8 @@ public final class RemoteSettings {
                     .putBoolean("audio_bridge_enabled", audioBridgeEnabled)
                     .putBoolean("audio_prefer_phone_enabled", audioBridgeEnabled && audioPreferPhoneEnabled)
                     .putBoolean("watch_card_enabled", watchCardEnabled)
-                    .putBoolean("native_seedling_enabled", nativeSeedlingEnabled);
+                    .putBoolean("native_seedling_enabled", nativeSeedlingEnabled)
+                    .putBoolean("non_xiaomi_os_enabled", nonXiaomiOsEnabled);
             if (fluidCompatAppsCsv != null) {
                 editor.putString("fluid_compat_apps", fluidCompatAppsCsv);
             }

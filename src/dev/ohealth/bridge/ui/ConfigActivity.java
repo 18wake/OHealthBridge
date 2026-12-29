@@ -124,6 +124,7 @@ public class ConfigActivity extends Activity {
     private Miuix.Switch swAlarmDetail;
     private Miuix.Switch swFluidMain;
     private Miuix.Switch swFluidDetail;
+    private Miuix.Switch swNonXiaomiOs;
     private FluidPageBuilder.Controller fluidPageController;
     private EditText clockPackagesInput;
     private EditText lowBatInput;
@@ -135,6 +136,7 @@ public class ConfigActivity extends Activity {
     private boolean vDnd;
     private boolean vAlarm;
     private boolean vFluid;
+    private boolean vNonXiaomiOs;
     private String vFluidCompatApps = "";
     private boolean vNativeSeedling;
     private boolean vCamera;
@@ -221,10 +223,17 @@ public class ConfigActivity extends Activity {
             }
         }));
         FluidPageBuilder.BuiltPage builtFluid = FluidPageBuilder.build(
-                this, vFluid, vFluidCompatApps, new FluidPageBuilder.Callbacks() {
+                this, vFluid, vNonXiaomiOs, vFluidCompatApps, new FluidPageBuilder.Callbacks() {
                     @Override
                     public void onFluidToggled(boolean checked) {
                         setFluidChecked(checked, false);
+                    }
+
+                    @Override
+                    public void onNonXiaomiOsToggled(boolean checked) {
+                        vNonXiaomiOs = checked;
+                        draftValues.putBoolean(Config.NON_XIAOMI_OS_KEY, checked);
+                        onSettingChanged(true);
                     }
 
                     @Override
@@ -243,6 +252,7 @@ public class ConfigActivity extends Activity {
                 });
         fluidPageController = builtFluid.controller;
         swFluidDetail = fluidPageController.swFluid;
+        swNonXiaomiOs = fluidPageController.swNonXiaomiOs;
         pageFluid = createScrollPage(builtFluid.root);
         pageFluidAppDetail = createScrollPage(new LinearLayout(this));
         WelcomePageBuilder.BuiltPage builtWelcome = WelcomePageBuilder.build(
@@ -315,6 +325,8 @@ public class ConfigActivity extends Activity {
         vFluid = draftValues.getBoolean(Config.FLUID_SYNC_KEY, uiPrefs.getBoolean(Config.FLUID_SYNC_KEY,
                 uiPrefs.getBoolean(Config.AMAP_FLUID_KEY, Config.defaultAmapFluidSync())
                         || uiPrefs.getBoolean(Config.FOCUS_FLUID_KEY, false)));
+        vNonXiaomiOs = draftValues.getBoolean(Config.NON_XIAOMI_OS_KEY,
+                uiPrefs.getBoolean(Config.NON_XIAOMI_OS_KEY, false));
         vFluidCompatApps = draftValues.getString(Config.FLUID_COMPAT_APPS_KEY,
                 uiPrefs.getString(Config.FLUID_COMPAT_APPS_KEY, ""));
         vNativeSeedling = draftValues.getBoolean(Config.NATIVE_SEEDLING_KEY,
@@ -1067,6 +1079,9 @@ public class ConfigActivity extends Activity {
         pageAlarm.setVisibility(page == PAGE_ALARM ? View.VISIBLE : View.GONE);
         pageDonate.setVisibility(page == PAGE_DONATE ? View.VISIBLE : View.GONE);
         pageFluid.setVisibility(page == PAGE_FLUID ? View.VISIBLE : View.GONE);
+        if (page == PAGE_FLUID && fluidPageController != null) {
+            fluidPageController.refreshProviderStatusAsync();
+        }
         pageFluidAppDetail.setVisibility(page == PAGE_FLUID_APP_DETAIL ? View.VISIBLE : View.GONE);
         pageWelcome.setVisibility(isWelcome ? View.VISIBLE : View.GONE);
 
@@ -1389,6 +1404,7 @@ public class ConfigActivity extends Activity {
         final boolean root = vRootFallback;
         final String pkgs = (clockPackagesInput != null ? clockPackagesInput.getText().toString() : vClockPkgs).trim();
         final boolean fluidSync = vFluid;
+        final boolean nonXiaomiOs = vNonXiaomiOs;
         final String fluidCompatApps = vFluidCompatApps == null ? "" : vFluidCompatApps.trim();
         final boolean nativeSeedling = fluidSync;
         final boolean camera = vCamera;
@@ -1411,6 +1427,7 @@ public class ConfigActivity extends Activity {
         x.append("    <boolean name=\"dnd_sync\" value=\"").append(dnd).append("\" />\n");
         x.append("    <boolean name=\"alarm_sync\" value=\"").append(alarm).append("\" />\n");
         x.append("    <boolean name=\"").append(Config.FLUID_SYNC_KEY).append("\" value=\"").append(fluidSync).append("\" />\n");
+        x.append("    <boolean name=\"").append(Config.NON_XIAOMI_OS_KEY).append("\" value=\"").append(nonXiaomiOs).append("\" />\n");
         x.append("    <string name=\"").append(Config.FLUID_COMPAT_APPS_KEY).append("\">")
                 .append(fluidCompatApps.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
                 .append("</string>\n");
@@ -1525,6 +1542,8 @@ public class ConfigActivity extends Activity {
                 boolean fluidChanged = cameraPrefs.getBoolean("fluid_enabled", true) != fluidEnabled;
                 boolean nativeChanged = cameraPrefs.getBoolean("native_seedling_enabled", false)
                         != (enabled && nativeSeedling);
+                boolean nonXiaomiOsChanged = cameraPrefs.getBoolean("non_xiaomi_os_enabled", false)
+                        != (enabled && nonXiaomiOs);
                 boolean audioChanged = !cameraPrefs.contains("audio_prefer_phone_enabled")
                         || cameraPrefs.getBoolean("audio_bridge_enabled", true) != audioBridgeEnabled
                         || cameraPrefs.getBoolean("audio_prefer_phone_enabled", true) != effectiveAudioPreferPhone;
@@ -1532,11 +1551,12 @@ public class ConfigActivity extends Activity {
 
                 RemoteSettings.writeFlags(
                         cameraEnabled, fluidEnabled, audioBridgeEnabled, effectiveAudioPreferPhone,
-                        watchCardEnabled, enabled && nativeSeedling, fluidCompatApps);
+                        watchCardEnabled, enabled && nativeSeedling, fluidCompatApps,
+                        enabled && nonXiaomiOs);
 
                 boolean cameraStopped = !cameraChanged
                         || SuShell.exec("am force-stop com.android.camera", 20L).success;
-                boolean mapsStopped = (!fluidChanged && !nativeChanged) || SuShell.exec(
+                boolean mapsStopped = (!fluidChanged && !nativeChanged && !nonXiaomiOsChanged) || SuShell.exec(
                         "am force-stop com.autonavi.minimap"
                                 + (fluidChanged ? " && am force-stop com.baidu.BaiduMap" : ""), 20L).success;
                 boolean audioStopped = !audioChanged || SuShell.exec(
@@ -1551,6 +1571,7 @@ public class ConfigActivity extends Activity {
                 if (mapsStopped) {
                     camEditor.putBoolean("fluid_enabled", fluidEnabled);
                     camEditor.putBoolean("native_seedling_enabled", enabled && nativeSeedling);
+                    camEditor.putBoolean("non_xiaomi_os_enabled", enabled && nonXiaomiOs);
                 }
                 if (audioStopped) {
                     camEditor.putBoolean("audio_bridge_enabled", audioBridgeEnabled);
@@ -1563,6 +1584,7 @@ public class ConfigActivity extends Activity {
                         .putBoolean("enabled", enabled)
                         .putBoolean("dnd_sync", dnd)
                         .putBoolean(Config.FLUID_SYNC_KEY, fluidSync)
+                        .putBoolean(Config.NON_XIAOMI_OS_KEY, nonXiaomiOs)
                         .putString(Config.FLUID_COMPAT_APPS_KEY, fluidCompatApps)
                         .putBoolean(Config.NATIVE_SEEDLING_KEY, nativeSeedling)
                         .putBoolean(Config.AMAP_FLUID_KEY, fluidSync)
