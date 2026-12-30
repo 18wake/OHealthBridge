@@ -1,5 +1,18 @@
 # 变更记录
 
+## 2.107.2（254，修复非小米系统高德公交/地铁剩余时间、下一站大标题与导航通道优先级）
+
+- **公交/地铁消费端幂等对齐（`ExternalFeedConverter`）**：
+  - 在乘车阶段（`AmapTransitPhase.isRiding`）且未偏航时，幂等将 `nextStation` 提升至大标题（`<线路> · 下一站 <站名>` / `<线路> · 即将到达 <站名>`）。
+  - 在副标题缺少时间文案且 `remainSeconds > 0`（未偏航）时，幂等追加 `剩余N分钟` / `剩余H小时M分钟`；同时兼容 `v0.3.3` 与 `v0.3.4` 提供端，`AmapSceneData.details` 白名单保持不变。
+- **高德导航通道归属与防覆盖（`ExternalFeedSource`）**：
+  - 按信封时间戳（`max(updatedAtMs, postTimeMs)`）维护活动高德导航通道归属（同时间戳优先 `TRANSIT` 优于 `DRIVE`），避免过期 CH2 驾车会话覆盖活动公交/地铁卡片或误发 `end` 撤卡。
+- **严格隔离**：第一层小米 HyperOS 原有识别方案（`AmapRouteSource`、`AmapSceneSource`、`AmapMessageSource`、`AmapMessageParser`、`AmapLocalGuidance`、`AmapNavigationSession`、`AmapTransitOwnership`、`AmapTransitPhase`、`HyperOsFocusParser`、`FluidTemplateRouter`、`AmapFluidBridge`、`Baidu*`）以及第二～四层转发渲染代码均保持零改动。
+- **验证状态**：
+  - **已通过**：纯 Java 8 校验；主机 JVM 联调测试 `TestFeedProtocolV1`、`TestOHealthFeedConsumer`、`TestAlignmentV2` 全通；Linux 编译与官方 Release 签名一致性校验通过（`versionCode=254`, `versionName=2.107.2`）；仓库 JVM 单测 **17/20 通过（1269 项检查）**，覆盖全部高德/公交/MiUMS 回归测试。
+  - **未触及的既有基线差异**：`ExpressPickupTest`、`OfficialLiteSeedlingTest`、`TaobaoSeedlingTest` 3 项为上游基线既有断言差异（本轮未修改对应第 2–3 层代码）。
+  - **待实机验证**：从现有正式版覆盖升级以及与 `MiUmsVerifier v0.3.4` 在高德 `16.16.6.2013` 上的公交/地铁真机实测。
+
 ## 2.107.1（253，修复「非小米系统」MiUMS 提供端检测与高德全场景模板对齐）
 
 - **修复 MiUMS 数据提供端「未检测到」与自动重连问题**：

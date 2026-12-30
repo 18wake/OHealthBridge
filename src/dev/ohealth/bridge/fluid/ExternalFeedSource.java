@@ -55,6 +55,9 @@ final class ExternalFeedSource implements LiveCardSink {
     private final Map<String, Integer> mActiveAmapScenes =
             new LinkedHashMap<String, Integer>();
     private final Set<String> mCruiseTrafficKeys = new HashSet<String>();
+    private String mActiveAmapNavKey = null;
+    private long mActiveAmapNavUpdatedMs = 0L;
+    private int mActiveAmapNavType = 0;
 
     ExternalFeedSource(AmapFluidBridge bridge) {
         mBridge = bridge;
@@ -197,9 +200,15 @@ final class ExternalFeedSource implements LiveCardSink {
                 for (String key : stale) {
                     removeSessionOnWorker(key, false);
                 }
+                String winnerNavKey = selectWinningAmapNavKey(activeSessions);
                 if (activeSessions != null) {
                     for (FeedEnvelope env : activeSessions) {
                         if (env == null || env.sessionKey.isEmpty()) {
+                            continue;
+                        }
+                        if (ExternalFeedConverter.isAmapNavScene(env)
+                                && winnerNavKey != null
+                                && !winnerNavKey.equals(env.sessionKey)) {
                             continue;
                         }
                         try {
@@ -214,6 +223,42 @@ final class ExternalFeedSource implements LiveCardSink {
                 }
             }
         });
+    }
+
+    static String selectWinningAmapNavKey(List<FeedEnvelope> sessions) {
+        if (sessions == null || sessions.isEmpty()) {
+            return null;
+        }
+        String winnerKey = null;
+        long winnerTs = Long.MIN_VALUE;
+        int winnerType = 0;
+        for (FeedEnvelope env : sessions) {
+            if (env == null || env.sessionKey.isEmpty()
+                    || FeedProtocolV1.EVENT_REMOVE.equals(env.eventType)
+                    || FeedProtocolV1.STATE_CANCELLED.equals(env.lifecycle.state)
+                    || !ExternalFeedConverter.isAmapNavScene(env)) {
+                continue;
+            }
+            long ts = envelopeTimestampMs(env);
+            int type = ExternalFeedConverter.resolveAmapSceneType(env);
+            boolean better = winnerKey == null
+                    || ts > winnerTs
+                    || (ts == winnerTs && type == AmapSceneSource.TRANSIT
+                    && winnerType != AmapSceneSource.TRANSIT);
+            if (better) {
+                winnerKey = env.sessionKey;
+                winnerTs = ts;
+                winnerType = type;
+            }
+        }
+        return winnerKey;
+    }
+
+    static long envelopeTimestampMs(FeedEnvelope env) {
+        if (env == null) {
+            return 0L;
+        }
+        return Math.max(env.lifecycle.updatedAtMs, env.lifecycle.postTimeMs);
     }
 
     private void upsertSessionOnWorker(FeedEnvelope env, Map<String, byte[]> assets) {
@@ -277,9 +322,29 @@ final class ExternalFeedSource implements LiveCardSink {
             Map<String, byte[]> safeAssets = normalizeTurnIconToPng(assets);
             AmapSceneData scene = ExternalFeedConverter.toAmapSceneData(env, safeAssets);
             if (scene != null) {
-                synchronized (mStateLock) {
-                    mActiveAmapScenes.put(env.sessionKey, scene.type);
-                    mCruiseTrafficKeys.remove(env.sessionKey);
+                boolean isNav = AmapSceneData.isNavigation(scene.type)
+                        || scene.type == AmapSceneSource.TRANSIT;
+                if (isNav) {
+                    long envTs = envelopeTimestampMs(env);
+                    synchronized (mStateLock) {
+                        if (mActiveAmapNavKey != null
+                                && !mActiveAmapNavKey.equals(env.sessionKey)
+                                && envTs > 0L
+                                && mActiveAmapNavUpdatedMs > 0L
+                                && envTs < mActiveAmapNavUpdatedMs) {
+                            return;
+                        }
+                        mActiveAmapNavKey = env.sessionKey;
+                        mActiveAmapNavUpdatedMs = envTs > 0L ? envTs : now;
+                        mActiveAmapNavType = scene.type;
+                        mActiveAmapScenes.put(env.sessionKey, scene.type);
+                        mCruiseTrafficKeys.remove(env.sessionKey);
+                    }
+                } else {
+                    synchronized (mStateLock) {
+                        mActiveAmapScenes.put(env.sessionKey, scene.type);
+                        mCruiseTrafficKeys.remove(env.sessionKey);
+                    }
                 }
                 mBridge.onExternalAmapScene(scene);
             }
@@ -292,6 +357,11 @@ final class ExternalFeedSource implements LiveCardSink {
         synchronized (mStateLock) {
             prevSceneType = mActiveAmapScenes.remove(env.sessionKey);
             mCruiseTrafficKeys.remove(env.sessionKey);
+            if (env.sessionKey.equals(mActiveAmapNavKey)) {
+                mActiveAmapNavKey = null;
+                mActiveAmapNavUpdatedMs = 0L;
+                mActiveAmapNavType = 0;
+            }
             Long prevPostTime = mLastPostTimes.get(env.sessionKey);
             postTime = ExternalFeedConverter.monotonicPostTime(
                     env, prevPostTime == null ? 0L : prevPostTime, now);
@@ -313,15 +383,27 @@ final class ExternalFeedSource implements LiveCardSink {
     private void removeSessionOnWorker(String sessionKey, boolean arrived) {
         StatusBarNotification sbn;
         Integer sceneType;
+        boolean emitSceneEnd = false;
         synchronized (mStateLock) {
             sbn = mActiveSbns.remove(sessionKey);
             sceneType = mActiveAmapScenes.remove(sessionKey);
             mCruiseTrafficKeys.remove(sessionKey);
+            boolean wasActiveNavOwner = sessionKey.equals(mActiveAmapNavKey);
+            if (wasActiveNavOwner) {
+                mActiveAmapNavKey = null;
+                mActiveAmapNavUpdatedMs = 0L;
+                mActiveAmapNavType = 0;
+            }
+            if (sceneType != null && sceneType > 0) {
+                boolean isNav = AmapSceneData.isNavigation(sceneType)
+                        || sceneType == AmapSceneSource.TRANSIT;
+                emitSceneEnd = !isNav || mActiveAmapNavKey == null || wasActiveNavOwner;
+            }
         }
         if (sbn != null) {
             mBridge.onExternalNotificationRemoved(sbn);
         }
-        if (sceneType != null && sceneType > 0) {
+        if (emitSceneEnd && sceneType != null && sceneType > 0) {
             AmapSceneData ended = AmapSceneData.end(sceneType);
             if (arrived) {
                 JSONObject d = new JSONObject();
@@ -374,6 +456,9 @@ final class ExternalFeedSource implements LiveCardSink {
             mActiveSbns.clear();
             mActiveAmapScenes.clear();
             mCruiseTrafficKeys.clear();
+            mActiveAmapNavKey = null;
+            mActiveAmapNavUpdatedMs = 0L;
+            mActiveAmapNavType = 0;
         }
         for (StatusBarNotification sbn : sbns) {
             mBridge.onExternalNotificationRemoved(sbn);

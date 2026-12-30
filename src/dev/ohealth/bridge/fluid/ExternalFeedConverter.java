@@ -5,6 +5,7 @@ import org.json.JSONObject;
 
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import dev.ohealth.bridge.feed.FeedEnvelope;
 import dev.ohealth.bridge.feed.FeedProtocolV1;
@@ -20,6 +21,8 @@ final class ExternalFeedConverter {
 
     private static final String AMAP_PKG = OfficialLiteSeedlingData.PKG_AMAP;
     private static final String BAIDU_PKG = "com.baidu.BaiduMap";
+    private static final Pattern TRANSIT_TIME_TEXT_PATTERN = Pattern.compile(
+            "(?:分钟|小时|到达|[0-9]+\\s*分(?![钟]))");
     static final String DEFAULT_MAIN_PIC_KEY = "miui.focus.pic_ticker";
     static final String DEFAULT_PROGRESS_PIC_KEY = "miui.focus.pic_forward";
     static final String DEFAULT_PRODUCT_PIC_KEY = "memory_scene_focus_icon";
@@ -166,6 +169,19 @@ final class ExternalFeedConverter {
         String transitNodes = FeedEnvelope.optStr(p, "transitNodes", "");
         int transitIndex = p.optInt("transitIndex", -1);
         byte[] arrow = assets == null ? null : assets.get(FeedProtocolV1.ASSET_TURN_ICON);
+        if (type == AmapSceneSource.TRANSIT) {
+            boolean offRoute = p.optBoolean("offRoute", false);
+            String nextStation = FeedEnvelope.optStr(p, "nextStation", "");
+            String transitLine = FeedEnvelope.optStr(p, "transitLine", "");
+            if (!nextStation.isEmpty()) {
+                title = applyTransitNextStationTitle(
+                        title, transitLine, transitNodes, transitIndex, nextStation, offRoute);
+            }
+            if (!offRoute && seconds > 0 && !hasTransitTimeText(body)) {
+                String remainText = formatTransitRemainMinutes(seconds);
+                body = body.isEmpty() ? remainText : (body + " · " + remainText);
+            }
+        }
 
         JSONObject details = new JSONObject();
         try {
@@ -272,6 +288,57 @@ final class ExternalFeedConverter {
     static boolean isCruiseTraffic(FeedEnvelope env) {
         return env != null
                 && "cruise_traffic".equalsIgnoreCase(FeedEnvelope.optStr(env.payload, "navMode", ""));
+    }
+
+    static boolean isAmapNavScene(FeedEnvelope env) {
+        return isAmapDirectScene(env) && !isCruiseTraffic(env) && !isAmapTaxi(env);
+    }
+
+    static boolean hasTransitTimeText(String text) {
+        return text != null && !text.isEmpty() && TRANSIT_TIME_TEXT_PATTERN.matcher(text).find();
+    }
+
+    static String formatTransitRemainMinutes(int seconds) {
+        if (seconds <= 0) {
+            return "";
+        }
+        long min = (seconds + 59L) / 60L;
+        if (min >= 60L) {
+            long hours = min / 60L;
+            long remMin = min % 60L;
+            return remMin == 0L ? ("剩余" + hours + "小时") : ("剩余" + hours + "小时" + remMin + "分钟");
+        }
+        return "剩余" + min + "分钟";
+    }
+
+    static String applyTransitNextStationTitle(String title, String transitLine,
+                                               String transitNodes, int transitIndex,
+                                               String nextStation, boolean offRoute) {
+        String safeTitle = title == null ? "" : title.trim();
+        if (offRoute || nextStation == null || nextStation.trim().isEmpty()
+                || !AmapTransitPhase.isRiding(transitNodes, transitIndex)) {
+            return safeTitle;
+        }
+        String station = nextStation.trim()
+                .replaceFirst("^(?:下一站|即将到达|即将到站)[：:\\s·\\-]*", "").trim();
+        if (station.isEmpty() || safeTitle.contains(station)) {
+            return safeTitle;
+        }
+        String action = (safeTitle.contains("即将到") || safeTitle.contains("准备下车"))
+                ? ("即将到达 " + station)
+                : ("下一站 " + station);
+        String linePart = transitLine == null ? "" : transitLine.trim();
+        if (linePart.isEmpty()) {
+            int sep = safeTitle.indexOf(" · ");
+            if (sep > 0) {
+                String prefix = safeTitle.substring(0, sep).trim();
+                if (prefix.contains("号线") || prefix.contains("路") || prefix.contains("地铁")
+                        || prefix.contains("公交") || prefix.contains("快线") || prefix.contains("线")) {
+                    linePart = prefix;
+                }
+            }
+        }
+        return linePart.isEmpty() ? action : (linePart + " · " + action);
     }
 
     static int stableNotificationId(FeedEnvelope env) {
