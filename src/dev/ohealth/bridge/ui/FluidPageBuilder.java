@@ -83,19 +83,19 @@ final class FluidPageBuilder {
                             }
                             int warnColor = Miuix.dark(ctx) ? 0xFFFBBF24 : 0xFFD97706;
                             if ("provider_start_blocked".equals(error)) {
-                                providerStatusView.setText("已安装 MiUmsVerifier，但无法拉起提供端（请允许自启动/后台运行，点此重试）");
+                                providerStatusView.setText("已安装 MiUmsVerifier，但无法拉起（请允许自启动/后台，点此重试）");
                                 providerStatusView.setTextColor(warnColor);
                             } else if ("provider_outdated".equals(error)) {
-                                providerStatusView.setText("已检测到 MiUmsVerifier，但缺少 Feed v1 接口（请升级至 v0.3.0+，点此重试）");
+                                providerStatusView.setText("已检测到 MiUmsVerifier，但版本过旧（需 v0.3.0+，点此重试）");
                                 providerStatusView.setTextColor(warnColor);
                             } else if ("provider_unauthorized".equals(error)) {
-                                providerStatusView.setText("MiUMS 提供端拒绝访问（请检查双方版本是否匹配，点此重试）");
+                                providerStatusView.setText("MiUMS 提供端拒绝访问（请检查版本，点此重试）");
                                 providerStatusView.setTextColor(warnColor);
                             } else if ("provider_untrusted".equals(error)) {
                                 providerStatusView.setText("检测到非授信 MiUMS 提供端（已拦截，点此重试）");
                                 providerStatusView.setTextColor(warnColor);
                             } else if ("provider_missing".equals(error)) {
-                                providerStatusView.setText("未检测到 MiUMS 数据提供端（未安装或未启用，点此重试）");
+                                providerStatusView.setText("未检测到 MiUMS 提供端（未安装或未启用，点此重试）");
                                 providerStatusView.setTextColor(Miuix.textSub(ctx));
                             } else {
                                 providerStatusView.setText("MiUMS 提供端连接失败：" + (error == null || error.isEmpty() ? "未知错误" : error) + "（点此重试）");
@@ -214,8 +214,9 @@ final class FluidPageBuilder {
 
         // 1b) 非小米系统开关卡片（单一开关，默认关闭）
         LinearLayout nonXiaomiCard = Miuix.card(ctx);
+        ((LinearLayout.LayoutParams) nonXiaomiCard.getLayoutParams()).topMargin = Miuix.dp(ctx, 12);
         View nonXiaomiRow = Miuix.switchRow(ctx, "非小米系统",
-                "开启后自动启用多应用流体云，并从 MiUMS 数据提供端（MiUmsVerifier）获取流体云通知；小米 HyperOS 请保持关闭",
+                "经 MiUmsVerifier 获取流体云，小米系统请保持关闭",
                 nonXiaomiOs, new Miuix.SwitchRowListener() {
                     @Override
                     public void onChanged(boolean checked) {
@@ -223,13 +224,18 @@ final class FluidPageBuilder {
                     }
                 });
         Miuix.Switch swNonXiaomiOs = (Miuix.Switch) nonXiaomiRow.getTag();
-        nonXiaomiCard.addView(nonXiaomiRow);
+        nonXiaomiCard.addView(nonXiaomiRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
         Miuix.addDivider(ctx, nonXiaomiCard, 18);
         TextView providerStatusView = Miuix.label(ctx, "正在检测 MiUMS 数据提供端…",
                 12f, Miuix.textSub(ctx), false);
+        providerStatusView.setLineSpacing(Miuix.dp(ctx, 2), 1f);
         providerStatusView.setPadding(Miuix.dp(ctx, 18), Miuix.dp(ctx, 10),
                 Miuix.dp(ctx, 18), Miuix.dp(ctx, 12));
-        nonXiaomiCard.addView(providerStatusView);
+        nonXiaomiCard.addView(providerStatusView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
         root.addView(nonXiaomiCard);
 
         final Controller controller = new Controller(

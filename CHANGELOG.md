@@ -1,5 +1,13 @@
 # 变更记录
 
+## 2.107.4（256，修复流体云二级页「非小米系统」卡片间距与文案排版）
+
+- **修复卡片紧贴重叠与文案拥挤（`FluidPageBuilder`）**：
+  - `Miuix.card(ctx)` 默认上下外边距为 `0dp`，`nonXiaomiCard` 紧接 `coreCard` 且无小节标题导致两张圆角卡片直接相贴；现为 `nonXiaomiCard` 增加 `12dp` `topMargin`。
+  - 精简「非小米系统」开关副标题为「经 MiUmsVerifier 获取流体云，小米系统请保持关闭」，并精简各提供端错误状态文案以便 1–2 行内整齐换行；显式设置 `nonXiaomiRow` 与 `providerStatusView` 的 `MATCH_PARENT`/`WRAP_CONTENT` 布局参数，并为状态行添加 `2dp` 行间距。
+- **严格隔离**：仅改动 `FluidPageBuilder.java` 与版本字段，未触及 `fluid/`、`miums/`、`feed/`、`assets/` 及 `MiUmsVerifier`。
+- **验证状态**：Linux 编译（`UPK count: 18`、`Nav icon count: 24`）与官方 Release 签名一致性校验通过（`versionCode=256`, `versionName=2.107.4`）；实机 UI 间距与换行效果待覆盖安装复核。
+
 ## 2.107.3（255，小米系统方案同步地铁乘车大标题显示下一站名）
 
 - **提取共用纯 Java 8 下一站工具（`AmapTransitPhase`）**：
