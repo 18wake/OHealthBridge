@@ -94,7 +94,7 @@ final class AmapSceneData {
                 || (FluidTemplateRouter.hasRidePlate(all) && has(all, "司机", "接驾", "上车", "打车"))) {
             return fromText(AmapSceneSource.TAXI, title, body);
         }
-        if ((has(all, "下一站", "即将到站", "已到站", "到站提醒", "换乘", "站后下车")
+        if ((has(all, "下一站", "即将到达", "即将到站", "已到站", "到站提醒", "换乘", "站后下车")
                 && (routeChannel || FluidTemplateRouter.looksLikePublicTransit(AmapRouteSource.AMAP_PACKAGE, all)))
                 || (has(all, "公交导航", "地铁导航") && has(all, "站", "开往"))) {
             return fromText(AmapSceneSource.TRANSIT, title, body);
@@ -227,11 +227,19 @@ final class AmapSceneData {
                     return null;
                 }
                 String cardTitle = join(line, title);
+                if (!next.isEmpty()) {
+                    String promoted = AmapTransitPhase.applyNextStationTitle(
+                            cardTitle, line, title, next, true, false);
+                    if (!promoted.isEmpty() && promoted.contains(next)) {
+                        cardTitle = promoted;
+                    }
+                }
                 if (cardTitle.isEmpty()) {
                     cardTitle = current.isEmpty() ? "公交地铁导航" : current;
                 }
                 return fromText(type, cardTitle, join(body,
-                        next.isEmpty() ? "" : "下一站 " + next, current.isEmpty() ? "" : "当前站 " + current,
+                        next.isEmpty() || cardTitle.contains(next) ? "" : "下一站 " + next,
+                        current.isEmpty() ? "" : "当前站 " + current,
                         exit.isEmpty() ? "" : "下车站 " + exit, transfer.isEmpty() ? "" : "换乘 " + transfer,
                         stops < 0 ? "" : "剩 " + stops + " 站", eta));
             }

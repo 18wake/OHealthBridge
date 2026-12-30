@@ -1,5 +1,20 @@
 # 变更记录
 
+## 2.107.3（255，小米系统方案同步地铁乘车大标题显示下一站名）
+
+- **提取共用纯 Java 8 下一站工具（`AmapTransitPhase`）**：
+  - 新增 `extractNextStationFromText`、`extractStationFromSubText`（排除 `7站`、时长、时刻及非站名关键词）、`stripRedundantNextStation` 与 `applyNextStationTitle`（仅在乘车且未偏航时生成 `<线路> · 下一站 <站名>` / `<线路> · 即将到达 <站名>`，幂等校验仅匹配完整前缀加站名，避免终点站方向文案误判）。
+  - `ExternalFeedConverter.applyTransitNextStationTitle` 改为委托上述共用方法，使小米与非小米方案共享同一规则。
+- **同步小米 HyperOS 第一层公交/地铁解析与跨源缓存**：
+  - `AmapMessageParser`：`TRANSIT` `cardData` 分支新增 3 级 `nextStation` 提取（显式 JSON 键 → `subText` 纯站名 → `title`/`subTitleItems`/`remainMessage`/`tip` 文案正则），乘车且未偏航时提升至大标题并去除副标题重复站名；新增纯 Java `NextStationTracker`（`30s` 下一站缓存、`15s` 主通道保护期内原位补全但不刷新 `lastRichAtMs`，切段/非乘车/`end`/步行接管时清空）。
+  - `AmapSceneData`：`fromNotification` 补充 `即将到达` 关键字；`infos` 分支同样提升 `nextStation` 至大标题并去重副标题。
+  - `AmapSceneSource`：在 `sendTransit`、`send`（`TRANSIT` 及 `WALK` 接管）与 `emitEnd` 接入 `NextStationTracker`，未新增任何 DexKit Hook。
+- **严格隔离**：第 2–4 层（`src/dev/ohealth/bridge/miums/*`、`Seedling*`、`Compat*`、`assets/miums/upk/*`）以及 `AmapTransitOwnership`、`AmapNavigationSession`、`AmapFluidBridge`、`AmapRouteSource`、`AmapLocalGuidance`、`AmapMessageSource` 均保持零改动。
+- **验证状态**：
+  - **已通过**：纯 Java 8 零 `android.*` 检查（`AmapTransitPhase`、`AmapMessageParser`、`ExternalFeedConverter`）；`TestOHealthFeedConsumer`、`TestAlignmentV2` 全通；Linux 编译（`UPK count: 18`、`Nav icon count: 24`）与官方 Release 签名一致性校验通过（`versionCode=255`, `versionName=2.107.3`）；仓库 JVM 单测 **17/20 通过（1290 项检查）**，其中 `AmapTransitStationTest` 由 68 项扩展至 **95 项全部通过**。
+  - **未触及的既有基线差异**：`ExpressPickupTest`、`OfficialLiteSeedlingTest`、`TaobaoSeedlingTest` 3 项为上游基线既有断言差异（本轮未修改对应第 2–3 层代码）。
+  - **待实机验证**：小米 HyperOS 实机覆盖升级后，验证地铁乘车大标题下一站显示、副标题去重、跨源 `route_notice` 补全以及步行/换乘/偏航边界表现。
+
 ## 2.107.2（254，修复非小米系统高德公交/地铁剩余时间、下一站大标题与导航通道优先级）
 
 - **公交/地铁消费端幂等对齐（`ExternalFeedConverter`）**：

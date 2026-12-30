@@ -314,31 +314,9 @@ final class ExternalFeedConverter {
     static String applyTransitNextStationTitle(String title, String transitLine,
                                                String transitNodes, int transitIndex,
                                                String nextStation, boolean offRoute) {
-        String safeTitle = title == null ? "" : title.trim();
-        if (offRoute || nextStation == null || nextStation.trim().isEmpty()
-                || !AmapTransitPhase.isRiding(transitNodes, transitIndex)) {
-            return safeTitle;
-        }
-        String station = nextStation.trim()
-                .replaceFirst("^(?:下一站|即将到达|即将到站)[：:\\s·\\-]*", "").trim();
-        if (station.isEmpty() || safeTitle.contains(station)) {
-            return safeTitle;
-        }
-        String action = (safeTitle.contains("即将到") || safeTitle.contains("准备下车"))
-                ? ("即将到达 " + station)
-                : ("下一站 " + station);
-        String linePart = transitLine == null ? "" : transitLine.trim();
-        if (linePart.isEmpty()) {
-            int sep = safeTitle.indexOf(" · ");
-            if (sep > 0) {
-                String prefix = safeTitle.substring(0, sep).trim();
-                if (prefix.contains("号线") || prefix.contains("路") || prefix.contains("地铁")
-                        || prefix.contains("公交") || prefix.contains("快线") || prefix.contains("线")) {
-                    linePart = prefix;
-                }
-            }
-        }
-        return linePart.isEmpty() ? action : (linePart + " · " + action);
+        return AmapTransitPhase.applyNextStationTitle(
+                title, transitLine, title, nextStation,
+                AmapTransitPhase.isRiding(transitNodes, transitIndex), offRoute);
     }
 
     static int stableNotificationId(FeedEnvelope env) {

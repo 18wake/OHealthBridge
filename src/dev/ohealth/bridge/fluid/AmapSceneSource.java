@@ -23,6 +23,8 @@ final class AmapSceneSource {
     static final int TAXI = 201;
     static final int TAXI_V2 = 202;
     private static final AmapTransitOwnership transit = new AmapTransitOwnership();
+    private static final AmapMessageParser.NextStationTracker transitNextStation =
+            new AmapMessageParser.NextStationTracker();
     private static boolean nativeMode;
 
     private AmapSceneSource() {
@@ -157,6 +159,7 @@ final class AmapSceneSource {
 
     private static void emitEnd(AmapSceneData end, String reason) {
         try {
+            transitNextStation.reset();
             sendRaw(end);
             Xp.log(TAG, "transit_page_end reason=" + reason);
         } catch (ReflectiveOperationException | RuntimeException e) {
@@ -168,6 +171,9 @@ final class AmapSceneSource {
             throws ReflectiveOperationException {
         boolean destroyed = page != null && Boolean.TRUE.equals(Xp.callMethod(page, "hasDestroy"));
         AmapSceneData event = transit.transit(trip, page, destroyed, businessStart);
+        if (event != null) {
+            event = transitNextStation.onTransitFrame(event, android.os.SystemClock.elapsedRealtime());
+        }
         if (event != null) sendRaw(event);
     }
 
@@ -176,8 +182,15 @@ final class AmapSceneSource {
         AmapSceneData event;
         if (trip.type == TRANSIT) {
             event = transit.transit(trip, null, false);
+            if (event != null) {
+                event = transitNextStation.onTransitFrame(event, android.os.SystemClock.elapsedRealtime());
+            }
         } else if (trip.type == WALK) {
             event = transit.walk(trip);
+            if (event != null && event.details != null
+                    && event.details.optLong(AmapTransitOwnership.DETAIL_TAKEOVER, 0L) > 0L) {
+                transitNextStation.reset();
+            }
         } else {
             event = trip;
         }
