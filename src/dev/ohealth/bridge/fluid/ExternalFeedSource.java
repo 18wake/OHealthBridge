@@ -7,6 +7,9 @@ import android.os.Bundle;
 import android.os.Process;
 import android.service.notification.StatusBarNotification;
 
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -135,10 +138,11 @@ final class ExternalFeedSource implements LiveCardSink {
         }
         mDedupPolicy.onExternalRemove(envelope.sessionKey);
         final String sessionKey = envelope.sessionKey;
+        final boolean arrived = envelope.payload != null && envelope.payload.optBoolean("arrived", false);
         mBridge.queueFocus(new Runnable() {
             @Override
             public void run() {
-                removeSessionOnWorker(sessionKey);
+                removeSessionOnWorker(sessionKey, arrived);
             }
         });
     }
@@ -191,7 +195,7 @@ final class ExternalFeedSource implements LiveCardSink {
                     }
                 }
                 for (String key : stale) {
-                    removeSessionOnWorker(key);
+                    removeSessionOnWorker(key, false);
                 }
                 if (activeSessions != null) {
                     for (FeedEnvelope env : activeSessions) {
@@ -215,7 +219,8 @@ final class ExternalFeedSource implements LiveCardSink {
     private void upsertSessionOnWorker(FeedEnvelope env, Map<String, byte[]> assets) {
         if (FeedProtocolV1.EVENT_REMOVE.equals(env.eventType)
                 || FeedProtocolV1.STATE_CANCELLED.equals(env.lifecycle.state)) {
-            removeSessionOnWorker(env.sessionKey);
+            boolean arrived = env.payload != null && env.payload.optBoolean("arrived", false);
+            removeSessionOnWorker(env.sessionKey, arrived);
             return;
         }
         long now = System.currentTimeMillis();
@@ -245,8 +250,23 @@ final class ExternalFeedSource implements LiveCardSink {
                 }
                 String[] parts = ExternalFeedConverter.formatCruiseTrafficText(env, now);
                 int remainSec = ExternalFeedConverter.extractTrafficLightRemainSeconds(env, now);
+                JSONObject tlDetails = new JSONObject();
+                try {
+                    tlDetails.put("source", "oppo");
+                    if (env.payload != null && env.payload.has("trafficLightStatus")) {
+                        tlDetails.put("trafficLightStatus", env.payload.opt("trafficLightStatus"));
+                    }
+                    if (env.payload != null && env.payload.has("trafficLightDirection")) {
+                        tlDetails.put("trafficLightDirection", env.payload.opt("trafficLightDirection"));
+                    }
+                    if (remainSec >= 0) {
+                        tlDetails.put("trafficLightRemainSeconds", remainSec);
+                    }
+                } catch (Throwable ignored) {
+                }
+                // Do NOT pass traffic light countdown as route ETA seconds.
                 AmapSceneData scene = new AmapSceneData(
-                        AmapSceneSource.DRIVE, false, parts[0], parts[1], -1, remainSec, -1, null);
+                        AmapSceneSource.DRIVE, false, parts[0], parts[1], -1, -1, -1, null, "", -1, tlDetails);
                 synchronized (mStateLock) {
                     mActiveAmapScenes.put(env.sessionKey, scene.type);
                     mCruiseTrafficKeys.add(env.sessionKey);
@@ -254,7 +274,8 @@ final class ExternalFeedSource implements LiveCardSink {
                 mBridge.onExternalAmapScene(scene);
                 return;
             }
-            AmapSceneData scene = ExternalFeedConverter.toAmapSceneData(env, assets);
+            Map<String, byte[]> safeAssets = normalizeTurnIconToPng(assets);
+            AmapSceneData scene = ExternalFeedConverter.toAmapSceneData(env, safeAssets);
             if (scene != null) {
                 synchronized (mStateLock) {
                     mActiveAmapScenes.put(env.sessionKey, scene.type);
@@ -289,7 +310,7 @@ final class ExternalFeedSource implements LiveCardSink {
         mBridge.onExternalNotificationPosted(sbn);
     }
 
-    private void removeSessionOnWorker(String sessionKey) {
+    private void removeSessionOnWorker(String sessionKey, boolean arrived) {
         StatusBarNotification sbn;
         Integer sceneType;
         synchronized (mStateLock) {
@@ -301,8 +322,47 @@ final class ExternalFeedSource implements LiveCardSink {
             mBridge.onExternalNotificationRemoved(sbn);
         }
         if (sceneType != null && sceneType > 0) {
-            mBridge.onExternalAmapScene(AmapSceneData.end(sceneType));
+            AmapSceneData ended = AmapSceneData.end(sceneType);
+            if (arrived) {
+                JSONObject d = new JSONObject();
+                try {
+                    d.put("arrived", true);
+                } catch (Throwable ignored) {
+                }
+                ended = ended.withDetails(d);
+            }
+            mBridge.onExternalAmapScene(ended);
         }
+    }
+
+    private static Map<String, byte[]> normalizeTurnIconToPng(Map<String, byte[]> assets) {
+        if (assets == null || assets.isEmpty()) {
+            return assets;
+        }
+        byte[] raw = assets.get(FeedProtocolV1.ASSET_TURN_ICON);
+        if (raw == null || raw.length < 4) {
+            return assets;
+        }
+        if ((raw[0] & 0xFF) == 0x89 && raw[1] == 'P' && raw[2] == 'N' && raw[3] == 'G') {
+            return assets;
+        }
+        Bitmap bmp = decodeBitmap(raw);
+        if (bmp == null) {
+            return assets;
+        }
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            if (bmp.compress(Bitmap.CompressFormat.PNG, 100, bos)) {
+                byte[] png = bos.toByteArray();
+                if (png.length > 0 && png.length <= 65536) {
+                    Map<String, byte[]> copy = new LinkedHashMap<String, byte[]>(assets);
+                    copy.put(FeedProtocolV1.ASSET_TURN_ICON, png);
+                    return copy;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return assets;
     }
 
     private void clearAllOnWorker() {

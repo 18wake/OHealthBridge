@@ -1339,6 +1339,8 @@ public class ConfigActivity extends Activity {
         super.onResume();
         if (currentPage == PAGE_WELCOME && welcomeController != null) {
             welcomeController.refreshAsync();
+        } else if (currentPage == PAGE_FLUID && fluidPageController != null) {
+            fluidPageController.refreshProviderStatusAsync();
         }
         final int revision = alarmEditRevision;
         new Thread(new Runnable() {
@@ -1621,7 +1623,9 @@ public class ConfigActivity extends Activity {
                 }
                 clearModuleCache();
                 if (showSuccessToast) {
-                    showToast("已自动保存 · 重启 OPPO 健康后生效");
+                    showToast(nonXiaomiOsChanged
+                            ? "已自动保存 · 请重启 OPPO 健康与高德地图后生效"
+                            : "已自动保存 · 重启 OPPO 健康后生效");
                 }
             }
         });

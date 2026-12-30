@@ -70,6 +70,7 @@ final class FluidPageBuilder {
                     final boolean ok = caps != null && caps.getBoolean("ok", false);
                     final String version = caps == null ? "" : caps.getString("providerVersion", "");
                     final int activeCount = caps == null ? 0 : caps.getInt("activeCount", 0);
+                    final String error = caps == null ? "no_response" : caps.getString("error", "");
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
@@ -78,9 +79,27 @@ final class FluidPageBuilder {
                                 providerStatusView.setText(
                                         "已连接 MiUMS 提供端" + verPart + " · 活跃会话 " + activeCount + " 个");
                                 providerStatusView.setTextColor(Miuix.dark(ctx) ? 0xFF34D399 : 0xFF0B875B);
-                            } else {
-                                providerStatusView.setText("未检测到 MiUMS 数据提供端（未安装或未启用）");
+                                return;
+                            }
+                            int warnColor = Miuix.dark(ctx) ? 0xFFFBBF24 : 0xFFD97706;
+                            if ("provider_start_blocked".equals(error)) {
+                                providerStatusView.setText("已安装 MiUmsVerifier，但无法拉起提供端（请允许自启动/后台运行，点此重试）");
+                                providerStatusView.setTextColor(warnColor);
+                            } else if ("provider_outdated".equals(error)) {
+                                providerStatusView.setText("已检测到 MiUmsVerifier，但缺少 Feed v1 接口（请升级至 v0.3.0+，点此重试）");
+                                providerStatusView.setTextColor(warnColor);
+                            } else if ("provider_unauthorized".equals(error)) {
+                                providerStatusView.setText("MiUMS 提供端拒绝访问（请检查双方版本是否匹配，点此重试）");
+                                providerStatusView.setTextColor(warnColor);
+                            } else if ("provider_untrusted".equals(error)) {
+                                providerStatusView.setText("检测到非授信 MiUMS 提供端（已拦截，点此重试）");
+                                providerStatusView.setTextColor(warnColor);
+                            } else if ("provider_missing".equals(error)) {
+                                providerStatusView.setText("未检测到 MiUMS 数据提供端（未安装或未启用，点此重试）");
                                 providerStatusView.setTextColor(Miuix.textSub(ctx));
+                            } else {
+                                providerStatusView.setText("MiUMS 提供端连接失败：" + (error == null || error.isEmpty() ? "未知错误" : error) + "（点此重试）");
+                                providerStatusView.setTextColor(warnColor);
                             }
                         }
                     });
@@ -215,6 +234,12 @@ final class FluidPageBuilder {
 
         final Controller controller = new Controller(
                 ctx, swFluid, swNonXiaomiOs, providerStatusView, initialCompatCsv);
+        providerStatusView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                controller.refreshProviderStatusAsync();
+            }
+        });
 
         // 2) 筛选本地已安装的双模式应用
         String[] groups = new String[]{"外卖与生鲜", "打车与骑行", "影音与票务"};

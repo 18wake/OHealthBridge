@@ -111,36 +111,117 @@ final class ExternalFeedConverter {
         int type = resolveAmapSceneType(env);
         if (FeedProtocolV1.EVENT_REMOVE.equals(env.eventType)
                 || FeedProtocolV1.STATE_CANCELLED.equals(env.lifecycle.state)) {
-            return AmapSceneData.end(type);
+            AmapSceneData ended = AmapSceneData.end(type);
+            if (p != null && p.optBoolean("arrived", false)) {
+                JSONObject d = new JSONObject();
+                try {
+                    d.put("arrived", true);
+                } catch (Throwable ignored) {
+                }
+                ended = ended.withDetails(d);
+            }
+            return ended;
         }
         String title = FeedEnvelope.optStr(p, "title", "");
+        if (title.isEmpty()) {
+            title = FeedEnvelope.optStr(p, "mainTitle", "");
+        }
         if (title.isEmpty()) {
             String distText = FeedEnvelope.optStr(p, "distanceText", "");
             String distUnit = FeedEnvelope.optStr(p, "distanceUnit", "");
             String op = FeedEnvelope.optStr(p, "operation", "");
             String distCombined = distText.isEmpty() ? "" : (distText + distUnit);
             if (!distCombined.isEmpty() && !op.isEmpty()) {
-                title = distCombined + " " + op;
+                title = op.contains(distCombined)
+                        ? op
+                        : (distCombined + (op.startsWith("后") ? "" : "后") + op);
             } else {
                 title = !distCombined.isEmpty() ? distCombined : op;
             }
+        }
+        int stepMeters = p.optInt("stepMeters", -1);
+        if ((type == AmapSceneSource.WALK || type == AmapSceneSource.RIDE)
+                && stepMeters > 0 && stepMeters < 100000
+                && !title.isEmpty() && !title.matches(".*[0-9].*")
+                && !FluidTemplateRouter.turnLabel(title).isEmpty()) {
+            title = stepMeters + "米后" + title;
         }
         String body = FeedEnvelope.optStr(p, "subTitle", "");
         if (body.isEmpty()) {
             body = FeedEnvelope.optStr(p, "roadName", "");
         }
-        int tlSec = p.optInt("trafficLightRemainSeconds", -1);
-        if (tlSec > 0) {
-            String tlSuffix = "红绿灯 " + tlSec + "秒";
-            body = body.isEmpty() ? tlSuffix : (body + " · " + tlSuffix);
+        if (isAmapTaxi(env)) {
+            if (body.isEmpty()) {
+                body = FeedEnvelope.optStr(p, "content", "");
+            }
+            String des = FeedEnvelope.optStr(p, "desc1", "");
+            if (!des.isEmpty() && !body.contains(des)) {
+                body = body.isEmpty() ? des : (body + " · " + des);
+            }
         }
-        int remainMeters = p.optInt("remainMeters", -1);
-        int distMeters = p.optInt("distanceMeters", -1);
-        int meters = remainMeters >= 0 ? remainMeters : distMeters;
+        // Keep step turn distance (distanceMeters) strictly separate from total route remaining distance.
+        int meters = p.optInt("remainMeters", -1);
         int seconds = p.optInt("remainSeconds", -1);
         int percent = p.optInt("progress", -1);
+        String transitNodes = FeedEnvelope.optStr(p, "transitNodes", "");
+        int transitIndex = p.optInt("transitIndex", -1);
         byte[] arrow = assets == null ? null : assets.get(FeedProtocolV1.ASSET_TURN_ICON);
-        return new AmapSceneData(type, false, title, body, meters, seconds, percent, arrow);
+
+        JSONObject details = new JSONObject();
+        try {
+            details.put("source", FeedProtocolV1.CH_AMAP_HOOK.equals(env.sourceChannel) ? "wearable" : "oppo");
+            String rawIcon = FeedEnvelope.optStr(p, "icon", "");
+            if (!rawIcon.isEmpty()) {
+                String normIcon = AmapMessageParser.navigationIcon(rawIcon);
+                if (!normIcon.isEmpty()) {
+                    details.put("icon", normIcon);
+                }
+            }
+            if (stepMeters >= 0) {
+                details.put("stepMeters", stepMeters);
+            }
+            if (p.has("gpsSignalStatus") && !p.isNull("gpsSignalStatus")) {
+                details.put("gpsSignalStatus", p.optInt("gpsSignalStatus", -1));
+            }
+            if (p.has("isOverview") && !p.isNull("isOverview")) {
+                details.put("isOverview", p.optBoolean("isOverview", false));
+            }
+            if (p.optBoolean("unknownFootMode", false)) {
+                details.put("unknownFootMode", true);
+            }
+            int remainStations = p.optInt("remainStations", -1);
+            if (remainStations >= 0) {
+                details.put("remainStations", remainStations);
+            }
+            if (p.has("trafficLightStatus") && !p.isNull("trafficLightStatus")) {
+                details.put("trafficLightStatus", firstInt(p.opt("trafficLightStatus"), 0));
+            }
+            if (p.has("trafficLightDirection") && !p.isNull("trafficLightDirection")) {
+                details.put("trafficLightDirection", firstInt(p.opt("trafficLightDirection"), 0));
+            }
+            if (p.has("trafficLightRemainSeconds") && !p.isNull("trafficLightRemainSeconds")) {
+                details.put("trafficLightRemainSeconds", firstInt(p.opt("trafficLightRemainSeconds"), -1));
+            }
+            int dirCount = p.optInt("directionCount", 0);
+            if (dirCount > 0) {
+                details.put("directionCount", Math.min(dirCount, 32));
+            }
+            if (p.has("iconType") && !p.isNull("iconType")) {
+                int iconType = p.optInt("iconType", -1);
+                if (iconType >= 0 && iconType < 1000) {
+                    details.put("iconType", iconType);
+                }
+            }
+            if (p.optBoolean("isLaneInfo", false)) {
+                details.put("isLaneInfo", true);
+            }
+            if (p.optBoolean("arrived", false)) {
+                details.put("arrived", true);
+            }
+        } catch (Throwable ignored) {
+        }
+        return new AmapSceneData(type, false, title, body, meters, seconds, percent,
+                arrow, transitNodes, transitIndex, details);
     }
 
     static int resolveAmapSceneType(FeedEnvelope env) {
@@ -161,7 +242,8 @@ final class ExternalFeedConverter {
         }
         if ("taxi".equalsIgnoreCase(navMode)
                 || "carHailing".equalsIgnoreCase(scene)
-                || "536879321".equals(env.serviceIdHint)) {
+                || "536879321".equals(env.serviceIdHint)
+                || "536877203".equals(FeedEnvelope.optStr(env.payload, "serviceId", ""))) {
             return AmapSceneSource.TAXI;
         }
         return AmapSceneSource.DRIVE;
@@ -173,10 +255,12 @@ final class ExternalFeedConverter {
         }
         String navMode = FeedEnvelope.optStr(env.payload, "navMode", "");
         String scene = FeedEnvelope.optStr(env.payload, "scene", "");
+        String sid = FeedEnvelope.optStr(env.payload, "serviceId", "");
         return "taxi".equalsIgnoreCase(navMode)
                 || "carHailing".equalsIgnoreCase(scene)
                 || "536879321".equals(env.serviceIdHint)
-                || "202".equals(FeedEnvelope.optStr(env.payload, "serviceId", ""));
+                || "202".equals(sid)
+                || "536877203".equals(sid);
     }
 
     static boolean isAmapDirectScene(FeedEnvelope env) {
@@ -298,6 +382,7 @@ final class ExternalFeedConverter {
             String islandLeft = FeedEnvelope.optStr(p, "islandLeft", "");
             String islandRight = FeedEnvelope.optStr(p, "islandRight", "");
             String islandShort = FeedEnvelope.optStr(p, "islandShort", "");
+            String islandPicKey = FeedEnvelope.optStr(p, "islandPicKey", "");
             int progress = p.optInt("progress", -1);
             int progressPoints = p.optInt("progressPoints", 0);
             String progressColorHex = FeedEnvelope.optStr(p, "progressColorHex", "");
@@ -390,7 +475,7 @@ final class ExternalFeedConverter {
                 v2.put("picInfo", picInfo);
             }
 
-            if (islandTimeoutSec > 0 || !islandLeft.isEmpty() || !islandRight.isEmpty()) {
+            if (islandTimeoutSec > 0 || !islandLeft.isEmpty() || !islandRight.isEmpty() || !islandPicKey.isEmpty()) {
                 JSONObject island = new JSONObject();
                 if (islandTimeoutSec > 0) {
                     island.put("islandTimeout", islandTimeoutSec);
@@ -412,6 +497,13 @@ final class ExternalFeedConverter {
                 }
                 if (big.length() > 0) {
                     island.put("bigIslandArea", big);
+                }
+                if (!islandPicKey.isEmpty()) {
+                    JSONObject small = new JSONObject();
+                    JSONObject spi = new JSONObject();
+                    spi.put("pic", islandPicKey);
+                    small.put("picInfo", spi);
+                    island.put("smallIslandArea", small);
                 }
                 v2.put("param_island", island);
             }

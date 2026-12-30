@@ -5,6 +5,7 @@ import android.content.ContentProviderClient;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.database.ContentObserver;
 import android.net.Uri;
@@ -37,6 +38,7 @@ public final class ExternalFeedClient {
     private static final Uri SESSIONS_URI = Uri.parse(FeedProtocolV1.URI_SESSIONS);
     private static final long PULL_COALESCE_MS = 50L;
     private static final long TTL_SWEEP_INTERVAL_MS = 30_000L;
+    private static final long[] RECONNECT_BACKOFF_MS = {5_000L, 15_000L, 30_000L, 60_000L};
     private static final int DELTA_LIMIT = FeedProtocolV1.MAX_EVENT_LOG;
 
     private final LiveCardSink mSink;
@@ -51,9 +53,18 @@ public final class ExternalFeedClient {
     private boolean mStarted;
     private volatile boolean mConnected;
     private long mCursorSeq = -1L;
+    private int mReconnectAttempt = 0;
+    private String mVerifiedProviderPkg;
     private final Map<String, FeedEnvelope> mActiveSessions = new LinkedHashMap<String, FeedEnvelope>();
 
     private final Runnable mPullTask = new Runnable() {
+        @Override
+        public void run() {
+            pullOnWorker();
+        }
+    };
+
+    private final Runnable mReconnectTask = new Runnable() {
         @Override
         public void run() {
             pullOnWorker();
@@ -94,11 +105,13 @@ public final class ExternalFeedClient {
             mObserver = new ContentObserver(mHandler) {
                 @Override
                 public void onChange(boolean selfChange) {
+                    mReconnectAttempt = 0;
                     schedulePull();
                 }
 
                 @Override
                 public void onChange(boolean selfChange, Uri uri) {
+                    mReconnectAttempt = 0;
                     schedulePull();
                 }
             };
@@ -120,6 +133,7 @@ public final class ExternalFeedClient {
                             return;
                         }
                     }
+                    mReconnectAttempt = 0;
                     schedulePull();
                 }
             };
@@ -161,6 +175,7 @@ public final class ExternalFeedClient {
         }
         if (h != null) {
             h.removeCallbacks(mPullTask);
+            h.removeCallbacks(mReconnectTask);
             h.removeCallbacks(mExpiryTask);
         }
         if (app != null && obs != null) {
@@ -181,6 +196,8 @@ public final class ExternalFeedClient {
         mActiveSessions.clear();
         mAssetCache.clear();
         mCursorSeq = -1L;
+        mReconnectAttempt = 0;
+        mVerifiedProviderPkg = null;
         updateConnection(false, "stopped");
     }
 
@@ -196,6 +213,7 @@ public final class ExternalFeedClient {
             @Override
             public void run() {
                 mCursorSeq = -1L;
+                mReconnectAttempt = 0;
                 pullOnWorker();
             }
         });
@@ -203,7 +221,8 @@ public final class ExternalFeedClient {
 
     /**
      * Lightweight capability probe for UI status display.
-     * Safe to invoke from a background thread even when the provider app is not installed.
+     * Safe to invoke from a background thread even when the provider app is not installed
+     * or package-visibility queries are restricted by the ROM.
      */
     public static Bundle probeCapabilities(Context ctx) {
         Bundle out = new Bundle();
@@ -212,24 +231,41 @@ public final class ExternalFeedClient {
             out.putString("error", "no_context");
             return out;
         }
-        String providerPkg = resolveAllowedProviderPackage(ctx);
-        if (providerPkg == null) {
-            out.putString("error", "provider_missing");
+        ProviderInfo pi = resolveProviderInfo(ctx);
+        if (pi != null && pi.packageName != null && !FeedProtocolV1.isAllowedProviderPackage(pi.packageName)) {
+            out.putString("error", "provider_untrusted");
             return out;
         }
         ContentProviderClient client = null;
         try {
+            // Always attempt direct acquisition even if PM resolveContentProvider returned null.
             client = ctx.getContentResolver().acquireUnstableContentProviderClient(FeedProtocolV1.AUTHORITY);
             if (client == null) {
-                out.putString("error", "provider_unavailable");
+                if (pi != null) {
+                    out.putString("error", "provider_start_blocked");
+                } else if (isAnyAllowedProviderInstalled(ctx)) {
+                    out.putString("error", "provider_outdated");
+                } else {
+                    out.putString("error", "provider_missing");
+                }
                 return out;
             }
             Bundle resp = client.call(FeedProtocolV1.METHOD_GET_CAPABILITIES, null, null);
             if (resp != null && resp.getBoolean("ok", false)) {
-                resp.putString("resolvedPkg", providerPkg);
+                String resolvedPkg = (pi != null && pi.packageName != null)
+                        ? pi.packageName
+                        : resp.getString("providerPkg", "");
+                if (!FeedProtocolV1.isAllowedProviderPackage(resolvedPkg)) {
+                    out.putString("error", "provider_untrusted");
+                    return out;
+                }
+                resp.putString("resolvedPkg", resolvedPkg);
                 return resp;
             }
-            out.putString("error", resp == null ? "null_response" : "rejected");
+            out.putString("error", resp == null ? "null_response" : resp.getString("error", "rejected"));
+            return out;
+        } catch (SecurityException se) {
+            out.putString("error", "provider_unauthorized");
             return out;
         } catch (Throwable t) {
             out.putString("error", t.getClass().getSimpleName());
@@ -249,6 +285,21 @@ public final class ExternalFeedClient {
         }
         h.removeCallbacks(mPullTask);
         h.postDelayed(mPullTask, PULL_COALESCE_MS);
+    }
+
+    private void scheduleReconnect() {
+        Handler h;
+        synchronized (mLifecycleLock) {
+            if (!mStarted || mHandler == null) {
+                return;
+            }
+            h = mHandler;
+        }
+        int idx = Math.min(mReconnectAttempt, RECONNECT_BACKOFF_MS.length - 1);
+        long delayMs = RECONNECT_BACKOFF_MS[idx];
+        mReconnectAttempt = Math.min(mReconnectAttempt + 1, RECONNECT_BACKOFF_MS.length);
+        h.removeCallbacks(mReconnectTask);
+        h.postDelayed(mReconnectTask, delayMs);
     }
 
     private void scheduleExpiryIfNeeded() {
@@ -273,18 +324,30 @@ public final class ExternalFeedClient {
             }
             ctx = mAppCtx;
         }
-        String providerPkg = resolveAllowedProviderPackage(ctx);
-        if (providerPkg == null) {
-            handleDisconnect("provider_missing");
+        ProviderInfo pi = resolveProviderInfo(ctx);
+        if (pi != null && pi.packageName != null && !FeedProtocolV1.isAllowedProviderPackage(pi.packageName)) {
+            handleDisconnect("provider_untrusted");
             return;
         }
         ContentProviderClient client = null;
         try {
             client = ctx.getContentResolver().acquireUnstableContentProviderClient(FeedProtocolV1.AUTHORITY);
             if (client == null) {
-                handleDisconnect("provider_unavailable");
+                handleDisconnect(pi != null ? "provider_start_blocked" : "provider_unavailable");
                 return;
             }
+            String providerPkg = (pi != null && pi.packageName != null) ? pi.packageName : mVerifiedProviderPkg;
+            if (providerPkg == null || !FeedProtocolV1.isAllowedProviderPackage(providerPkg)) {
+                Bundle caps = client.call(FeedProtocolV1.METHOD_GET_CAPABILITIES, null, null);
+                String claimed = caps != null && caps.getBoolean("ok", false)
+                        ? caps.getString("providerPkg", "") : "";
+                if (!FeedProtocolV1.isAllowedProviderPackage(claimed)) {
+                    handleDisconnect("provider_untrusted");
+                    return;
+                }
+                providerPkg = claimed;
+            }
+            mVerifiedProviderPkg = providerPkg;
             if (mCursorSeq < 0L) {
                 if (!syncSnapshot(ctx, client, providerPkg)) {
                     handleDisconnect("snapshot_failed");
@@ -428,10 +491,22 @@ public final class ExternalFeedClient {
     private void handleDisconnect(String detail) {
         mActiveSessions.clear();
         mCursorSeq = -1L;
+        mVerifiedProviderPkg = null;
         updateConnection(false, detail);
+        scheduleReconnect();
     }
 
     private void updateConnection(boolean connected, String detail) {
+        if (connected) {
+            mReconnectAttempt = 0;
+            Handler h;
+            synchronized (mLifecycleLock) {
+                h = mHandler;
+            }
+            if (h != null) {
+                h.removeCallbacks(mReconnectTask);
+            }
+        }
         boolean changed = (mConnected != connected);
         mConnected = connected;
         if (changed && mSink != null) {
@@ -439,16 +514,26 @@ public final class ExternalFeedClient {
         }
     }
 
-    private static String resolveAllowedProviderPackage(Context ctx) {
+    private static ProviderInfo resolveProviderInfo(Context ctx) {
         try {
-            ProviderInfo pi = ctx.getPackageManager().resolveContentProvider(FeedProtocolV1.AUTHORITY, 0);
-            if (pi == null || pi.packageName == null) {
-                return null;
-            }
-            return FeedProtocolV1.isAllowedProviderPackage(pi.packageName) ? pi.packageName : null;
+            return ctx.getPackageManager().resolveContentProvider(FeedProtocolV1.AUTHORITY, 0);
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    private static boolean isAnyAllowedProviderInstalled(Context ctx) {
+        PackageManager pm = ctx.getPackageManager();
+        String[] pkgs = {FeedProtocolV1.PROVIDER_PKG_VERIFIER, FeedProtocolV1.PROVIDER_PKG_PROD};
+        for (String pkg : pkgs) {
+            try {
+                if (pm.getPackageInfo(pkg, 0) != null) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
     private static void closeQuietly(ContentProviderClient client) {

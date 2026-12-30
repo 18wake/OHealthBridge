@@ -1,5 +1,19 @@
 # 变更记录
 
+## 2.107.1（253，修复「非小米系统」MiUMS 提供端检测与高德全场景模板对齐）
+
+- **修复 MiUMS 数据提供端「未检测到」与自动重连问题**：
+  - `AndroidManifest.xml` 新增 `<queries>` 声明 `dev.miums.verifier`、`dev.miums.provider` 及 `dev.miums.provider.feed` authority，解决部分 ROM 应用列表可见性限制导致的误判。
+  - `ExternalFeedClient` 不再在 `resolveContentProvider()` 返回空时直接中止，改为直接尝试 `acquireUnstableContentProviderClient` 并通过 `getCapabilities.providerPkg` 校验授信提供端；区分 `provider_start_blocked`、`provider_outdated`、`provider_unauthorized`、`provider_untrusted`、`provider_missing` 等具体原因，并新增有界指数退避自动重连（`5s → 15s → 30s → 60s`）。
+  - `FluidPageBuilder` 按具体错误码展示可操作提示并支持点击重新检测；`ConfigActivity.onResume` 在流体云页自动刷新提供端状态，切换「非小米系统」时提示重启 OPPO 健康与高德地图。
+- **对齐非小米外部获取层（第一层 `ExternalFeed*`）与第二层高德模板语义**：
+  - `FeedProtocolV1` 同步新增 `AMAP_HOOK` 来源通道常量。
+  - `ExternalFeedConverter.toAmapSceneData` 改为调用 11 参 `AmapSceneData` 构造函数：不再将路口距离 `distanceMeters` 误填入全程剩余距离 `meters`；驾车标题对齐 `<dist>后<op>`；补齐白名单 `details`（`source`、`icon`、`stepMeters`、`gpsSignalStatus`、`isOverview`、`unknownFootMode`、`remainStations`、`trafficLight*`、`directionCount`、`iconType`、`isLaneInfo`、`arrived`）；透传 `transitNodes` 与 `transitIndex`；高德打车兼容 `536877203` 并回填 `content`/`desc1`。
+  - `ExternalFeedConverter.buildFocusParamJson` 在缺少 `rawFocusParam` 时将 `islandPicKey` 写入 `param_island.smallIslandArea.picInfo.pic`。
+  - `ExternalFeedSource` 在撤卡时透传 `arrived` 标志；修复巡航红绿灯误将信号灯倒计时填作行程 ETA `seconds` 的问题；对非 PNG 转向箭头执行防御性 PNG 转码。
+- **严格隔离**：第一层小米系统原有识别方案（`AmapRouteSource`、`AmapSceneSource`、`AmapMessageSource`、`AmapMessageParser`、`AmapLocalGuidance`、`HyperOsFocusParser`、`Baidu*`、`FluidTemplateRouter` 等）与第二～四层转发渲染代码均保持零改动。
+- **验证状态**：本轮已完成主机 JVM 联调/回归测试与 Linux `--compile-only` 构建；签名与实机验证结果见交付报告。
+
 ## 2.107.0（252，新增「非小米系统」开关与 MiUMS Feed Protocol v1 外部获取层）
 
 - **保留小米 HyperOS 原有架构，新增单一「非小米系统」开关（默认关闭）**：

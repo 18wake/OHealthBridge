@@ -47,6 +47,7 @@ public final class FeedProtocolV1 {
     public static final String CH_CH4_SHARED = "CH4_SHARED";
     public static final String CH_CH6_MIPUSH = "CH6_MIPUSH";
     public static final String CH_CH6_LOCAL_FOCUS = "CH6_LOCAL_FOCUS";
+    public static final String CH_AMAP_HOOK = "AMAP_HOOK";
 
     // Modular template types.
     public static final String TPL_FOCUS_PROGRESS = "FOCUS_PROGRESS";
