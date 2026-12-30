@@ -40,8 +40,11 @@ import java.util.regex.Pattern;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import dev.ohealth.bridge.Config;
 import dev.ohealth.bridge.Targets;
 import dev.ohealth.bridge.Xp;
+import dev.ohealth.bridge.feed.ExternalFeedClient;
+import dev.ohealth.bridge.ui.CameraSettings;
 import dev.ohealth.bridge.util.Diag;
 import io.github.libxposed.api.XposedInterface;
 
@@ -79,6 +82,7 @@ public final class AmapFluidBridge {
     private final Class<?> transceiver;
     private final boolean enabled;
     private final boolean nativeMode;
+    private final boolean nonXiaomiOs;
     private final FocusFluidCards focusCards;
     private boolean cleanupSubmitted;
     private String activeKey;
@@ -161,16 +165,47 @@ public final class AmapFluidBridge {
     private long officialLiteRetryVersion;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile int listenerGeneration;
+    private volatile NotificationListenerService listenerService;
+    private ExternalFeedSource externalFeedSource;
+    private ExternalFeedClient externalFeedClient;
+    private boolean externalFeedStarted;
+    private int externalFeedRetryAttempt;
+    private final Runnable externalFeedRetryTask = new Runnable() {
+        @Override public void run() {
+            startExternalFeedWhenReady();
+        }
+    };
 
     private AmapFluidBridge(Method enqueue, Object removeTarget, Method remove,
-                            Class<?> transceiver, boolean enabled, boolean nativeMode) {
+                            Class<?> transceiver, boolean enabled, boolean nativeMode,
+                            boolean nonXiaomiOs) {
         this.enqueue = enqueue;
         this.removeTarget = removeTarget;
         this.remove = remove;
         this.transceiver = transceiver;
         this.enabled = enabled;
         this.nativeMode = nativeMode;
+        this.nonXiaomiOs = nonXiaomiOs;
         this.focusCards = new FocusFluidCards(enabled, nativeMode, removeTarget, remove);
+        if (enabled && nativeMode && nonXiaomiOs) {
+            this.externalFeedSource = new ExternalFeedSource(this);
+            this.externalFeedClient = new ExternalFeedClient(this.externalFeedSource);
+        }
+    }
+
+    private static boolean readNonXiaomiOs(Context context) {
+        try {
+            Boolean remote = CameraSettings.read(context, "non_xiaomi_os_enabled");
+            if (remote != null) {
+                return remote;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            return Config.get().nonXiaomiOs;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     public static void install(ClassLoader cl, XposedInterface xp, boolean enabled) {
@@ -202,12 +237,16 @@ public final class AmapFluidBridge {
                 transceiver = Xp.findClass(transceiverName);
             } catch (Throwable ignored) {
             }
+            boolean nonXiaomiOs = readNonXiaomiOs(Targets.appContext());
             AmapFluidBridge bridge = new AmapFluidBridge(
                     enqueue,
                     removeRes == null ? null : removeRes[0], removeRes == null ? null : (Method) removeRes[1],
-                    transceiver, enabled, nativeMode);
+                    transceiver, enabled, nativeMode, nonXiaomiOs);
             if (enabled) {
                 bridge.registerTripReceiverWhenReady();
+                if (bridge.externalFeedClient != null) {
+                    bridge.startExternalFeedWhenReady();
+                }
             }
             Class<?> listener = Xp.findClass(
                     "com.heytap.health.watch.commonnotification.HeytapNotificationListenerService");
@@ -218,69 +257,16 @@ public final class AmapFluidBridge {
                         protected Object before(XposedInterface.Chain chain) {
                             NotificationListenerService service =
                                     (NotificationListenerService) chain.getThisObject();
+                            bridge.listenerService = service;
                             StatusBarNotification sbn = (StatusBarNotification) chain.getArg(0);
                             if (sbn == null) {
                                 return PROCEED;
                             }
-                            if (bridge.nativeMode && TAOBAO.equals(sbn.getPackageName())) {
-                                try {
-                                    if (TaobaoSeedlingChannel.handle(service, sbn)) {
-                                        bridge.scheduleTaobaoSeedlingRetry();
-                                        return null;
-                                    }
-                                } catch (Throwable t) {
-                                    recordTaobaoFailure(t);
-                                }
+                            if (bridge.externalFeedSource != null
+                                    && bridge.externalFeedSource.shouldSuppressNativeSbn(sbn)) {
+                                return null;
                             }
-                            if (AMAP.equals(sbn.getPackageName())) {
-                                bridge.updated(sbn, false);
-                                return hasAmapFocusParam(sbn)
-                                        || (nativeMode && isNativeHandledAmap(sbn))
-                                        ? null : PROCEED;
-                            }
-                            if (bridge.nativeMode && "com.miui.voiceassist".equals(sbn.getPackageName())) {
-                                Notification vn = sbn.getNotification();
-                                if (vn != null && ExpressPickupChannel.isTransientVoiceAssistState(vn.extras)) {
-                                    return null;
-                                }
-                            }
-                            if (bridge.nativeMode && ExpressPickupData.isCandidatePackage(sbn.getPackageName())) {
-                                try {
-                                    if (ExpressPickupChannel.handle(service, sbn)) {
-                                        try {
-                                            bridge.focusCards.withdrawByKeyAndCode(
-                                                    service, sbn.getKey(),
-                                                    ExpressPickupChannel.activeCodeForKey(sbn.getKey()));
-                                        } catch (Throwable ignored) {
-                                        }
-                                        bridge.scheduleExpressPickupRetry();
-                                        return null;
-                                    }
-                                } catch (Throwable t) {
-                                    recordExpressPickupFailure(t);
-                                }
-                            }
-                            if (bridge.nativeMode && OfficialLiteSeedlingData.isCandidatePackage(sbn.getPackageName())) {
-                                try {
-                                    if (OfficialLiteSeedlingChannel.handle(service, sbn)) {
-                                        bridge.scheduleOfficialLiteRetry();
-                                        return null;
-                                    }
-                                } catch (Throwable t) {
-                                    recordOfficialLiteFailure(t);
-                                }
-                            }
-                            if (bridge.focusCards.accepts(sbn)) {
-                                try {
-                                    if (bridge.focusCards.tryHandlePosted(
-                                            service, sbn, bridge.readyConnectId())) {
-                                        return null;
-                                    }
-                                } catch (ReflectiveOperationException | RuntimeException e) {
-                                    recordFocusFailure(e);
-                                }
-                            }
-                            return PROCEED;
+                            return bridge.handlePostedSbn(service, sbn);
                         }
                     });
             boolean removed = enabled && bridge.hookRemoved(listener, false);
@@ -293,9 +279,14 @@ public final class AmapFluidBridge {
                         protected Object after(XposedInterface.Chain chain, Object result) {
                             NotificationListenerService service =
                                     (NotificationListenerService) chain.getThisObject();
+                            bridge.listenerService = service;
                             int generation = ++bridge.listenerGeneration;
                             if (bridge.enabled) {
                                 bridge.registerTripReceiver(service.getApplicationContext());
+                                if (bridge.externalFeedClient != null) {
+                                    bridge.startExternalFeed(service.getApplicationContext());
+                                    bridge.externalFeedClient.requestFullResync();
+                                }
                             }
                             bridge.replayActiveNavigation(service, generation, 0);
                             if (bridge.enabled) {
@@ -309,10 +300,138 @@ public final class AmapFluidBridge {
                             return result;
                         }
                     });
-            record("hooks posted=" + posted + " removed=" + removed + " connected=" + connected);
+            record("hooks posted=" + posted + " removed=" + removed + " connected=" + connected
+                    + " non_xiaomi_os=" + nonXiaomiOs);
         } catch (Throwable t) {
             record("hook_failed " + t.getClass().getSimpleName());
         }
+    }
+
+    private Object handlePostedSbn(Context context, StatusBarNotification sbn) {
+        if (nativeMode && TAOBAO.equals(sbn.getPackageName())) {
+            try {
+                if (TaobaoSeedlingChannel.handle(context, sbn)) {
+                    scheduleTaobaoSeedlingRetry();
+                    return null;
+                }
+            } catch (Throwable t) {
+                recordTaobaoFailure(t);
+            }
+        }
+        if (AMAP.equals(sbn.getPackageName())) {
+            updated(sbn, false);
+            return hasAmapFocusParam(sbn)
+                    || (nativeMode && isNativeHandledAmap(sbn))
+                    ? null : Xp.MethodHook.PROCEED;
+        }
+        if (nativeMode && "com.miui.voiceassist".equals(sbn.getPackageName())) {
+            Notification vn = sbn.getNotification();
+            if (vn != null && ExpressPickupChannel.isTransientVoiceAssistState(vn.extras)) {
+                return null;
+            }
+        }
+        if (nativeMode && ExpressPickupData.isCandidatePackage(sbn.getPackageName())) {
+            try {
+                if (ExpressPickupChannel.handle(context, sbn)) {
+                    try {
+                        focusCards.withdrawByKeyAndCode(
+                                context, sbn.getKey(),
+                                ExpressPickupChannel.activeCodeForKey(sbn.getKey()));
+                    } catch (Throwable ignored) {
+                    }
+                    scheduleExpressPickupRetry();
+                    return null;
+                }
+            } catch (Throwable t) {
+                recordExpressPickupFailure(t);
+            }
+        }
+        if (nativeMode && OfficialLiteSeedlingData.isCandidatePackage(sbn.getPackageName())) {
+            try {
+                if (OfficialLiteSeedlingChannel.handle(context, sbn)) {
+                    scheduleOfficialLiteRetry();
+                    return null;
+                }
+            } catch (Throwable t) {
+                recordOfficialLiteFailure(t);
+            }
+        }
+        if (focusCards.accepts(sbn)) {
+            try {
+                if (focusCards.tryHandlePosted(
+                        context, sbn, readyConnectId())) {
+                    return null;
+                }
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                recordFocusFailure(e);
+            }
+        }
+        return Xp.MethodHook.PROCEED;
+    }
+
+    private synchronized void startExternalFeedWhenReady() {
+        if (!enabled || !nativeMode || !nonXiaomiOs || externalFeedStarted || externalFeedClient == null) {
+            return;
+        }
+        Context context = Targets.appContext();
+        if (context != null) {
+            startExternalFeed(context);
+            if (externalFeedStarted) {
+                externalFeedRetryAttempt = 0;
+                return;
+            }
+        }
+        if (externalFeedRetryAttempt >= TRIP_RECEIVER_RETRY_MAX) {
+            record("external_feed_unavailable");
+            return;
+        }
+        externalFeedRetryAttempt++;
+        mainHandler.removeCallbacks(externalFeedRetryTask);
+        mainHandler.postDelayed(externalFeedRetryTask, TRIP_RECEIVER_RETRY_MS);
+    }
+
+    private synchronized void startExternalFeed(Context context) {
+        if (externalFeedStarted || context == null || externalFeedClient == null) {
+            return;
+        }
+        externalFeedClient.start(context);
+        externalFeedStarted = true;
+        mainHandler.removeCallbacks(externalFeedRetryTask);
+        record("external_feed_started");
+    }
+
+    void onExternalNotificationPosted(StatusBarNotification sbn) {
+        if (!enabled || sbn == null) {
+            return;
+        }
+        Context ctx = listenerService != null ? listenerService : Targets.appContext();
+        if (ctx != null) {
+            handlePostedSbn(ctx, sbn);
+        }
+    }
+
+    void onExternalNotificationRemoved(StatusBarNotification sbn) {
+        if (!enabled || sbn == null) {
+            return;
+        }
+        Context ctx = listenerService != null ? listenerService : Targets.appContext();
+        if (ctx != null) {
+            bridgeRemoved(ctx, listenerService, sbn);
+        }
+    }
+
+    void onExternalAmapScene(AmapSceneData scene) {
+        if (enabled && nativeMode && scene != null) {
+            directNative(scene, SystemClock.elapsedRealtime());
+        }
+    }
+
+    private StatusBarNotification[] activeNotifications(NotificationListenerService service) {
+        StatusBarNotification[] active = service.getActiveNotifications();
+        if (externalFeedSource == null) {
+            return active;
+        }
+        return externalFeedSource.mergeActiveNotifications(active);
     }
 
     private boolean hookRemoved(Class<?> listenerClass, boolean restricted) {
@@ -346,6 +465,10 @@ public final class AmapFluidBridge {
     }
 
     private void bridgeRemoved(NotificationListenerService service, StatusBarNotification sbn) {
+        bridgeRemoved(service, service, sbn);
+    }
+
+    private void bridgeRemoved(Context context, NotificationListenerService nls, StatusBarNotification sbn) {
         if (sbn == null || !enabled) {
             return;
         }
@@ -354,15 +477,15 @@ public final class AmapFluidBridge {
         } else {
             if (nativeMode && TAOBAO.equals(sbn.getPackageName())) {
                 try {
-                    TaobaoSeedlingChannel.remove(service, sbn.getKey());
+                    TaobaoSeedlingChannel.remove(context, sbn.getKey());
                 } catch (Throwable t) {
                     recordTaobaoFailure(t);
                 }
             }
             if (nativeMode && ExpressPickupData.isCandidatePackage(sbn.getPackageName())) {
                 try {
-                    if (!ExpressPickupChannel.remove(service, sbn.getKey())) {
-                        scheduleRemovedReconcile(service);
+                    if (!ExpressPickupChannel.remove(context, sbn.getKey())) {
+                        scheduleRemovedReconcile(nls != null ? nls : listenerService);
                     }
                 } catch (Throwable t) {
                     recordExpressPickupFailure(t);
@@ -370,8 +493,8 @@ public final class AmapFluidBridge {
             }
             if (nativeMode && OfficialLiteSeedlingData.isCandidatePackage(sbn.getPackageName())) {
                 try {
-                    if (!OfficialLiteSeedlingChannel.remove(service, sbn.getKey())) {
-                        scheduleRemovedReconcile(service);
+                    if (!OfficialLiteSeedlingChannel.remove(context, sbn.getKey())) {
+                        scheduleRemovedReconcile(nls != null ? nls : listenerService);
                     }
                 } catch (Throwable t) {
                     recordOfficialLiteFailure(t);
@@ -382,7 +505,7 @@ public final class AmapFluidBridge {
                     @Override
                     public void run() {
                         try {
-                            focusCards.handleRemoved(service, sbn);
+                            focusCards.handleRemoved(context, sbn);
                         } catch (ReflectiveOperationException | RuntimeException e) {
                             recordFocusFailure(e);
                         }
@@ -693,7 +816,7 @@ public final class AmapFluidBridge {
                                 long taobaoEpoch = TaobaoSeedlingChannel.eventEpoch();
                                 long expressEpoch = ExpressPickupChannel.eventEpoch();
                                 long officialEpoch = OfficialLiteSeedlingChannel.eventEpoch();
-                                active = service.getActiveNotifications();
+                                active = activeNotifications(service);
                                 if (active == null) {
                                     if (attempt < 14) {
                                         replayFocusCards(service, generation, attempt + 1);
@@ -743,7 +866,7 @@ public final class AmapFluidBridge {
                                 return;
                             }
                             if (active == null) {
-                                active = service.getActiveNotifications();
+                                active = activeNotifications(service);
                             }
                             if (connection != null
                                     && hasBaiduGuide(service) && !BaiduTransitBridge.isActive()) {
@@ -883,7 +1006,7 @@ public final class AmapFluidBridge {
                                 }
                                 return;
                             }
-                            StatusBarNotification[] active = service.getActiveNotifications();
+                            StatusBarNotification[] active = activeNotifications(service);
                             if (active != null) {
                                 focusCards.replay(service,
                                         excludeTaobaoSeedlings(service, nativeMode,
@@ -916,7 +1039,7 @@ public final class AmapFluidBridge {
                     final long capturedEpoch = TaobaoSeedlingChannel.eventEpoch();
                     final long capturedExpressEpoch = ExpressPickupChannel.eventEpoch();
                     final long capturedOfficialEpoch = OfficialLiteSeedlingChannel.eventEpoch();
-                    final StatusBarNotification[] active = service.getActiveNotifications();
+                    final StatusBarNotification[] active = activeNotifications(service);
                     if (active == null) {
                         return;
                     }
@@ -969,7 +1092,7 @@ public final class AmapFluidBridge {
                                     ? ExpressPickupChannel.eventEpoch() : 0L;
                             final long capturedOfficialEpoch = nativeMode
                                     ? OfficialLiteSeedlingChannel.eventEpoch() : 0L;
-                            StatusBarNotification[] active = service.getActiveNotifications();
+                            StatusBarNotification[] active = activeNotifications(service);
                             if (active != null) {
                                 final StatusBarNotification[] reconcileActive = active;
                                 final boolean[] ranExpress = new boolean[1];
@@ -1511,7 +1634,7 @@ public final class AmapFluidBridge {
 
                 StatusBarNotification[] active;
                 try {
-                    active = service.getActiveNotifications();
+                    active = activeNotifications(service);
                 } catch (RuntimeException e) {
                     return;
                 }

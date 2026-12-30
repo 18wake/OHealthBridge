@@ -1,5 +1,6 @@
 package dev.ohealth.bridge.fluid;
 
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -48,6 +49,21 @@ public final class AmapTransitPhase {
                     + "\\s*(?:目的地|终点|下车|到站)?\\s*(?:还有|还剩|剩余|剩|余)?\\s*"
                     + "(?:[0-9]{1,2}|[一二两三四五六七八九十])|[0-9]{1,2})"
                     + "\\s*站(?:左右|路程)?(?:后)?(?:下车|到达)?");
+    private static final Pattern STOP_ONLY_PATTERN = Pattern.compile(
+            "^(?:剩|剩余|共|约|还有|还剩|大约)?\\s*(?:[0-9]{1,2}|[一二两三四五六七八九十])"
+                    + "\\s*站(?:左右|路程)?(?:后)?(?:下车|换乘|到达)?$");
+    private static final Pattern NEXT_STATION_PATTERN = Pattern.compile(
+            "(?:下一站|即将到达|即将到站)[：:\\s·\\-]*([\\u4e00-\\u9fa5A-Za-z0-9()（）]{2,18})");
+    private static final Pattern DIGIT_UNIT_PATTERN = Pattern.compile(
+            ".*[0-9]+(?:\\.[0-9]+)?\\s*(?:站|分|分钟|小时|秒|米|公里|千米|km|m).*",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern CLOCK_PATTERN = Pattern.compile(".*\\d{1,2}:\\d{2}.*");
+    private static final String[] NON_STATION_KEYWORDS = {
+            "方向", "开往", "步行", "换乘", "进站", "出站", "候车", "等待",
+            "偏航", "导航", "乘坐", "预计", "约", "剩", "共", "还有", "还剩",
+            "到达", "下车", "上车", "出发", "目的地", "起点", "出口", "入口",
+            "号线", "公交", "地铁"
+    };
 
     /**
      * 上游 remainMessage 在步行/未知阶段可能仍带"剩 N 站"。这类进度不适用于当前阶段，
@@ -59,5 +75,89 @@ public final class AmapTransitPhase {
         cleaned = cleaned.replaceAll("\\s+", " ").trim();
         cleaned = cleaned.replaceAll("^[·,，、;；/|\\-]+\\s*|\\s*[·,，、;；/|\\-]+$", "").trim();
         return cleaned;
+    }
+
+    /** 从文案中提取"下一站/即将到达/即将到站"后的站名，去掉尾部冗余提示。 */
+    public static String extractNextStationFromText(String text) {
+        if (text == null || text.isEmpty()) return "";
+        Matcher m = NEXT_STATION_PATTERN.matcher(text);
+        if (!m.find()) return "";
+        String raw = m.group(1);
+        if (raw == null) return "";
+        String cleaned = raw.trim()
+                .replaceFirst("(?:剩余|还剩|还有|剩|约).*$", "")
+                .replaceFirst("(?:下车|换乘|方向)$", "")
+                .trim();
+        return cleaned.length() >= 2 ? cleaned : "";
+    }
+
+    /** 从 cardData.subText 提取纯站名，排除"7站"、时长、时刻及非站名文案。 */
+    public static String extractStationFromSubText(String subText) {
+        if (subText == null) return "";
+        String s = subText.trim();
+        if (s.isEmpty()) return "";
+        String fromPrefix = extractNextStationFromText(s);
+        if (!fromPrefix.isEmpty()) return fromPrefix;
+        if (s.length() < 2 || s.length() > 20) return "";
+        if (STOP_ONLY_PATTERN.matcher(s).matches()) return "";
+        if (s.indexOf('·') >= 0 || s.indexOf('|') >= 0 || s.indexOf('，') >= 0
+                || s.indexOf(',') >= 0 || s.indexOf('；') >= 0 || s.indexOf(';') >= 0) {
+            return "";
+        }
+        if (DIGIT_UNIT_PATTERN.matcher(s).matches() || CLOCK_PATTERN.matcher(s).matches()) {
+            return "";
+        }
+        for (String kw : NON_STATION_KEYWORDS) {
+            if (s.contains(kw)) return "";
+        }
+        return s;
+    }
+
+    /** 去掉副标题中与大标题重复的"下一站/即将到达/即将到站 <站名>"片段。 */
+    public static String stripRedundantNextStation(String text, String nextStation) {
+        if (text == null || text.isEmpty() || nextStation == null || nextStation.trim().isEmpty()) {
+            return text == null ? "" : text.trim();
+        }
+        String st = Pattern.quote(nextStation.trim());
+        String cleaned = text.replaceAll("(?:下一站|即将到达|即将到站)[：:\\s·\\-]*" + st, "");
+        cleaned = cleaned.replaceAll("\\s+", " ").trim();
+        cleaned = cleaned.replaceAll("^[·,，、;；/|\\-]+\\s*|\\s*[·,，、;；/|\\-]+$", "").trim();
+        return cleaned;
+    }
+
+    /**
+     * 乘车且未偏航时，将下一站提升到大标题（"<线路> · 下一站 <站名>" 或 "<线路> · 即将到达 <站名>"）。
+     * 幂等检查仅匹配完整前缀+"站名"，避免终点站方向文案误判为已提升。
+     */
+    public static String applyNextStationTitle(String currentTitle, String line,
+                                               String instruction, String nextStation,
+                                               boolean riding, boolean offRoute) {
+        String safeTitle = currentTitle == null ? "" : currentTitle.trim();
+        if (!riding || offRoute || nextStation == null || nextStation.trim().isEmpty()) {
+            return safeTitle;
+        }
+        String station = nextStation.trim()
+                .replaceFirst("^(?:下一站|即将到达|即将到站)[：:\\s·\\-]*", "").trim();
+        if (station.isEmpty()) return safeTitle;
+        if (safeTitle.contains("下一站 " + station) || safeTitle.contains("下一站" + station)
+                || safeTitle.contains("即将到达 " + station) || safeTitle.contains("即将到达" + station)
+                || safeTitle.contains("即将到站 " + station) || safeTitle.contains("即将到站" + station)) {
+            return safeTitle;
+        }
+        String safeInstr = instruction == null ? "" : instruction;
+        String action = (safeInstr.contains("即将到") || safeInstr.contains("准备下车"))
+                ? ("即将到达 " + station)
+                : ("下一站 " + station);
+        String linePart = line == null ? "" : line.trim();
+        if (linePart.isEmpty()) {
+            int sep = safeTitle.indexOf(" · ");
+            String prefix = sep > 0 ? safeTitle.substring(0, sep).trim() : safeTitle;
+            if (!prefix.isEmpty() && prefix.length() <= 16
+                    && (prefix.contains("号线") || prefix.contains("路") || prefix.contains("地铁")
+                    || prefix.contains("公交") || prefix.contains("快线") || prefix.contains("线"))) {
+                linePart = prefix;
+            }
+        }
+        return linePart.isEmpty() ? action : (linePart + " · " + action);
     }
 }

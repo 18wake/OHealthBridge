@@ -42,7 +42,7 @@ import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 public class HookEntry extends XposedModule {
 
     public static final String TARGET_PKG = "com.heytap.health";
-    public static final String MODULE_VERSION = "2.106.0";
+    public static final String MODULE_VERSION = "2.107.4";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
@@ -276,8 +276,11 @@ public class HookEntry extends XposedModule {
                     @Override protected Object after(XposedInterface.Chain chain, Object result) {
                         Context context = (Context) chain.getArg(0);
                         if (context == null) return result;
-                        if (context != null && dev.ohealth.bridge.ui.CameraSettings
-                                .isFluidEnabled(HookEntry.this, context)) {
+                        if (context != null
+                                && dev.ohealth.bridge.ui.CameraSettings
+                                        .isFluidEnabled(HookEntry.this, context)
+                                && !dev.ohealth.bridge.ui.CameraSettings
+                                        .isNonXiaomiOsEnabled(HookEntry.this, context)) {
                             AmapRouteSource.install(HookEntry.this, true);
                         }
                         return result;

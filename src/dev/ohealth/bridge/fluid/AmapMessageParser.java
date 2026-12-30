@@ -8,6 +8,11 @@ import static dev.ohealth.bridge.fluid.AmapSceneSource.*;
 
 /** 将高德的消息与 OPPO 格式化结果收敛为出行事件。这里只处理已知业务字段。 */
 final class AmapMessageParser {
+    private static final String[] NEXT_STATION_KEYS = {
+            "nextStation", "nextStationName", "nextStopName", "nextStop",
+            "targetStation", "next_station", "next_stop_name"
+    };
+
     private AmapMessageParser() {}
 
     /** type=0 仅用于没有业务号的回调，必须能从内容明确识别场景。 */
@@ -93,9 +98,67 @@ final class AmapMessageParser {
                     info.put("remainStations", stops);
                     if (detail.isEmpty()) detail = "剩" + stops + "站";
                 }
-                if (flag(card, "offRoute")) detail = join("已偏航", text(card, "tip"));
+                boolean offRoute = flag(card, "offRoute");
+                if (offRoute) detail = join("已偏航", text(card, "tip"));
                 String title = join(line, instruction);
-                String body = join(station, parsed.body.isEmpty() || flag(card, "offRoute") ? detail : parsed.body);
+                String stationPart = station;
+                String rawDetail = parsed.body.isEmpty() || offRoute ? detail : parsed.body;
+                if (riding && !offRoute) {
+                    String nextStation = "";
+                    JSONObject[] nsSources = {card, location, message, root};
+                    for (JSONObject nsSrc : nsSources) {
+                        if (nsSrc == null) continue;
+                        String cand = text(nsSrc, NEXT_STATION_KEYS);
+                        if (!cand.isEmpty()) {
+                            nextStation = cand;
+                            break;
+                        }
+                    }
+                    String subTextStation = AmapTransitPhase.extractStationFromSubText(station);
+                    if (nextStation.isEmpty() && !subTextStation.isEmpty()) {
+                        nextStation = subTextStation;
+                    }
+                    if (nextStation.isEmpty()) {
+                        nextStation = AmapTransitPhase.extractNextStationFromText(instruction);
+                    }
+                    if (nextStation.isEmpty()) {
+                        JSONArray subtitles = card.optJSONArray("subTitleItems");
+                        if (subtitles != null) {
+                            for (int i = 0; i < subtitles.length(); i++) {
+                                JSONObject item = subtitles.optJSONObject(i);
+                                if (item == null) continue;
+                                String cand = AmapTransitPhase.extractNextStationFromText(text(item, "text"));
+                                if (!cand.isEmpty()) {
+                                    nextStation = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (nextStation.isEmpty()) {
+                        nextStation = AmapTransitPhase.extractNextStationFromText(detail);
+                    }
+                    if (nextStation.isEmpty()) {
+                        nextStation = AmapTransitPhase.extractNextStationFromText(text(card, "tip"));
+                    }
+                    if (!nextStation.isEmpty()) {
+                        String lineHint = line.isEmpty()
+                                ? AmapTransitPhase.currentStage(parsed.transitNodes, parsed.transitIndex) : line;
+                        String promoted = AmapTransitPhase.applyNextStationTitle(
+                                title, lineHint, instruction, nextStation, true, false);
+                        if (!promoted.isEmpty() && promoted.contains(nextStation)) {
+                            title = promoted;
+                            if (station.equals(nextStation)
+                                    || (!subTextStation.isEmpty() && subTextStation.equals(nextStation))
+                                    || (!stationPart.isEmpty() && title.contains(stationPart))) {
+                                stationPart = "";
+                            }
+                            rawDetail = AmapTransitPhase.stripRedundantNextStation(rawDetail, nextStation);
+                            if (rawDetail.isEmpty() && stops >= 0) rawDetail = "剩" + stops + "站";
+                        }
+                    }
+                }
+                String body = join(stationPart, rawDetail);
                 return new AmapSceneData(type, false, title, body, -1, parsed.seconds, -1,
                         null, parsed.transitNodes, parsed.transitIndex, info);
             }
@@ -261,6 +324,111 @@ final class AmapMessageParser {
             case -5: return "foot_tab_start.png";
             case -3: return "default_ride_action_start.png";
             default: return "";
+        }
+    }
+
+    /**
+     * 纯 Java 的公交/地铁下一站跨源缓存：允许 route_notice / sendNotify(103)
+     * 在 15s 主通道保护期内原位补全活跃 cardData 的大标题（不刷新主通道保活时间），
+     * 并为 30s 内到达的乘车帧提供下一站缓存；切段、非乘车或结束时清空。
+     */
+    static final class NextStationTracker {
+        static final long CACHE_TTL_MS = 30_000L;
+        static final long PRIMARY_GUARD_MS = 15_000L;
+
+        private String cachedStation = "";
+        private long cachedAtMs = 0L;
+        private AmapSceneData lastRichTrip = null;
+        private long lastRichAtMs = 0L;
+        private int lastRichIndex = -1;
+        private long lastSession = 0L;
+
+        synchronized void reset() {
+            cachedStation = "";
+            cachedAtMs = 0L;
+            lastRichTrip = null;
+            lastRichAtMs = 0L;
+            lastRichIndex = -1;
+            lastSession = 0L;
+        }
+
+        synchronized AmapSceneData onTransitFrame(AmapSceneData trip, long nowMs) {
+            if (trip == null || trip.type != TRANSIT) return trip;
+            if (trip.end) {
+                reset();
+                return trip;
+            }
+            long session = trip.details == null ? 0L
+                    : trip.details.optLong(AmapTransitOwnership.DETAIL_SESSION, 0L);
+            boolean rich = !trip.transitNodes.isEmpty() && trip.transitIndex >= 0;
+            if (rich) {
+                boolean riding = AmapTransitPhase.isRiding(trip.transitNodes, trip.transitIndex);
+                boolean offRoute = trip.body.contains("已偏航");
+                String ownNext = AmapTransitPhase.extractNextStationFromText(trip.title);
+                if ((session > 0L && lastSession > 0L && session != lastSession)
+                        || !riding
+                        || (lastRichIndex >= 0 && lastRichIndex != trip.transitIndex)) {
+                    if (ownNext.isEmpty()) {
+                        cachedStation = "";
+                        cachedAtMs = 0L;
+                    }
+                }
+                lastRichIndex = trip.transitIndex;
+                if (session > 0L) lastSession = session;
+                AmapSceneData result = trip;
+                if (!ownNext.isEmpty()) {
+                    cachedStation = ownNext;
+                    cachedAtMs = nowMs;
+                } else if (riding && !offRoute && !cachedStation.isEmpty()
+                        && (nowMs - cachedAtMs) <= CACHE_TTL_MS) {
+                    result = enrichWithStation(trip, cachedStation, true);
+                }
+                lastRichTrip = result;
+                lastRichAtMs = nowMs;
+                return result;
+            }
+
+            String hint = AmapTransitPhase.extractNextStationFromText(trip.title + " " + trip.body);
+            if (!hint.isEmpty()) {
+                cachedStation = hint;
+                cachedAtMs = nowMs;
+            }
+            boolean sameSession = session == 0L || lastSession == 0L || session == lastSession;
+            if (lastRichTrip != null && sameSession && (nowMs - lastRichAtMs) <= PRIMARY_GUARD_MS) {
+                if (!hint.isEmpty()
+                        && AmapTransitPhase.isRiding(lastRichTrip.transitNodes, lastRichTrip.transitIndex)
+                        && !lastRichTrip.body.contains("已偏航")) {
+                    AmapSceneData enriched = enrichWithStation(lastRichTrip, hint, false);
+                    if (!enriched.title.equals(lastRichTrip.title)
+                            || !enriched.body.equals(lastRichTrip.body)) {
+                        // Do not refresh lastRichAtMs so text notices cannot keep stale rich frames alive.
+                        lastRichTrip = enriched;
+                        return enriched;
+                    }
+                }
+                return null;
+            }
+            if (!hint.isEmpty()) {
+                return enrichWithStation(trip, hint, false);
+            }
+            return trip;
+        }
+
+        private static AmapSceneData enrichWithStation(AmapSceneData trip, String station,
+                                                       boolean useStageLine) {
+            String lineHint = useStageLine
+                    ? AmapTransitPhase.currentStage(trip.transitNodes, trip.transitIndex) : "";
+            String newTitle = AmapTransitPhase.applyNextStationTitle(
+                    trip.title, lineHint, trip.title + " " + trip.body, station, true, false);
+            if (newTitle.isEmpty() || !newTitle.contains(station)) return trip;
+            String newBody = AmapTransitPhase.stripRedundantNextStation(trip.body, station);
+            if (newBody.isEmpty() && trip.details != null
+                    && trip.details.optInt("remainStations", -1) >= 0) {
+                newBody = "剩" + trip.details.optInt("remainStations") + "站";
+            }
+            return new AmapSceneData(trip.type, trip.end, newTitle, newBody,
+                    trip.meters, trip.seconds, trip.percent, trip.arrow,
+                    trip.transitNodes, trip.transitIndex, trip.details);
         }
     }
 }

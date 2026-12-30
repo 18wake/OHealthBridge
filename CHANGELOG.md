@@ -1,5 +1,65 @@
 # 变更记录
 
+## 2.107.4（256，修复流体云二级页「非小米系统」卡片间距与文案排版）
+
+- **修复卡片紧贴重叠与文案拥挤（`FluidPageBuilder`）**：
+  - `Miuix.card(ctx)` 默认上下外边距为 `0dp`，`nonXiaomiCard` 紧接 `coreCard` 且无小节标题导致两张圆角卡片直接相贴；现为 `nonXiaomiCard` 增加 `12dp` `topMargin`。
+  - 精简「非小米系统」开关副标题为「经 MiUmsVerifier 获取流体云，小米系统请保持关闭」，并精简各提供端错误状态文案以便 1–2 行内整齐换行；显式设置 `nonXiaomiRow` 与 `providerStatusView` 的 `MATCH_PARENT`/`WRAP_CONTENT` 布局参数，并为状态行添加 `2dp` 行间距。
+- **严格隔离**：仅改动 `FluidPageBuilder.java` 与版本字段，未触及 `fluid/`、`miums/`、`feed/`、`assets/` 及 `MiUmsVerifier`。
+- **验证状态**：Linux 编译（`UPK count: 18`、`Nav icon count: 24`）与官方 Release 签名一致性校验通过（`versionCode=256`, `versionName=2.107.4`）；实机 UI 间距与换行效果待覆盖安装复核。
+
+## 2.107.3（255，小米系统方案同步地铁乘车大标题显示下一站名）
+
+- **提取共用纯 Java 8 下一站工具（`AmapTransitPhase`）**：
+  - 新增 `extractNextStationFromText`、`extractStationFromSubText`（排除 `7站`、时长、时刻及非站名关键词）、`stripRedundantNextStation` 与 `applyNextStationTitle`（仅在乘车且未偏航时生成 `<线路> · 下一站 <站名>` / `<线路> · 即将到达 <站名>`，幂等校验仅匹配完整前缀加站名，避免终点站方向文案误判）。
+  - `ExternalFeedConverter.applyTransitNextStationTitle` 改为委托上述共用方法，使小米与非小米方案共享同一规则。
+- **同步小米 HyperOS 第一层公交/地铁解析与跨源缓存**：
+  - `AmapMessageParser`：`TRANSIT` `cardData` 分支新增 3 级 `nextStation` 提取（显式 JSON 键 → `subText` 纯站名 → `title`/`subTitleItems`/`remainMessage`/`tip` 文案正则），乘车且未偏航时提升至大标题并去除副标题重复站名；新增纯 Java `NextStationTracker`（`30s` 下一站缓存、`15s` 主通道保护期内原位补全但不刷新 `lastRichAtMs`，切段/非乘车/`end`/步行接管时清空）。
+  - `AmapSceneData`：`fromNotification` 补充 `即将到达` 关键字；`infos` 分支同样提升 `nextStation` 至大标题并去重副标题。
+  - `AmapSceneSource`：在 `sendTransit`、`send`（`TRANSIT` 及 `WALK` 接管）与 `emitEnd` 接入 `NextStationTracker`，未新增任何 DexKit Hook。
+- **严格隔离**：第 2–4 层（`src/dev/ohealth/bridge/miums/*`、`Seedling*`、`Compat*`、`assets/miums/upk/*`）以及 `AmapTransitOwnership`、`AmapNavigationSession`、`AmapFluidBridge`、`AmapRouteSource`、`AmapLocalGuidance`、`AmapMessageSource` 均保持零改动。
+- **验证状态**：
+  - **已通过**：纯 Java 8 零 `android.*` 检查（`AmapTransitPhase`、`AmapMessageParser`、`ExternalFeedConverter`）；`TestOHealthFeedConsumer`、`TestAlignmentV2` 全通；Linux 编译（`UPK count: 18`、`Nav icon count: 24`）与官方 Release 签名一致性校验通过（`versionCode=255`, `versionName=2.107.3`）；仓库 JVM 单测 **17/20 通过（1290 项检查）**，其中 `AmapTransitStationTest` 由 68 项扩展至 **95 项全部通过**。
+  - **未触及的既有基线差异**：`ExpressPickupTest`、`OfficialLiteSeedlingTest`、`TaobaoSeedlingTest` 3 项为上游基线既有断言差异（本轮未修改对应第 2–3 层代码）。
+  - **待实机验证**：小米 HyperOS 实机覆盖升级后，验证地铁乘车大标题下一站显示、副标题去重、跨源 `route_notice` 补全以及步行/换乘/偏航边界表现。
+
+## 2.107.2（254，修复非小米系统高德公交/地铁剩余时间、下一站大标题与导航通道优先级）
+
+- **公交/地铁消费端幂等对齐（`ExternalFeedConverter`）**：
+  - 在乘车阶段（`AmapTransitPhase.isRiding`）且未偏航时，幂等将 `nextStation` 提升至大标题（`<线路> · 下一站 <站名>` / `<线路> · 即将到达 <站名>`）。
+  - 在副标题缺少时间文案且 `remainSeconds > 0`（未偏航）时，幂等追加 `剩余N分钟` / `剩余H小时M分钟`；同时兼容 `v0.3.3` 与 `v0.3.4` 提供端，`AmapSceneData.details` 白名单保持不变。
+- **高德导航通道归属与防覆盖（`ExternalFeedSource`）**：
+  - 按信封时间戳（`max(updatedAtMs, postTimeMs)`）维护活动高德导航通道归属（同时间戳优先 `TRANSIT` 优于 `DRIVE`），避免过期 CH2 驾车会话覆盖活动公交/地铁卡片或误发 `end` 撤卡。
+- **严格隔离**：第一层小米 HyperOS 原有识别方案（`AmapRouteSource`、`AmapSceneSource`、`AmapMessageSource`、`AmapMessageParser`、`AmapLocalGuidance`、`AmapNavigationSession`、`AmapTransitOwnership`、`AmapTransitPhase`、`HyperOsFocusParser`、`FluidTemplateRouter`、`AmapFluidBridge`、`Baidu*`）以及第二～四层转发渲染代码均保持零改动。
+- **验证状态**：
+  - **已通过**：纯 Java 8 校验；主机 JVM 联调测试 `TestFeedProtocolV1`、`TestOHealthFeedConsumer`、`TestAlignmentV2` 全通；Linux 编译与官方 Release 签名一致性校验通过（`versionCode=254`, `versionName=2.107.2`）；仓库 JVM 单测 **17/20 通过（1269 项检查）**，覆盖全部高德/公交/MiUMS 回归测试。
+  - **未触及的既有基线差异**：`ExpressPickupTest`、`OfficialLiteSeedlingTest`、`TaobaoSeedlingTest` 3 项为上游基线既有断言差异（本轮未修改对应第 2–3 层代码）。
+  - **待实机验证**：从现有正式版覆盖升级以及与 `MiUmsVerifier v0.3.4` 在高德 `16.16.6.2013` 上的公交/地铁真机实测。
+
+## 2.107.1（253，修复「非小米系统」MiUMS 提供端检测与高德全场景模板对齐）
+
+- **修复 MiUMS 数据提供端「未检测到」与自动重连问题**：
+  - `AndroidManifest.xml` 新增 `<queries>` 声明 `dev.miums.verifier`、`dev.miums.provider` 及 `dev.miums.provider.feed` authority，解决部分 ROM 应用列表可见性限制导致的误判。
+  - `ExternalFeedClient` 不再在 `resolveContentProvider()` 返回空时直接中止，改为直接尝试 `acquireUnstableContentProviderClient` 并通过 `getCapabilities.providerPkg` 校验授信提供端；区分 `provider_start_blocked`、`provider_outdated`、`provider_unauthorized`、`provider_untrusted`、`provider_missing` 等具体原因，并新增有界指数退避自动重连（`5s → 15s → 30s → 60s`）。
+  - `FluidPageBuilder` 按具体错误码展示可操作提示并支持点击重新检测；`ConfigActivity.onResume` 在流体云页自动刷新提供端状态，切换「非小米系统」时提示重启 OPPO 健康与高德地图。
+- **对齐非小米外部获取层（第一层 `ExternalFeed*`）与第二层高德模板语义**：
+  - `FeedProtocolV1` 同步新增 `AMAP_HOOK` 来源通道常量。
+  - `ExternalFeedConverter.toAmapSceneData` 改为调用 11 参 `AmapSceneData` 构造函数：不再将路口距离 `distanceMeters` 误填入全程剩余距离 `meters`；驾车标题对齐 `<dist>后<op>`；补齐白名单 `details`（`source`、`icon`、`stepMeters`、`gpsSignalStatus`、`isOverview`、`unknownFootMode`、`remainStations`、`trafficLight*`、`directionCount`、`iconType`、`isLaneInfo`、`arrived`）；透传 `transitNodes` 与 `transitIndex`；高德打车兼容 `536877203` 并回填 `content`/`desc1`。
+  - `ExternalFeedConverter.buildFocusParamJson` 在缺少 `rawFocusParam` 时将 `islandPicKey` 写入 `param_island.smallIslandArea.picInfo.pic`。
+  - `ExternalFeedSource` 在撤卡时透传 `arrived` 标志；修复巡航红绿灯误将信号灯倒计时填作行程 ETA `seconds` 的问题；对非 PNG 转向箭头执行防御性 PNG 转码。
+- **严格隔离**：第一层小米系统原有识别方案（`AmapRouteSource`、`AmapSceneSource`、`AmapMessageSource`、`AmapMessageParser`、`AmapLocalGuidance`、`HyperOsFocusParser`、`Baidu*`、`FluidTemplateRouter` 等）与第二～四层转发渲染代码均保持零改动。
+- **验证状态**：本轮已完成主机 JVM 联调/回归测试与 Linux `--compile-only` 构建；签名与实机验证结果见交付报告。
+
+## 2.107.0（252，新增「非小米系统」开关与 MiUMS Feed Protocol v1 外部获取层）
+
+- **保留小米 HyperOS 原有架构，新增单一「非小米系统」开关（默认关闭）**：
+  - 位于「多应用流体云」二级设置页，默认关闭（fail-closed）；关闭时零监听、零线程、零行为变更，100% 保持原架构。
+  - 开启后在**消息获取层**接入 MiUMS Feed Protocol v1（`content://dev.miums.provider.feed`），开关下方附一行异步提供端连接状态提示（不额外增加模式子开关）。
+- **零改动下游转发与渲染通道**：
+  - 新增纯获取转换与适配层（`dev.ohealth.bridge.feed.*`、`ExternalFeedConverter`、`ExternalFeedSource`），将外部提供端的标准化 CH2/CH4/CH6 实时通知转换为标准 `StatusBarNotification` 或 `AmapSceneData`，原封不动送入既有 `AmapFluidBridge` 入口处理；全部下游 MiUMS 转发、渲染与保活通道代码保持零修改。
+  - 在线时按 `pkg + notificationId` 与高德导航/打车状态自动抑制重复原生通知，提供端断开或会话过期时自动回退原生通知；开启时同步跳过高德进程内 `AmapRouteSource` 避免双重 Hook 冲突。
+- **验证状态**：本轮已完成跨仓库主机 JVM 单测与 Linux `--compile-only` 未签名编译校验；本机无匹配官方 Release 签名密钥，尚未签名发布与实机验证。
+
 ## 2.106.0（251，9 款官方 WATCH Lite UPK 升级、兼容卡片统一接入 MiUMS、流体云二级设置页）
 
 - **9 款应用升级为官方已签名 OPPO WATCH Lite UPK**（保留原始 `META-INF/*.RSA` 签名字节不变）：美团 / 美团外卖（`536878029`，`pages/index2`）、饿了么（`536878973`）、京东外卖（`536878631`）、朴朴生鲜（`536878835`，5 节点 4 步进度）、滴滴出行（`536879187`）、高德打车（`536879321`，13 色官方车型图）、哈啰单车（`536878855`）、淘票票（`536878360`）、大麦（`536878300`）。

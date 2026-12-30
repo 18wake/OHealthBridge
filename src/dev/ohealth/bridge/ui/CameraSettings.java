@@ -85,6 +85,18 @@ public final class CameraSettings {
         return value != null && value;
     }
 
+    /** 非小米系统（MiUMS Feed Protocol v1 外部提供端）；默认关闭（fail-closed）。 */
+    public static boolean isNonXiaomiOsEnabled(XposedModule module, Context context) {
+        attach(module);
+        Boolean value = read(context, "non_xiaomi_os_enabled");
+        return value != null && value;
+    }
+
+    public static boolean isNonXiaomiOsEnabled(Context context) {
+        Boolean value = read(context, "non_xiaomi_os_enabled");
+        return value != null && value;
+    }
+
     public static boolean isAudioBridgeEnabled(XposedModule module, Context context) {
         attach(module);
         Boolean value = read(context, "audio_bridge_enabled");

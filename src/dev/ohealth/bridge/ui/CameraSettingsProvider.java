@@ -26,6 +26,8 @@ public final class CameraSettingsProvider extends ContentProvider {
                 .getBoolean("audio_prefer_phone_enabled", true));
         result.putBoolean("watch_card_enabled", getContext().getSharedPreferences(CameraSettings.PREFS, 0)
                 .getBoolean("watch_card_enabled", true));
+        result.putBoolean("non_xiaomi_os_enabled", getContext().getSharedPreferences(CameraSettings.PREFS, 0)
+                .getBoolean("non_xiaomi_os_enabled", false));
         return result;
     }
 
