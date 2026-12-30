@@ -232,6 +232,18 @@ GitHub Actions 手动签名入口：[Actions → Build signed APK](https://githu
 - **酷安@阿玥玥玥** —— 原生转发思路参考
 - [@V0idream](https://github.com/V0idream) —— [AutoSnoreOnSleep](https://github.com/V0idream/AutoSnoreOnSleep)（入睡自动启动手机鼾声监测思路参考）
 
+### 赞助❤️❤️🥰
+
+-**酷安@迷失在不见灯塔的爱尔兰** ——30软妹币
+
+#### 特别赞助
+
+<a href="https://menghuan.si"><img src="https://menghuan.si/site-logo" alt="梦幻AI" height="48"></a>
+
+本项目的 AI 能力由 [梦幻AI](https://menghuan.si) 种子计划赞助。梦幻AI 提供稳定的主流大模型 API 接入。
+
+This project is sponsored by the [梦幻AI](https://menghuan.si) Seed Program.
+
 ### 开源组件
 
 - [Miuix](https://github.com/compose-miuix-ui/miuix)（Apache-2.0）
