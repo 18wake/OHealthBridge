@@ -90,7 +90,10 @@ final class NavigationData {
             ui.put("transitNodes", stages);
             ui.put("transitIndex", index);
         }
-        if (mode == 103) ui.put("metroValue", transitView(stages, index, title + " " + detail));
+        if (mode == 103) {
+            ui.put("metroValue", transitView(stages, index, title + " " + detail,
+                    meta.optString("transitColors", "")));
+        }
         for (String key : new String[]{"trafficLightStatus","trafficLightDirection","trafficLightRemainSeconds",
                 "directionCount","iconType","isLaneInfo","gpsSignalStatus","isOverview","remainStations","stepMeters"}) {
             if (!meta.has(key)) continue;
@@ -120,43 +123,114 @@ final class NavigationData {
         json = new JSONObject().put("timestamp", now).put("options", options).put("ui_data", ui).toString();
     }
 
-    /** 公交与地铁共用插件原生 public-transit1 数据。 */
-    private static JSONObject transitView(String stages, int index, String label) throws Exception {
+    /** 公交与地铁共用插件原生 public-transit1 数据（最多 3 槽位窗口、分色与换乘标记）。 */
+    private static JSONObject transitView(String stages, int index, String label,
+                                          String stageColors) throws Exception {
         java.util.ArrayList<String> names = new java.util.ArrayList<>();
+        java.util.ArrayList<String> rawColors = new java.util.ArrayList<>();
+        String[] colorParts = stageColors == null || stageColors.isEmpty()
+                ? new String[0] : stageColors.split("\\|", -1);
         boolean complete = true;
         if (stages != null) {
+            int i = 0;
             for (String item : stages.split("\\|", -1)) {
                 String name = item.trim();
                 if (name.isEmpty()) {
                     complete = false;
                 } else if (names.size() < 12) {
                     names.add(name);
+                    String c = i < colorParts.length
+                            ? AmapTransitPhase.normalizeChromaticHexColor(colorParts[i]) : "";
+                    rawColors.add(c);
                 } else {
                     complete = false;
                 }
+                i++;
             }
         }
         boolean subway = label.contains("地铁") || label.contains("号线") || label.contains("轻轨")
                 || stages != null && (stages.contains("地铁") || stages.contains("号线") || stages.contains("轻轨"));
         boolean knownIndex = complete && index >= 0 && index < names.size();
+        boolean[] riding;
+        boolean[] transfers;
+        boolean hasCustomColors = false;
+        boolean hasTransfer = false;
         if (!knownIndex) {
             // 没有阶段或当前节点越界时，不补造"目的地"，也不把第一个节点当作当前站。
             names.clear();
+            rawColors.clear();
             names.add(label.contains("步行") ? "步行" : "乘车");
+            rawColors.add("");
             index = 0;
+            riding = new boolean[]{false};
+            transfers = new boolean[]{false};
+        } else {
+            int total = names.size();
+            riding = new boolean[total];
+            transfers = new boolean[total];
+            int ridingCount = 0;
+            boolean anyExplicitTransfer = false;
+            boolean seenRiding = false;
+            boolean prevExplicitXfer = false;
+            for (int k = 0; k < total; k++) {
+                riding[k] = AmapTransitPhase.isRiding(stages, k);
+                if (riding[k]) ridingCount++;
+                if (!rawColors.get(k).isEmpty()) hasCustomColors = true;
+                boolean explicitXfer = names.get(k).contains("换乘");
+                if (explicitXfer) anyExplicitTransfer = true;
+                transfers[k] = explicitXfer || (riding[k] && seenRiding && !prevExplicitXfer);
+                if (riding[k]) seenRiding = true;
+                prevExplicitXfer = explicitXfer;
+            }
+            hasTransfer = ridingCount >= 2 || anyExplicitTransfer;
+        }
+        int total = names.size();
+        int winStart;
+        int winLen;
+        int winCur;
+        if (total <= 3) {
+            winStart = 0;
+            winLen = total;
+            winCur = index;
+        } else {
+            winLen = 3;
+            winStart = Math.max(0, Math.min(index - 1, total - 3));
+            winCur = index - winStart;
         }
         JSONArray stations = new JSONArray();
-        for (int i = 0; i < names.size(); i++) {
-            String name = names.get(i);
-            boolean rail = name.contains("地铁") || name.contains("号线") || name.contains("轻轨");
+        for (int i = 0; i < winLen; i++) {
+            int orig = winStart + i;
+            String name = names.get(orig);
+            String customColor = rawColors.get(orig);
+            String color;
+            if (!customColor.isEmpty()) {
+                color = customColor;
+            } else if (name.contains("地铁") || name.contains("号线") || name.contains("轻轨")) {
+                color = "#00AB39";
+            } else if (riding[orig]) {
+                color = "#009DFF";
+            } else if (hasCustomColors || hasTransfer) {
+                color = "#8E95A2";
+            } else {
+                color = subway ? "#00AB39" : "#009DFF";
+            }
             JSONObject station = new JSONObject();
             station.put("name", name);
-            station.put("color", rail || subway ? "#00AB39" : "#009DFF");
-            station.put("isTerminal", i == names.size() - 1);
+            station.put("color", color);
+            station.put("isTerminal", orig == total - 1);
+            station.put("isTransfer", transfers[orig]);
+            station.put("isTransferLine", transfers[orig]);
+            station.put("nodeType", winLen == 1 ? 0 : (i == 0 ? 0 : (i == winLen - 1 ? 2 : 1)));
             station.put("lines", new JSONArray());
             stations.put(station);
         }
-        return new JSONObject().put("isWarning", 0).put("curIndex", index)
-                .put("stationList", stations).put("branchStationList", new JSONArray());
+        return new JSONObject()
+                .put("isWarning", 0)
+                .put("curIndex", winCur)
+                .put("isCurrent", true)
+                .put("isCurStation", true)
+                .put("isTransferLine", hasTransfer)
+                .put("stationList", stations)
+                .put("branchStationList", new JSONArray());
     }
 }

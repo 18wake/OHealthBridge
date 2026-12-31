@@ -134,6 +134,30 @@ public final class AmapMessageTest {
         check(switching.tick(7200) == null);
         check(switching.receive(walk, 7300, 7300) == null);
         check(switching.tick(7400).trip.type == WALK);
+        AmapNavigationSession fs = new AmapNavigationSession();
+        check(fs.forceStopped(5000) == null);
+        AmapSceneData fsTransit = parse(TRANSIT, "{'cardData':{'title':'乘坐 1号线','mainText':'1号线','subText':'五一广场',"
+                + "'planData':[{'text':'步行'},{'text':'1号线'},{'text':'2号线'},{'text':'步行'}],"
+                + "'location':{'index':2,'remainStations':3},'pathRemainTime':360}}")
+                .withDetails(new JSONObject().put(AmapTransitOwnership.DETAIL_SESSION, 10L));
+        check(fs.direct(fsTransit, 6000, 6000).trip.type == TRANSIT);
+        AmapNavigationSession.Change fsEnd = fs.forceStopped(7000);
+        check(fsEnd != null && fsEnd.trip == null && fs.nextAt() == Long.MAX_VALUE);
+        check(fs.forceStopped(7001) == null);
+        check(fs.direct(fsTransit, 6500, 7100) == null);
+        AmapSceneData fsRestarted = fsTransit.withDetails(
+                new JSONObject().put(AmapTransitOwnership.DETAIL_SESSION, 11L));
+        check(fs.direct(fsRestarted, 7200, 7200).trip.type == TRANSIT);
+        fs.removed("amap-10000", false, 7300);
+        check(fs.nextAt() == 7200 + AmapNavigationSession.IDLE_TIMEOUT);
+        fs.removed("amap-10000", true, 7300);
+        check(fs.nextAt() == 10300);
+        check(fs.tick(10299) == null);
+        check(fs.direct(fsRestarted, 8000, 8000).trip.type == TRANSIT);
+        check(fs.nextAt() == 8000 + AmapNavigationSession.IDLE_TIMEOUT);
+        fs.removed("amap-10000", true, 8100);
+        check(fs.tick(11099) == null);
+        check(fs.tick(11100).trip == null);
         System.out.println("AmapMessageTest checks=" + checks);
     }
 }

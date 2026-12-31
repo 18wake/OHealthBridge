@@ -1,5 +1,18 @@
 # 变更记录
 
+## 2.107.5（257，修复强停高德不撤卡 & 地铁换乘进度条分色与三节点窗口对齐）
+
+- **修复强停高德后手表卡片僵死残留（小米与非小米模式共用）**：
+  - `AmapFluidBridge` 在健康 `:transport` 进程监听 `Intent.ACTION_PACKAGE_RESTARTED`（`package:com.autonavi.minimap`），收到强停广播后立即取消重试、重置 `AmapNavigationSession`、清理 `ExternalFeedSource` 高德缓存与高德打车状态并撤卡。
+  - `AmapNavigationSession.removed()` 新增 `navNotification` 重载；`nativeMode` 下 `onNotificationRemoved` 对高德导航主通知（`id == 10000`、`ROUTE_CHANNEL_ID`、`CATEGORY_NAVIGATION` 或含 `miui.focus.param`，不含无关前台服务通知）即使 `notificationKey == null` 也触发 3s 短防抖撤卡。
+  - `AmapNavigationSession.forceStopped(now)` 立即清空活跃会话并将 `lastEvent = now`，过滤早于强停时刻的在途广播且不影响重启后新会话。
+- **地铁换乘进度条对齐 `public-transit1` 协议与诊断日志（A+B）**：
+  - 第一层（`AmapTransitPhase` / `AmapSceneData` / `AmapMessageParser` / `ExternalFeedConverter`）：提取并归一化 `planData[].color`（回退 `bgColor` / `borderColor` / `lineColor`，忽略 `@` 语义色、透明及近白/近黑）写入 `details.transitColors`，与 `transitNodes` 下标 1:1 对齐。
+  - 第二层（`NavigationData.transitView`）：对 >3 节点的换乘行程按当前进度生成最多 3 槽位滑动窗口，保留各线路真实颜色（步行中灰 `#8E95A2`、单线回退沿用原规则），补齐 `isTransfer` / `isTransferLine` / `nodeType` / `isCurrent` / `isCurStation`。
+  - 第三层（`NavigationTransport`）：在 `converter native transit` 日志追加只读字段摘要（`cur`、`isCur`、`xferLine`、`names`、`colors`、`xfer`、`nTypes`），不改动转发数据。
+- **DexKit 适配检查**：未新增任何宿主类/方法/字段 Hook，原有 Hook 与降级逻辑保持不变。
+- **验证状态**：构建、官方 Release 同证书签名校验与主机 JVM 回归/联调均通过；强停高德撤卡、地铁换乘分色与三节点渲染及与 `MiUmsVerifier v0.3.5` 的非小米联调已在真机覆盖安装实测通过。
+
 ## 2.107.4（256，修复流体云二级页「非小米系统」卡片间距与文案排版）
 
 - **修复卡片紧贴重叠与文案拥挤（`FluidPageBuilder`）**：

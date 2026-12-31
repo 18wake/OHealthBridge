@@ -176,6 +176,28 @@ final class AmapNavigationSession {
         return changed();
     }
 
+    /** 强停高德后立即撤卡并拒绝早于强停时刻的在途广播，但不影响重启后的新会话。 */
+    Change forceStopped(long now) {
+        boolean hadState = active != null || pending != null || notificationKey != null
+                || publishAt != NO_TIMER || clearAt != NO_TIMER
+                || removeAt != NO_TIMER || usePendingAt != NO_TIMER;
+        dropNotification();
+        if (transitToken > transitClosedToken) transitClosedToken = transitToken;
+        active = null;
+        pending = null;
+        notificationKey = null;
+        directAt = lastUpdate = pendingAt = engineAt = -1;
+        lastEvent = now;
+        usePendingAt = removeAt = clearAt = publishAt = NO_TIMER;
+        ignoreFallbackUntil = 0L;
+        finishedType = -1;
+        finishedUntil = 0L;
+        fallback = false;
+        if (!hadState) return null;
+        round++;
+        return changed();
+    }
+
     Change notification(String key, AmapSceneData next, long now) {
         if (key == null || next == null || now < ignoreFallbackUntil) return null;
         // 独立 WALK 接管后，旧地铁通知不能通过 fallback 再建一张 Lite。
@@ -210,9 +232,18 @@ final class AmapNavigationSession {
     }
 
     void removed(String key, long now) {
-        if (!key.equals(notificationKey)) return;
-        dropNotification();
-        if (active != null && !active.end) removeAt = now + (fallback ? 350L : REMOVAL_GRACE);
+        removed(key, false, now);
+    }
+
+    void removed(String key, boolean navNotification, long now) {
+        boolean keyMatched = key != null && key.equals(notificationKey);
+        if (!keyMatched && !navNotification) return;
+        if (keyMatched) dropNotification();
+        if (active != null && !active.end) {
+            long grace = (keyMatched && fallback) ? 350L : REMOVAL_GRACE;
+            long target = now + grace;
+            if (target < removeAt) removeAt = target;
+        }
     }
 
     Change tick(long now) {

@@ -273,6 +273,34 @@ public final class AmapTransitStationTest {
         check("4号线 · 乘坐 地铁4号线".equals(tracker.onTransitFrame(richLeg2, t0 + 2_000L).title),
                 "end clears cache");
 
+        // 8. planData 颜色提取与下标对齐
+        JSONObject colorCard = new JSONObject()
+                .put("mainText", "2号线")
+                .put("title", "乘坐 地铁2号线")
+                .put("subText", "3站")
+                .put("planData", new JSONArray()
+                        .put(new JSONObject().put("icon", "bus_foot_a").put("subText", "16").put("color", "@Color_Text_L2"))
+                        .put(new JSONObject().put("text", "1号线").put("color", "#cc0000"))
+                        .put(new JSONObject().put("text", "2号线").put("color", "#FFFFFF").put("bgColor", "#FF52a8c9"))
+                        .put(new JSONObject().put("icon", "bus_foot_a").put("subText", "3").put("color", "#00112233")))
+                .put("location", new JSONObject().put("index", 2));
+        AmapSceneData colorParsed = AmapMessageParser.parse(TRANSIT,
+                new JSONObject().put("cardData", colorCard).toString(), null);
+        check(colorParsed != null && "|#CC0000|#52A8C9|".equals(
+                colorParsed.details.optString("transitColors", "")), "planData transitColors aligned");
+        check("步行16分|1号线|2号线|步行3分".equals(colorParsed.transitNodes), "planData foot nodes aligned");
+        check("#CC0000".equals(AmapTransitPhase.normalizeChromaticHexColor("#ffcc0000")), "8-digit hex");
+        check("".equals(AmapTransitPhase.normalizeChromaticHexColor("#00cc0000")), "transparent hex ignored");
+        check("".equals(AmapTransitPhase.normalizeChromaticHexColor("#0A0A0A")), "near-black ignored");
+        check("".equals(AmapTransitPhase.normalizeChromaticHexColor("#F5F5F5")), "near-white ignored");
+        check("".equals(AmapTransitPhase.normalizeChromaticHexColor("@Color_Text_Brand")), "semantic token ignored");
+        AmapMessageParser.NextStationTracker colorTracker = new AmapMessageParser.NextStationTracker();
+        colorTracker.onTransitFrame(colorParsed, t0);
+        AmapSceneData colorEnriched = colorTracker.onTransitFrame(
+                AmapSceneData.fromText(TRANSIT, "2号线", "下一站 橘子洲 · 剩3站"), t0 + 1_000L);
+        check(colorEnriched != null && "|#CC0000|#52A8C9|".equals(
+                colorEnriched.details.optString("transitColors", "")), "tracker preserves transitColors");
+
         System.out.println("AmapTransitStationTest checks=" + checks);
     }
 }

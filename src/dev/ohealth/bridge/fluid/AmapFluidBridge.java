@@ -15,6 +15,7 @@ import android.graphics.PorterDuff;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Icon;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Build;
 import android.os.Handler;
@@ -99,6 +100,13 @@ public final class AmapFluidBridge {
     private boolean watchPending;
     private boolean tripReceiverRegistered;
     private int tripReceiverRetryAttempt;
+    private boolean packageStopReceiverRegistered;
+    private int packageStopRetryAttempt;
+    private final Runnable packageStopRetryTask = new Runnable() {
+        @Override public void run() {
+            registerPackageStopReceiverWhenReady();
+        }
+    };
     private boolean firstTransitFrame;
     private long lastFocusAt = -DRIVE_TIMEOUT_MS;
     private long lastNativeDriveAt;
@@ -244,6 +252,7 @@ public final class AmapFluidBridge {
                     transceiver, enabled, nativeMode, nonXiaomiOs);
             if (enabled) {
                 bridge.registerTripReceiverWhenReady();
+                bridge.registerPackageStopReceiverWhenReady();
                 if (bridge.externalFeedClient != null) {
                     bridge.startExternalFeedWhenReady();
                 }
@@ -283,6 +292,7 @@ public final class AmapFluidBridge {
                             int generation = ++bridge.listenerGeneration;
                             if (bridge.enabled) {
                                 bridge.registerTripReceiver(service.getApplicationContext());
+                                bridge.registerPackageStopReceiver(service.getApplicationContext());
                                 if (bridge.externalFeedClient != null) {
                                     bridge.startExternalFeed(service.getApplicationContext());
                                     bridge.externalFeedClient.requestFullResync();
@@ -630,9 +640,13 @@ public final class AmapFluidBridge {
     }
 
     private synchronized void nativeNotice(String key, AmapSceneData candidate) {
+        nativeNotice(key, candidate, false);
+    }
+
+    private synchronized void nativeNotice(String key, AmapSceneData candidate, boolean navNotification) {
         long now = SystemClock.elapsedRealtime();
         if (candidate == null) {
-            nativeSession.removed(key, now);
+            nativeSession.removed(key, navNotification, now);
             publishNative(null);
         } else {
             publishNative(nativeSession.notification(key, candidate, now));
@@ -695,6 +709,94 @@ public final class AmapFluidBridge {
             if (OfficialLiteSeedlingChannel.handleAmapTaxiScene(event, null, null)) {
                 scheduleOfficialLiteRetry();
             }
+        }
+    }
+
+    private synchronized void registerPackageStopReceiverWhenReady() {
+        if (!enabled || packageStopReceiverRegistered) {
+            return;
+        }
+        Context context = Targets.appContext();
+        if (context != null) {
+            registerPackageStopReceiver(context);
+            if (packageStopReceiverRegistered) {
+                packageStopRetryAttempt = 0;
+                return;
+            }
+        }
+        if (packageStopRetryAttempt >= TRIP_RECEIVER_RETRY_MAX) {
+            record("package_stop_receiver_unavailable");
+            return;
+        }
+        packageStopRetryAttempt++;
+        mainHandler.removeCallbacks(packageStopRetryTask);
+        mainHandler.postDelayed(packageStopRetryTask, TRIP_RECEIVER_RETRY_MS);
+    }
+
+    private synchronized void registerPackageStopReceiver(Context context) {
+        if (packageStopReceiverRegistered || context == null) {
+            return;
+        }
+        try {
+            IntentFilter filter = new IntentFilter(Intent.ACTION_PACKAGE_RESTARTED);
+            filter.addDataScheme("package");
+            BroadcastReceiver receiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context receiverContext, Intent intent) {
+                    if (intent == null || !Intent.ACTION_PACKAGE_RESTARTED.equals(intent.getAction())) {
+                        return;
+                    }
+                    Uri data = intent.getData();
+                    String pkg = data == null ? null : data.getSchemeSpecificPart();
+                    if (!AMAP.equals(pkg)) {
+                        return;
+                    }
+                    record("amap_package_restarted");
+                    queueFocus(new Runnable() {
+                        @Override
+                        public void run() {
+                            handleAmapForceStopped();
+                        }
+                    });
+                }
+            };
+            if (Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                context.registerReceiver(receiver, filter);
+            }
+            packageStopReceiverRegistered = true;
+            mainHandler.removeCallbacks(packageStopRetryTask);
+            record("package_stop_receiver_ready");
+        } catch (RuntimeException e) {
+            recordFocusFailure(e);
+        }
+    }
+
+    private synchronized void handleAmapForceStopped() {
+        if (externalFeedSource != null) {
+            externalFeedSource.clearPackageOnForceStop(AMAP);
+        }
+        if (nativeMode) {
+            cancelNativeRetry();
+            publishNative(nativeSession.forceStopped(SystemClock.elapsedRealtime()));
+            OfficialLiteSeedlingChannel.clearAmapTaxi(null);
+            return;
+        }
+        cancelPendingFocus();
+        lastFocusKey = null;
+        try {
+            if (NATIVE_DRIVE_KEY.equals(activeKey)) {
+                withdrawNavigation(NATIVE_DRIVE_KEY);
+            }
+            if (tripCards.containsKey(TRANSIT_CARD_ID)) {
+                withdrawTrip(TRANSIT_CARD_ID, true);
+            }
+            if (tripCards.containsKey(TAXI_CARD_ID)) {
+                withdrawTrip(TAXI_CARD_ID, true);
+            }
+        } catch (ReflectiveOperationException e) {
+            recordFocusFailure(e);
         }
     }
 
@@ -1707,7 +1809,7 @@ public final class AmapFluidBridge {
     private void apply(StatusBarNotification sbn, boolean removed) throws Exception {
         String key = sbn.getKey();
         if (removed && nativeMode) {
-            nativeNotice(key, null);
+            nativeNotice(key, null, isAmapPrimaryNavNotification(sbn));
             OfficialLiteSeedlingChannel.clearAmapTaxi(key);
             withdrawNotificationTrips(key);
             return;
@@ -1902,6 +2004,22 @@ public final class AmapFluidBridge {
             return true;
         }
         return n.extras != null && n.extras.containsKey(FOCUS_PARAM);
+    }
+
+    private static boolean isAmapPrimaryNavNotification(StatusBarNotification sbn) {
+        if (sbn == null) {
+            return false;
+        }
+        if (sbn.getId() == 10000) {
+            return true;
+        }
+        Notification n = sbn.getNotification();
+        if (n == null) {
+            return false;
+        }
+        return ROUTE_CHANNEL.equals(n.getChannelId())
+                || Notification.CATEGORY_NAVIGATION.equals(n.category)
+                || hasAmapFocusParam(sbn);
     }
 
     private void withdrawNotificationTrips(String key) throws ReflectiveOperationException {

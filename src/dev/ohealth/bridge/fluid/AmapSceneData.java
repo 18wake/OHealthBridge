@@ -164,11 +164,16 @@ final class AmapSceneData {
                     }
                     String directionText = direction.isEmpty() ? "" : "开往" + direction;
                     StringBuilder plan = new StringBuilder();
+                    StringBuilder planColors = new StringBuilder();
+                    boolean anyColor = false;
                     org.json.JSONArray stages = card.optJSONArray("planData");
                     if (stages != null) {
                         for (int i = 0; i < stages.length() && i < 12; i++) {
                             // 保留空节点占位，保证 plan 下标仍与 location.index 对齐。
-                            if (i > 0) plan.append('|');
+                            if (i > 0) {
+                                plan.append('|');
+                                planColors.append('|');
+                            }
                             JSONObject stage = stages.optJSONObject(i);
                             if (stage == null) {
                                 continue;
@@ -181,6 +186,11 @@ final class AmapSceneData {
                                 stageText = suffix;
                             }
                             plan.append(stageText);
+                            String stageColor = AmapTransitPhase.extractPlanStageColor(stage);
+                            if (!stageColor.isEmpty()) {
+                                planColors.append(stageColor);
+                                anyColor = true;
+                            }
                         }
                     }
                     JSONObject location = card.optJSONObject("location");
@@ -190,8 +200,10 @@ final class AmapSceneData {
                     }
                     String detail = join(directionText, remaining);
                     int seconds = card.optInt("pathRemainTime", -1);
+                    JSONObject details = (anyColor && planColors.length() <= 256)
+                            ? new JSONObject().put("transitColors", planColors.toString()) : null;
                     return new AmapSceneData(type, false, join(line, station), detail,
-                            -1, seconds, -1, null, plan.toString(), stageIndex);
+                            -1, seconds, -1, null, plan.toString(), stageIndex, details);
                 }
                 JSONObject info = source.optJSONObject("infos");
                 if (info != null && info.has("startSecond") && info.has("endSecond")) {

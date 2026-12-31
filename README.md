@@ -1,5 +1,9 @@
 # OHealthBridge
 
+[![GitHub Stars](https://img.shields.io/github/stars/18wake/OHealthBridge?style=flat-square&logo=github&label=Stars&color=F59E0B)](https://github.com/18wake/OHealthBridge/stargazers)
+[![GitHub Total Downloads](https://img.shields.io/github/downloads/18wake/OHealthBridge/total?style=flat-square&logo=github&label=Downloads&color=5B7CFA)](https://github.com/18wake/OHealthBridge/releases)
+[![GitHub Latest Release](https://img.shields.io/github/v/release/18wake/OHealthBridge?style=flat-square&logo=github&label=Release&color=10B981)](https://github.com/18wake/OHealthBridge/releases/latest)
+
 **`MiUMS` —— 自研跨厂商 UMS 实现，让非 ColorOS 手机完整驱动 OPPO / 一加手表流体云与跨端生态联动。**
 
 OPPO 健康将手表联动与流体云能力深度绑定在 ColorOS 私有系统服务（智慧建议 / Pantanal UMS）上。切换到小米 HyperOS后，手表不仅会丢失勿扰同步、闹钟同步、媒体控制，也无法接收原生流体云实时卡片。

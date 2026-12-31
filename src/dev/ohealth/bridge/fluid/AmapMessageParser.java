@@ -90,6 +90,12 @@ final class AmapMessageParser {
                 AmapSceneData parsed = AmapSceneData.fromPayload(type,
                         new JSONObject().put("cardData", card).toString());
                 if (parsed == null) return null;
+                if (parsed.details != null && parsed.details.has("transitColors")) {
+                    String colors = parsed.details.optString("transitColors", "");
+                    if (!colors.isEmpty() && colors.length() <= 256) {
+                        info.put("transitColors", colors);
+                    }
+                }
                 int stops = AmapTransitPhase.ridingRemainingStations(
                         parsed.transitNodes, parsed.transitIndex, rawStops);
                 boolean riding = AmapTransitPhase.isRiding(parsed.transitNodes, parsed.transitIndex);

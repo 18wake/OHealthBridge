@@ -438,6 +438,7 @@ public final class NavigationTransport {
                             String[] nodes = data.getStringArray("key_process_transit_node_names");
                             Xp.log(TAG, "converter native transit types=" + types
                                     + " nodes=" + (nodes == null ? 0 : nodes.length)
+                                    + formatTransitDebug(data, nodes)
                                     + " notify=" + data.getInt("KEY_NOTIFY_LEVEL", 0));
                         }
                         return c.proceed();
@@ -452,6 +453,35 @@ public final class NavigationTransport {
             Xp.log(TAG, "watch transit converter hook ready");
         } catch (Throwable t) {
             Xp.log(TAG, "watch transit converter unavailable " + t.getClass().getSimpleName());
+        }
+    }
+
+    private static String formatTransitDebug(Bundle data, String[] nodes) {
+        if (data == null) return "";
+        try {
+            int cur = data.getInt("key_process_transit_cur_index", -1);
+            boolean isCur = data.getBoolean("key_process_transit_is_current", false);
+            boolean xferLine = data.getBoolean("key_process_transit_is_transfer_line", false);
+            int[] rawColors = data.getIntArray("key_process_transit_node_colors");
+            boolean[] xfer = data.getBooleanArray("key_process_transit_node_transfer");
+            int[] nTypes = data.getIntArray("key_process_transit_node_types");
+            StringBuilder colors = new StringBuilder("[");
+            if (rawColors != null) {
+                for (int i = 0; i < rawColors.length; i++) {
+                    if (i > 0) colors.append(',');
+                    colors.append(String.format(java.util.Locale.US, "#%06X", rawColors[i] & 0xFFFFFF));
+                }
+            }
+            colors.append(']');
+            return " cur=" + cur
+                    + " isCur=" + isCur
+                    + " xferLine=" + xferLine
+                    + " names=" + java.util.Arrays.toString(nodes)
+                    + " colors=" + colors
+                    + " xfer=" + java.util.Arrays.toString(xfer)
+                    + " nTypes=" + java.util.Arrays.toString(nTypes);
+        } catch (Throwable ignored) {
+            return "";
         }
     }
 

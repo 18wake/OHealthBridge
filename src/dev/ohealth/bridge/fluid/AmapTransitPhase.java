@@ -160,4 +160,44 @@ public final class AmapTransitPhase {
         }
         return linePart.isEmpty() ? action : (linePart + " · " + action);
     }
+
+    private static final String[] PLAN_COLOR_KEYS = {"color", "bgColor", "borderColor", "lineColor"};
+
+    /** 归一化高德分段胶囊的色值为大写 #RRGGBB；忽略语义色(@...)、透明色及近白/近黑。 */
+    public static String normalizeChromaticHexColor(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        if (s.isEmpty() || s.startsWith("@")) return "";
+        if (s.startsWith("#")) s = s.substring(1);
+        if (s.length() == 8) {
+            if (s.substring(0, 2).equalsIgnoreCase("00")) return "";
+            s = s.substring(2);
+        }
+        if (s.length() != 6) return "";
+        for (int i = 0; i < 6; i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return "";
+        }
+        String upper = s.toUpperCase(java.util.Locale.US);
+        int r = Integer.parseInt(upper.substring(0, 2), 16);
+        int g = Integer.parseInt(upper.substring(2, 4), 16);
+        int b = Integer.parseInt(upper.substring(4, 6), 16);
+        if (r >= 0xF0 && g >= 0xF0 && b >= 0xF0) return "";
+        if (r <= 0x10 && g <= 0x10 && b <= 0x10) return "";
+        return "#" + upper;
+    }
+
+    /** 按优先级从高德 planData 单项中提取有效的线路彩色值（#RRGGBB），缺失返回空串。 */
+    public static String extractPlanStageColor(org.json.JSONObject stage) {
+        if (stage == null) return "";
+        for (String key : PLAN_COLOR_KEYS) {
+            Object value = stage.opt(key);
+            if (value instanceof String) {
+                String normalized = normalizeChromaticHexColor((String) value);
+                if (!normalized.isEmpty()) return normalized;
+            }
+        }
+        return "";
+    }
 }

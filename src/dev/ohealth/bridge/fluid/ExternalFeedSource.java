@@ -470,6 +470,44 @@ final class ExternalFeedSource implements LiveCardSink {
         }
     }
 
+    void clearPackageOnForceStop(String pkg) {
+        if (pkg == null || pkg.isEmpty()) {
+            return;
+        }
+        List<String> clearedKeys = new ArrayList<String>();
+        List<StatusBarNotification> removedSbns = new ArrayList<StatusBarNotification>();
+        synchronized (mStateLock) {
+            java.util.Iterator<Map.Entry<String, StatusBarNotification>> it = mActiveSbns.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, StatusBarNotification> entry = it.next();
+                StatusBarNotification sbn = entry.getValue();
+                if (sbn != null && pkg.equals(sbn.getPackageName())) {
+                    clearedKeys.add(entry.getKey());
+                    removedSbns.add(sbn);
+                    it.remove();
+                }
+            }
+            if (AMAP_PKG.equals(pkg)) {
+                for (String key : mActiveAmapScenes.keySet()) {
+                    if (!clearedKeys.contains(key)) {
+                        clearedKeys.add(key);
+                    }
+                }
+                mActiveAmapScenes.clear();
+                mCruiseTrafficKeys.clear();
+                mActiveAmapNavKey = null;
+                mActiveAmapNavUpdatedMs = 0L;
+                mActiveAmapNavType = 0;
+            }
+        }
+        for (String key : clearedKeys) {
+            mDedupPolicy.onExternalRemove(key);
+        }
+        for (StatusBarNotification sbn : removedSbns) {
+            mBridge.onExternalNotificationRemoved(sbn);
+        }
+    }
+
     private static StatusBarNotification buildSyntheticSbn(FeedEnvelope env,
                                                            Map<String, byte[]> assets,
                                                            long postTime,

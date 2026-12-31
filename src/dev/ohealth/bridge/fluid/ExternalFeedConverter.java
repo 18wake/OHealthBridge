@@ -209,6 +209,10 @@ final class ExternalFeedConverter {
             if (remainStations >= 0) {
                 details.put("remainStations", remainStations);
             }
+            String transitColors = FeedEnvelope.optStr(p, "transitColors", "");
+            if (!transitColors.isEmpty() && transitColors.length() <= 256) {
+                details.put("transitColors", transitColors);
+            }
             if (p.has("trafficLightStatus") && !p.isNull("trafficLightStatus")) {
                 details.put("trafficLightStatus", firstInt(p.opt("trafficLightStatus"), 0));
             }

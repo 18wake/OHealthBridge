@@ -79,10 +79,83 @@ public final class TransitLiteStationTest {
 
         String transfer = "地铁1号线|步行|换乘步行|地铁2号线|步行";
         JSONObject transferRiding = ui(transfer, 3, oneStop);
+        JSONObject transferView = transferRiding.getJSONObject("metroValue");
+        JSONArray transferList = transferView.getJSONArray("stationList");
         check("剩1站".equals(transferRiding.getString("rightInfo"))
                 && transferRiding.getInt("remainStations") == 1
-                && transferRiding.getJSONObject("metroValue").getInt("curIndex") == 3,
-                "transfer riding kept");
+                && transferView.getInt("curIndex") == 1
+                && transferView.getBoolean("isTransferLine")
+                && transferList.length() == 3
+                && "换乘步行".equals(transferList.getJSONObject(0).getString("name"))
+                && "地铁2号线".equals(transferList.getJSONObject(1).getString("name"))
+                && "步行".equals(transferList.getJSONObject(2).getString("name"))
+                && transferList.getJSONObject(0).getBoolean("isTransfer")
+                && !transferList.getJSONObject(1).getBoolean("isTransfer")
+                && !transferList.getJSONObject(2).getBoolean("isTransfer")
+                && transferList.getJSONObject(2).getBoolean("isTerminal"),
+                "transfer riding 3-node window kept");
+
+        String fourStage = "步行15分|1号线|2号线|步行3分";
+        String fourColors = "|#CC0000|#52A8C9|";
+        JSONObject transferIdx0 = ui(fourStage, 0, new JSONObject().put("transitColors", fourColors));
+        JSONObject view0 = transferIdx0.getJSONObject("metroValue");
+        JSONArray list0 = view0.getJSONArray("stationList");
+        check(view0.getInt("curIndex") == 0 && view0.getBoolean("isTransferLine") && list0.length() == 3
+                && "步行15分".equals(list0.getJSONObject(0).getString("name"))
+                && "#8E95A2".equals(list0.getJSONObject(0).getString("color"))
+                && "1号线".equals(list0.getJSONObject(1).getString("name"))
+                && "#CC0000".equals(list0.getJSONObject(1).getString("color"))
+                && "2号线".equals(list0.getJSONObject(2).getString("name"))
+                && "#52A8C9".equals(list0.getJSONObject(2).getString("color"))
+                && list0.getJSONObject(2).getBoolean("isTransfer")
+                && list0.getJSONObject(2).getBoolean("isTransferLine")
+                && !list0.getJSONObject(2).getBoolean("isTerminal"),
+                "4-stage transfer index 0 window and colors");
+
+        JSONObject transferIdx1 = ui(fourStage, 1, new JSONObject().put("transitColors", fourColors));
+        JSONObject view1 = transferIdx1.getJSONObject("metroValue");
+        JSONArray list1 = view1.getJSONArray("stationList");
+        check(view1.getInt("curIndex") == 1 && list1.length() == 3
+                && "步行15分".equals(list1.getJSONObject(0).getString("name"))
+                && "1号线".equals(list1.getJSONObject(1).getString("name"))
+                && "2号线".equals(list1.getJSONObject(2).getString("name")),
+                "4-stage transfer index 1 window");
+
+        JSONObject transferIdx2 = ui(fourStage, 2, new JSONObject().put("transitColors", fourColors));
+        JSONObject view2 = transferIdx2.getJSONObject("metroValue");
+        JSONArray list2 = view2.getJSONArray("stationList");
+        check(view2.getInt("curIndex") == 1 && view2.getBoolean("isTransferLine") && list2.length() == 3
+                && view2.getBoolean("isCurrent") && view2.getBoolean("isCurStation")
+                && "1号线".equals(list2.getJSONObject(0).getString("name"))
+                && "#CC0000".equals(list2.getJSONObject(0).getString("color"))
+                && list2.getJSONObject(0).getInt("nodeType") == 0
+                && !list2.getJSONObject(0).getBoolean("isTerminal")
+                && "2号线".equals(list2.getJSONObject(1).getString("name"))
+                && "#52A8C9".equals(list2.getJSONObject(1).getString("color"))
+                && list2.getJSONObject(1).getBoolean("isTransfer")
+                && list2.getJSONObject(1).getBoolean("isTransferLine")
+                && list2.getJSONObject(1).getInt("nodeType") == 1
+                && "步行3分".equals(list2.getJSONObject(2).getString("name"))
+                && "#8E95A2".equals(list2.getJSONObject(2).getString("color"))
+                && list2.getJSONObject(2).getInt("nodeType") == 2
+                && list2.getJSONObject(2).getBoolean("isTerminal"),
+                "4-stage transfer index 2 window, colors, flags");
+
+        JSONObject transferIdx3 = ui(fourStage, 3, new JSONObject().put("transitColors", fourColors));
+        JSONObject view3 = transferIdx3.getJSONObject("metroValue");
+        JSONArray list3 = view3.getJSONArray("stationList");
+        check(view3.getInt("curIndex") == 2 && list3.length() == 3
+                && "1号线".equals(list3.getJSONObject(0).getString("name"))
+                && "2号线".equals(list3.getJSONObject(1).getString("name"))
+                && "步行3分".equals(list3.getJSONObject(2).getString("name"))
+                && list3.getJSONObject(2).getBoolean("isTerminal"),
+                "4-stage transfer index 3 window");
+
+        JSONObject singleLine = ui("步行|1号线|步行", 1, null);
+        JSONObject singleView = singleLine.getJSONObject("metroValue");
+        check(singleView.getInt("curIndex") == 1 && !singleView.getBoolean("isTransferLine")
+                && singleView.getJSONArray("stationList").length() == 3,
+                "3-stage single-line unchanged");
 
         // 空节点占位说明阶段不完整；不能把后面节点错当当前站，但乘车中的站数仍保留。
         JSONObject sparse = ui("步行||地铁1号线|步行", 2, oneStop);
