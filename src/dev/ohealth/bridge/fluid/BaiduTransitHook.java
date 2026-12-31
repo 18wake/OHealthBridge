@@ -222,9 +222,12 @@ public final class BaiduTransitHook {
             new java.lang.ref.WeakReference<Object>(null);
     private static volatile long sLastEnabledWalkHandle = 0L;
     private static volatile long sLastWalkEnableAttemptMs = 0L;
+    private static volatile boolean sWalkTrafficConfirmed = false;
     private static volatile boolean sLoggedFirstWalkTrafficPush = false;
     private static volatile String sLastWalkTrafficJson = "";
     private static volatile long sLastWalkTrafficSentMs = 0L;
+    private static final long WALK_ENABLE_RETRY_MS = 5_000L;
+    private static final long WALK_ENABLE_REARM_MS = 15_000L;
     private static final ThreadLocal<Boolean> sAllowDisableWalkTraffic = new ThreadLocal<Boolean>();
 
     private BaiduTransitHook() {
@@ -1588,6 +1591,7 @@ public final class BaiduTransitHook {
                         sWalkNavActive = false;
                         sLastEnabledWalkHandle = 0L;
                         sLastWalkEnableAttemptMs = 0L;
+                        sWalkTrafficConfirmed = false;
                         sLoggedFirstWalkTrafficPush = false;
                         sLastWalkTrafficJson = "";
                         sLastWalkTrafficSentMs = 0L;
@@ -1620,12 +1624,16 @@ public final class BaiduTransitHook {
                         final Object info = chain.getArg(0);
                         if (info != null) {
                             if (SCENE_WALK.equals(scene)) {
+                                final boolean wasWalkActive = sWalkNavActive;
                                 sWalkNavActive = true;
                                 final long nowWalk = System.currentTimeMillis();
-                                if (sLastEnabledWalkHandle == 0L
-                                        || (sLastWalkTrafficSentMs == 0L
-                                        && (nowWalk - sLastWalkEnableAttemptMs) >= 3_000L)) {
-                                    enableWalkTrafficLight(null, xp);
+                                if (!wasWalkActive
+                                        || sLastEnabledWalkHandle == 0L
+                                        || (!sWalkTrafficConfirmed
+                                        && (nowWalk - sLastWalkEnableAttemptMs) >= WALK_ENABLE_RETRY_MS)
+                                        || ((nowWalk - sLastWalkTrafficSentMs) >= WALK_ENABLE_REARM_MS
+                                        && (nowWalk - sLastWalkEnableAttemptMs) >= WALK_ENABLE_REARM_MS)) {
+                                    enableWalkTrafficLight(null, xp, true);
                                 }
                             }
                             final String json = serializeJson(toJson, info);
@@ -1743,6 +1751,7 @@ public final class BaiduTransitHook {
                                     sendToOHealth(SCENE_WALK_TRAFFIC, 0, "{}", proc, xp);
                                 }
                             } else {
+                                sWalkTrafficConfirmed = true;
                                 final long now = System.currentTimeMillis();
                                 if (!json.equals(sLastWalkTrafficJson)
                                         || (now - sLastWalkTrafficSentMs) >= 2_500L) {
@@ -1766,6 +1775,38 @@ public final class BaiduTransitHook {
             }
 
             try {
+                final Method startRouteGuide = jniCls.getDeclaredMethod("startRouteGuide", long.class);
+                startRouteGuide.setAccessible(true);
+                xp.hook(startRouteGuide).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        final Object ret = chain.proceed();
+                        try {
+                            final Object self = chain.getThisObject();
+                            final Object arg0 = chain.getArg(0);
+                            final long handle = arg0 instanceof Long ? ((Long) arg0).longValue() : 0L;
+                            if (self != null) {
+                                sWalkJniControl = self;
+                            }
+                            if (handle != 0L) {
+                                sWalkNativeHandle = handle;
+                            }
+                            sWalkTrafficConfirmed = false;
+                            sLastEnabledWalkHandle = 0L;
+                            if (handle != 0L) {
+                                enableWalkTrafficLight(null, xp, true);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return ret;
+                    }
+                });
+                xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] [" + proc + "] hooked JNIGuidanceControl#startRouteGuide");
+            } catch (Throwable t) {
+                xp.log(Log.WARN, TAG, "[BAIDU_GUIDE] [" + proc + "] hook startRouteGuide failed: " + t.getClass().getSimpleName());
+            }
+
+            try {
                 final Method getGuidance = navCls.getDeclaredMethod("getNaviGuidance");
                 getGuidance.setAccessible(true);
                 xp.hook(getGuidance).intercept(new XposedInterface.Hooker() {
@@ -1776,8 +1817,10 @@ public final class BaiduTransitHook {
                             sWalkGuidanceRef = new java.lang.ref.WeakReference<Object>(g);
                             final long nowG = System.currentTimeMillis();
                             if (sLastEnabledWalkHandle == 0L
-                                    || (nowG - sLastWalkEnableAttemptMs) >= 3_000L) {
-                                enableWalkTrafficLight(g, xp);
+                                    || (sWalkNavActive
+                                    && !sWalkTrafficConfirmed
+                                    && (nowG - sLastWalkEnableAttemptMs) >= WALK_ENABLE_RETRY_MS)) {
+                                enableWalkTrafficLight(g, xp, false);
                             }
                         }
                         return g;
@@ -1792,7 +1835,7 @@ public final class BaiduTransitHook {
         }
     }
 
-    private static void enableWalkTrafficLight(Object guidance, XposedInterface xp) {
+    private static void enableWalkTrafficLight(Object guidance, XposedInterface xp, boolean force) {
         sLastWalkEnableAttemptMs = System.currentTimeMillis();
         Object g = guidance != null ? guidance : sWalkGuidanceRef.get();
         if (g == null) {
@@ -1841,15 +1884,16 @@ public final class BaiduTransitHook {
         if (handle == 0L) {
             handle = sWalkNativeHandle;
         }
-        if (handle != 0L && handle == sLastEnabledWalkHandle) {
+        if (!force && handle != 0L && handle == sLastEnabledWalkHandle && sWalkTrafficConfirmed) {
             return;
         }
+        final boolean logEnable = (handle != sLastEnabledWalkHandle);
         final Method setM = sWalkSetEnableMethod;
         if (jniObj != null && handle != 0L && setM != null) {
             try {
                 setM.invoke(jniObj, Long.valueOf(handle), Boolean.TRUE);
                 sLastEnabledWalkHandle = handle;
-                if (xp != null) {
+                if (logEnable && xp != null) {
                     xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] walk_tl enabled handle=" + handle);
                 }
                 return;
@@ -1862,7 +1906,7 @@ public final class BaiduTransitHook {
                 x0.setAccessible(true);
                 x0.invoke(g, Boolean.TRUE);
                 sLastEnabledWalkHandle = handle;
-                if (xp != null) {
+                if (logEnable && xp != null) {
                     xp.log(Log.INFO, TAG, "[BAIDU_GUIDE] walk_tl enabled via x0 handle=" + handle);
                 }
             } catch (Throwable ignored) {
@@ -1910,6 +1954,7 @@ public final class BaiduTransitHook {
                                 sWalkNavActive = false;
                                 sLastEnabledWalkHandle = 0L;
                                 sLastWalkEnableAttemptMs = 0L;
+                                sWalkTrafficConfirmed = false;
                                 sLoggedFirstWalkTrafficPush = false;
                                 sLastWalkTrafficJson = "";
                                 sLastWalkTrafficSentMs = 0L;

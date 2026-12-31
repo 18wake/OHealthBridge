@@ -25,9 +25,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -75,7 +77,6 @@ final class BaiduTransitBridge {
     private static final Pattern LEADING_DIST_PREFIX_PATTERN = Pattern.compile(
             "^(?:约\\s*)?\\d+(?:\\.\\d+)?\\s*(?:公里|千米|[kK][mM]|米|[mM])\\s*(?:后|前方)?\\s*");
     private static final long SEEDLING_KEEPALIVE_MS = 10L * 60L * 1000L;
-    private static final long TRANSIT_VIB_COOLDOWN_MS = 15_000L;
     private static final long BUS_BOARDING_CONFIRM_HOLD_MS = 3_000L;
     private static final long BUS_BOARDING_MAX_FRAME_GAP_MS = 10_000L;
 
@@ -144,7 +145,7 @@ final class BaiduTransitBridge {
     private static String sLastWalkBody = "";
     private static FluidTemplateSpec sLastWalkSpec = null;
 
-    private static final class StepInfo {
+    static final class StepInfo {
         String lineName = "";
         String direction = "";
         String startName = "";
@@ -159,7 +160,7 @@ final class BaiduTransitBridge {
         String exitPort = "";
     }
 
-    private static final class TransitSession {
+    static final class TransitSession {
         final List<StepInfo> steps = new ArrayList<>();
         int stepIndex = -1;
         int stepType = -1;
@@ -224,7 +225,7 @@ final class BaiduTransitBridge {
         long rtOemUpdatedMs = 0L;
 
         int lastVibFp = 0;
-        final Map<String, Long> vibAlertTimes = new HashMap<String, Long>();
+        final Set<String> vibAlertLatched = new HashSet<String>();
         String lastRenderSig = "";
         int walkInitialMeters = -1;
         int walkProgressStepIndex = -1;
@@ -276,7 +277,7 @@ final class BaiduTransitBridge {
             transferBwalkFlag = 0;
             clearRealtime();
             lastVibFp = 0;
-            vibAlertTimes.clear();
+            vibAlertLatched.clear();
             lastRenderSig = "";
             walkInitialMeters = -1;
             walkProgressStepIndex = -1;
@@ -598,31 +599,64 @@ final class BaiduTransitBridge {
         return sNavCardInjected && BaiduTransitHook.SCENE_WALK.equals(sNavActiveScene);
     }
 
-    private static boolean isTransitAlertFp(int vibFp) {
-        return vibFp == 8104 || vibFp == 8103 || vibFp == 8102 || vibFp == 8101 || vibFp == 8200;
+    static boolean isTransitAlertFp(int vibFp) {
+        return vibFp == 8104 || vibFp == 8103 || vibFp == 8102 || vibFp == 8101
+                || vibFp == 8200 || vibFp >= 8300;
     }
 
-    private static String vibCooldownKey(TransitSession s, int vibFp) {
-        String lineKey = s.rtLineName;
-        if (lineKey == null || lineKey.isEmpty()) {
+    static String transitVibPhase(String sceneName) {
+        return ("public-transit".equals(sceneName) || "transit-arrive".equals(sceneName))
+                ? "ride" : "wait";
+    }
+
+    static String vibLatchLineKey(TransitSession s, String phase) {
+        if ("ride".equals(phase)) {
             StepInfo cur = s.currentStep();
             if (cur != null && !cur.lineName.isEmpty()) {
-                lineKey = cur.lineName;
-            } else {
-                StepInfo next = s.nextTransitStep();
-                lineKey = (next != null && next.lineName != null) ? next.lineName : "";
+                return cur.lineName;
+            }
+            return s.rtLineName == null ? "" : s.rtLineName;
+        }
+        StepInfo next = s.nextTransitStep();
+        if (next != null && !next.lineName.isEmpty()) {
+            return next.lineName;
+        }
+        if (s.rtLineName != null && !s.rtLineName.isEmpty()) {
+            return s.rtLineName;
+        }
+        StepInfo cur = s.currentStep();
+        return (cur != null && cur.lineName != null) ? cur.lineName : "";
+    }
+
+    static String vibLatchKey(TransitSession s, String phase, int vibFp) {
+        return s.stepIndex + "|" + vibLatchLineKey(s, phase) + "|" + phase + "|" + vibFp;
+    }
+
+    static boolean isVibLatched(TransitSession s, String phase, int vibFp) {
+        return s.vibAlertLatched.contains(vibLatchKey(s, phase, vibFp));
+    }
+
+    static void markVibLatched(TransitSession s, String phase, int vibFp) {
+        s.vibAlertLatched.add(vibLatchKey(s, phase, vibFp));
+        if ("ride".equals(phase)) {
+            if (vibFp == 8101) {
+                s.vibAlertLatched.add(vibLatchKey(s, phase, 8102));
+            } else if (vibFp == 8103) {
+                s.vibAlertLatched.add(vibLatchKey(s, phase, 8101));
+                s.vibAlertLatched.add(vibLatchKey(s, phase, 8102));
+            } else if (vibFp == 8200 || vibFp >= 8300) {
+                s.vibAlertLatched.add(vibLatchKey(s, phase, 8103));
+                s.vibAlertLatched.add(vibLatchKey(s, phase, 8101));
+                s.vibAlertLatched.add(vibLatchKey(s, phase, 8102));
+            }
+        } else {
+            if (vibFp == 8103) {
+                s.vibAlertLatched.add(vibLatchKey(s, phase, 8101));
+            } else if (vibFp == 8104) {
+                s.vibAlertLatched.add(vibLatchKey(s, phase, 8103));
+                s.vibAlertLatched.add(vibLatchKey(s, phase, 8101));
             }
         }
-        return s.stepIndex + "|" + lineKey + "|" + vibFp;
-    }
-
-    private static boolean isVibCoolingDown(TransitSession s, int vibFp, long now) {
-        Long last = s.vibAlertTimes.get(vibCooldownKey(s, vibFp));
-        return last != null && (now - last.longValue()) < TRANSIT_VIB_COOLDOWN_MS;
-    }
-
-    private static void markVibFired(TransitSession s, int vibFp, long now) {
-        s.vibAlertTimes.put(vibCooldownKey(s, vibFp), Long.valueOf(now));
     }
 
     /**
@@ -3430,11 +3464,11 @@ final class BaiduTransitBridge {
                 + "|" + spec.indicatorRightText + "|" + s.remainStations + "|" + s.rtRemainStations
                 + "|" + s.rtRemainSec + "|" + s.rtArriveClock + "|" + s.rtArrivalStatus
                 + "|" + s.rtRealtimeText + "|" + s.rtEtwText + "|" + s.stepIndex;
-        final long nowMs = System.currentTimeMillis();
         final boolean walkActive = isWalkNavActive();
+        final String vibPhase = transitVibPhase(spec.sceneName);
         final boolean isAlert = isTransitAlertFp(vibFp);
-        final boolean alertCoolingDown = isAlert && isVibCoolingDown(s, vibFp, nowMs);
-        final boolean alertTriggered = isAlert && vibFp != s.lastVibFp && !alertCoolingDown;
+        final boolean alertLatched = isAlert && isVibLatched(s, vibPhase, vibFp);
+        final boolean alertTriggered = isAlert && vibFp != s.lastVibFp && !alertLatched;
 
         if (walkActive) {
             if (sNavSession.lastWalkRoot != null) {
@@ -3444,7 +3478,7 @@ final class BaiduTransitBridge {
                 }
                 if (alertTriggered) {
                     s.lastVibFp = vibFp;
-                    markVibFired(s, vibFp, nowMs);
+                    markVibLatched(s, vibPhase, vibFp);
                 }
                 if (!renderSig.equals(s.lastRenderSig) || alertTriggered) {
                     s.lastRenderSig = renderSig;
@@ -3461,7 +3495,7 @@ final class BaiduTransitBridge {
                     sLastBusAlertMs = alertNow;
                     sBusLastPushMs = alertNow;
                     s.lastVibFp = vibFp;
-                    markVibFired(s, vibFp, alertNow);
+                    markVibLatched(s, vibPhase, vibFp);
                     s.lastRenderSig = renderSig;
                     cancelDeliveryRetry();
                     scheduleReassertWalk(cl);
@@ -3506,7 +3540,7 @@ final class BaiduTransitBridge {
             return;
         }
         final boolean first = !sBusCardInjected;
-        final boolean vibChanged = !first && vibFp != s.lastVibFp && vibFp != 8100 && !alertCoolingDown;
+        final boolean vibChanged = !first && vibFp != s.lastVibFp && vibFp != 8100 && !alertLatched;
         final int notifyLevel = (!sameBus && (first || vibChanged)) ? 1 : 0;
 
         if (sTransport.postBaiduGuide(sContext, BUS_CARD_ID,
@@ -3515,7 +3549,7 @@ final class BaiduTransitBridge {
             sBusCardInjected = true;
             s.lastVibFp = vibFp;
             if (notifyLevel == 1 && isAlert) {
-                markVibFired(s, vibFp, sentNow);
+                markVibLatched(s, vibPhase, vibFp);
             }
             s.lastRenderSig = renderSig;
             sBusLastPushMs = sentNow;
