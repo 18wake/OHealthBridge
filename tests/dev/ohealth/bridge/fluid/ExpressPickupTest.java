@@ -154,7 +154,7 @@ public final class ExpressPickupTest {
         JSONObject sfUi = new JSONObject(sf.json).getJSONObject("ui_data");
         check("顺丰".equals(sfUi.getString("leftText")));
         check("882193".equals(sfUi.getString("title")));
-        check(sfUi.getString("subtitle").contains("顺丰"));
+        check("丰巢快递柜".equals(sfUi.getString("subtitle")));
         check(sfUi.getString("detail").contains("扫码开柜"));
         check(sfUi.getBoolean("isCabinet"));
 
@@ -208,12 +208,39 @@ public final class ExpressPickupTest {
         check("92-3-2710".equals(sto.pickupCode));
         check("菜鸟驿站·西区示范公寓3栋".equals(sto.station));
         check("#FD6802".equals(sto.accentColor));
-        check("取件码 92-3-2710".equals(sto.capsuleText));
-        JSONObject stoUi = new JSONObject(sto.json).getJSONObject("ui_data");
+        check("92-3-2710".equals(sto.capsuleText));
+        JSONObject stoRoot = new JSONObject(sto.json);
+        check(stoRoot.getJSONObject("options").getInt("importance") == 4);
+        JSONObject stoUi = stoRoot.getJSONObject("ui_data");
         check("申通 · 取件码".equals(stoUi.getString("pickupLabel")));
         check("申通".equals(stoUi.getString("leftText")));
         check("菜鸟驿站·西区示范公寓3栋".equals(stoUi.getString("subtitle")));
         check("#FD6802".equals(stoUi.getString("accentColor")));
+
+        // Super XiaoAi memory courier icon (ic_logo_sf-express) + 4-digit 20xx pickup code
+        JSONObject sf20xxPayload = new JSONObject()
+                .put("business", "memory")
+                .put("param_island", new JSONObject()
+                        .put("islandProperty", 1)
+                        .put("highlightColor", "#FF4966")
+                        .put("bigIslandArea", new JSONObject()
+                                .put("imageTextInfoLeft", new JSONObject()
+                                        .put("type", 1)
+                                        .put("picInfo", new JSONObject().put("type", 1).put("pic", "ic_logo_sf-express"))
+                                        .put("textInfo", new JSONObject().put("title", "取件码")))
+                                .put("textInfo", new JSONObject()
+                                        .put("title", "2048")
+                                        .put("showHighlightColor", true)))
+                        .put("smallIslandArea", new JSONObject()
+                                .put("picInfo", new JSONObject().put("type", 1).put("pic", "ic_logo_sf-express"))));
+        FocusData sf20xxFocus = HyperOsFocusParser.parsePayload(
+                sf20xxPayload.toString(), "com.miui.voiceassist", null, null, null);
+        check(sf20xxFocus != null && sf20xxFocus.isMemoryDeliveryIsland());
+        Result sf20xx = ExpressPickupData.build(sf20xxFocus, "2048",
+                "取件码 菜鸟驿站", "com.miui.voiceassist", "k-sf-2048", 1500L);
+        check(sf20xx != null && "2048".equals(sf20xx.pickupCode));
+        check("2048".equals(sf20xx.capsuleText));
+        check(new JSONObject(sf20xx.json).getJSONObject("options").getInt("importance") == 4);
 
         // Second HyperIsland courier: YTO (#B16AFF, 25-3-1085)
         JSONObject ytoPayload = new JSONObject()
@@ -237,6 +264,25 @@ public final class ExpressPickupTest {
         JSONObject ytoUi = new JSONObject(yto.json).getJSONObject("ui_data");
         check("圆通 · 取件码".equals(ytoUi.getString("pickupLabel")));
         check("圆通".equals(ytoUi.getString("leftText")));
+        check("菜鸟驿站".equals(ytoUi.getString("subtitle")));
+
+        // 地点包含空格时应完整保留，且不加快递品牌前缀
+        Result spaceStation = ExpressPickupData.build(ytoFocus, "201-6-7121",
+                "取件码 菜鸟驿站 djdj地方", "com.miui.voiceassist", "k-yto-space", 2500L);
+        check(spaceStation != null && "菜鸟驿站 djdj地方".equals(spaceStation.station));
+        JSONObject spaceUi = new JSONObject(spaceStation.json).getJSONObject("ui_data");
+        check("菜鸟驿站 djdj地方".equals(spaceUi.getString("subtitle")));
+        FakeSeedling fakeSpace = new FakeSeedling();
+        check(attachTreeViaReflection(fakeSpace, new JSONObject(spaceStation.json),
+                spaceUi, minimalPng((byte) 0x11)));
+        check("菜鸟驿站 djdj地方".equals(child(fakeSpace.root, "C25").props.get("text")));
+
+        Result spaceSentence = ExpressPickupData.build(ytoFocus, "201-6-7121",
+                "已放至菜鸟驿站 djdj地方，取件码：201-6-7121",
+                "com.miui.voiceassist", "k-yto-space2", 2600L);
+        check(spaceSentence != null && "菜鸟驿站 djdj地方".equals(spaceSentence.station));
+        check("菜鸟驿站 djdj地方".equals(
+                new JSONObject(spaceSentence.json).getJSONObject("ui_data").getString("subtitle")));
     }
 
     private static byte[] minimalWebp(byte fill) {
@@ -267,7 +313,7 @@ public final class ExpressPickupTest {
         check(Base64.getEncoder().encodeToString(productWebp).equals(ui.getString("productWebpB64")));
         check(Base64.getEncoder().encodeToString(productPng).equals(ui.getString("productPngB64")));
         check("菜鸟驿站".equals(ui.getString("cardHeader")));
-        check("取件点:西区示范公寓3栋".equals(ui.getString("cardDetail")));
+        check("西区示范公寓3栋".equals(ui.getString("cardDetail")));
 
         // 无效 WebP 不应写入 ui_data
         Result badWebp = ExpressPickupData.build(stoFocus, "菜鸟驿站·西区示范公寓3栋",
@@ -294,49 +340,46 @@ public final class ExpressPickupTest {
         for (EngineTreeNodeData c : fake.root.children) {
             if ("center".equals(c.type)) center = c;
         }
-        check(center != null && "access-code".equals(center.props.get("category")));
+        check(center != null && "multi-texts".equals(center.props.get("category")));
         check(child(fake.root, "B") == null);
         EngineTreeNodeData b1 = child(fake.root, "B1");
         EngineTreeNodeData b0 = child(fake.root, "B0");
         EngineTreeNodeData c1 = child(fake.root, "C1");
         EngineTreeNodeData c2 = child(fake.root, "C2");
+        EngineTreeNodeData c25 = child(fake.root, "C25");
         check(b1 != null && "92-3-2710".equals(b1.props.get("text"))
                 && "#FD6802".equals(b1.props.get("color")));
-        check(b0 != null && "取件码 92-3-2710".equals(b0.props.get("text"))
+        check(b0 != null && "92-3-2710".equals(b0.props.get("text"))
                 && "#FD6802".equals(b0.props.get("color")));
-        check(c1 != null && "菜鸟驿站".equals(c1.props.get("text"))
-                && "#FFE7E7E7".equals(c1.props.get("color")));
-        check(c2 != null && "取件点:西区示范公寓3栋".equals(c2.props.get("text"))
-                && "#FF8F8F8F".equals(c2.props.get("color")));
-        check("取件点:西区示范公寓3栋".equals(
+        check(c1 == null);
+        check(c2 != null && "申通 · 取件码".equals(c2.props.get("text"))
+                && "#FFE7E7E7".equals(c2.props.get("color")));
+        check(c25 != null && "菜鸟驿站·西区示范公寓3栋".equals(c25.props.get("text"))
+                && "#FF8F8F8F".equals(c25.props.get("color")));
+        check("菜鸟驿站·西区示范公寓3栋".equals(
                 dev.ohealth.bridge.miums.ExpressPickupStandardTree.lookupC2("92-3-2710")));
         EngineTreeNodeData nodeA0 = child(fake.root, "A0");
         EngineTreeNodeData nodeD1 = child(fake.root, "D1");
         EngineTreeNodeData nodeD19 = child(fake.root, "D19");
         check(child(fake.root, "A") == null && child(fake.root, "A1") == null);
-        check(nodeA0 != null && nodeD1 != null && nodeD19 != null);
+        check(nodeA0 != null && nodeD1 != null && nodeD19 == null);
         String iconKey = String.valueOf(nodeA0.props.get("src"));
-        String d19WebpKey = String.valueOf(nodeD19.props.get("src"));
-        String d19StaticKey = String.valueOf(nodeD19.props.get("aod-static-image"));
         check(iconKey.equals(nodeD1.props.get("src")));
-        check(d19WebpKey.endsWith(".webp") && d19StaticKey.endsWith(".png"));
         check(fake.rawData != null
-                && fake.rawData.containsKey(iconKey)
-                && fake.rawData.containsKey(d19WebpKey)
-                && fake.rawData.containsKey(d19StaticKey));
+                && fake.rawData.size() == 1
+                && fake.rawData.containsKey(iconKey));
 
-        // 仅静态 PNG 的 D19 回退
+        // 仅静态 PNG 时也不应挂载 D19，保留 A0/D1 图标
         Result staticOnly = ExpressPickupData.build(stoFocus, "菜鸟驿站·西区示范公寓3栋",
                 "取件码：92-3-2710",
                 "com.miui.voiceassist", "k-static", 1000L, islandIcon, null, productPng);
         FakeSeedling fakeStatic = new FakeSeedling();
         check(attachTreeViaReflection(fakeStatic, new JSONObject(staticOnly.json),
                 new JSONObject(staticOnly.json).getJSONObject("ui_data"), fallbackLogo));
-        EngineTreeNodeData staticD19 = child(fakeStatic.root, "D19");
-        check(staticD19 != null && String.valueOf(staticD19.props.get("src")).endsWith(".png")
-                && !staticD19.props.containsKey("aod-static-image"));
+        check(child(fakeStatic.root, "D19") == null);
+        check(child(fakeStatic.root, "A0") != null && child(fakeStatic.root, "D1") != null);
 
-        // 无超级岛图标时回退到 fallback logo，无主题色时回退到 #FFD166，无圆点时 C1 为站点、C2 为 pickupLabel
+        // 无超级岛图标时回退到 fallback logo，无主题色时回退到 #FFD166，C2 为 pickupLabel、C25 为完整站点
         Result noIcon = ExpressPickupData.build(null, "菜鸟驿站",
                 "取件码：11-2-3344，已放至南门菜鸟驿站",
                 "com.cainiao.wireless", "k-no-icon", 1000L, null);
@@ -348,8 +391,9 @@ public final class ExpressPickupTest {
         EngineTreeNodeData fbA0 = child(fakeFallback.root, "A0");
         check(fbA0 != null && !iconKey.equals(fbA0.props.get("src")));
         check("#FFD166".equals(child(fakeFallback.root, "B1").props.get("color")));
-        check("南门菜鸟驿站".equals(child(fakeFallback.root, "C1").props.get("text")));
+        check(child(fakeFallback.root, "C1") == null);
         check(noIconUi.getString("pickupLabel").equals(child(fakeFallback.root, "C2").props.get("text")));
+        check("南门菜鸟驿站".equals(child(fakeFallback.root, "C25").props.get("text")));
     }
 
     private static boolean attachTreeViaReflection(FakeSeedling fake, JSONObject rootJson,

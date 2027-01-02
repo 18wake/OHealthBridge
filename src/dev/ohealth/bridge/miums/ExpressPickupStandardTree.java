@@ -14,10 +14,12 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * 快递取件码独立 Standard 手表节点树。
  *
- * <p>采用手表原生 48sp 彩色大码模板 {@code center:access-code} + {@code F1} 深灰黑背景
- * （#FF2B2B2E → #FF141416），并优先挂载超级岛提取的图标（{@code ui_data.islandIconB64}）
- * 至 {@code A0}/{@code D1}（不发 {@code A}/{@code A1}，避免胶囊双图），
- * 同时将 3D 包裹图挂载至 {@code D19}（WebP + PNG 静态兜底）。</p>
+ * <p>采用手表原生 {@code center:multi-texts}（{@code template2 / res/U0.xml}）方案 A：
+ * {@code F1} 深灰黑背景（#FF2B2B2E → #FF141416），{@code A0}/{@code D1} 图标（84×84，
+ * 不发 {@code A}/{@code A1}，避免胶囊双图），右上 {@code B1} 彩色大码（36px/276px）与
+ * {@code C2} 品牌/取件码标签（24px/276px，手表端 {@code multi-texts} 读取 {@code C2} 作为
+ * 右上第二行），底部全宽 {@code C25} 完整驿站名（24px/372px），
+ * 不发 {@code C1}/{@code C3}/{@code B4}/{@code D19}。</p>
  */
 public final class ExpressPickupStandardTree {
     private static final String SDK_NODE = "com.oplus.seedling.sdk.seedling.EngineTreeNodeData";
@@ -30,8 +32,6 @@ public final class ExpressPickupStandardTree {
     static final String BG_COLOR_HEX = "#FF2B2B2E";
     static final String FALLBACK_LOGO_ASSET = "assets/images/express_pickup_logo.png";
     private static final int MAX_ICON_B64_LEN = 90000;
-    private static final int MAX_PRODUCT_WEBP_B64_LEN = 200000;
-    private static final int MAX_PRODUCT_PNG_B64_LEN = 70000;
     private static final Map<String, String> CODE_TO_C2 = new ConcurrentHashMap<>();
 
     public static void rememberC2(String code, String c2Text) {
@@ -79,22 +79,13 @@ public final class ExpressPickupStandardTree {
             String station = ui.optString("subtitle", "").trim();
             String label = ui.optString("pickupLabel", "").trim();
             if (label.isEmpty()) label = "取件码";
-            String header = ui.optString("cardHeader", "").trim();
-            String subline = ui.optString("cardDetail", "").trim();
-            if (header.isEmpty() || subline.isEmpty()) {
-                String[] parts = splitStationDot(station);
-                if (header.isEmpty()) {
-                    header = !parts[0].isEmpty() ? parts[0] : station;
-                }
-                if (subline.isEmpty()) {
-                    String detailPart = stripPickupPointPrefix(parts[1]);
-                    subline = !detailPart.isEmpty() ? detailPart : label;
-                }
+            String bottomLine = !station.isEmpty()
+                    ? station
+                    : stripPickupPointPrefix(ui.optString("cardDetail", "").trim());
+            if (bottomLine.isEmpty() || bottomLine.equals(label)) {
+                bottomLine = "待取件";
             }
-            if (subline.equals(header)) {
-                subline = "待取件";
-            }
-            rememberC2(code, subline);
+            rememberC2(code, bottomLine);
             String capsuleRight = ui.optString("capsuleText", "").trim();
             if (capsuleRight.isEmpty()) {
                 capsuleRight = ui.optString("rightText", "").trim();
@@ -103,20 +94,22 @@ public final class ExpressPickupStandardTree {
 
             children.add(node(ctor, "expanded", "F1",
                     "bgColor", BG_COLOR_HEX, "bg-color", BG_COLOR_HEX));
-            children.add(node(ctor, "center", "", "category", "access-code"));
+            children.add(node(ctor, "center", "", "category", "multi-texts"));
             children.add(node(ctor, "text", "B0", "text", capsuleRight, "color", accentHex));
             children.add(node(ctor, "text", "B1", "text", code, "color", accentHex));
-            children.add(node(ctor, "text", "C1", "text", header, "color", "#FFE7E7E7"));
-            children.add(node(ctor, "text", "C2", "text", subline, "color", "#FF8F8F8F"));
+            children.add(node(ctor, "text", "C2", "text", label, "color", "#FFE7E7E7"));
+            children.add(node(ctor, "text", "C25", "text", bottomLine, "color", "#FF8F8F8F"));
 
             byte[] iconBytes = decodeIcon(ui.optString("islandIconB64", ""));
             if (!isPng(iconBytes)) {
                 iconBytes = isPng(fallbackLogoPng) ? fallbackLogoPng : null;
             }
-            byte[] productWebp = decodeWebp(ui.optString("productWebpB64", ""));
-            byte[] productPng = decodePng(ui.optString("productPngB64", ""), MAX_PRODUCT_PNG_B64_LEN);
-            if (iconBytes != null || productWebp != null || productPng != null) {
-                attachImages(seedling, loader, ctor, children, iconBytes, productWebp, productPng);
+            byte[] cardIconBytes = decodeIcon(ui.optString("cardIconB64", ""));
+            if (!isPng(cardIconBytes)) {
+                cardIconBytes = iconBytes;
+            }
+            if (iconBytes != null || cardIconBytes != null) {
+                attachImages(seedling, loader, ctor, children, iconBytes, cardIconBytes);
             }
 
             Object root = ctor.newInstance(
@@ -137,28 +130,6 @@ public final class ExpressPickupStandardTree {
         return trimmed;
     }
 
-    private static String[] splitStationDot(String text) {
-        if (text == null) return new String[]{"", ""};
-        String trimmed = text.trim();
-        if (trimmed.isEmpty()) return new String[]{"", ""};
-        int idx = -1;
-        for (int i = 0; i < trimmed.length(); i++) {
-            char ch = trimmed.charAt(i);
-            if (ch == '·' || ch == '•' || ch == '・') {
-                idx = i;
-                break;
-            }
-        }
-        if (idx > 0 && idx < trimmed.length() - 1) {
-            String left = trimmed.substring(0, idx).trim();
-            String right = trimmed.substring(idx + 1).trim();
-            if (!left.isEmpty() && !right.isEmpty()) {
-                return new String[]{left, right};
-            }
-        }
-        return new String[]{trimmed, ""};
-    }
-
     private static byte[] decodeIcon(String b64) {
         return decodePng(b64, MAX_ICON_B64_LEN);
     }
@@ -173,20 +144,9 @@ public final class ExpressPickupStandardTree {
         }
     }
 
-    private static byte[] decodeWebp(String b64) {
-        if (b64 == null || b64.isEmpty() || b64.length() > MAX_PRODUCT_WEBP_B64_LEN) return null;
-        try {
-            byte[] decoded = Base64.getDecoder().decode(b64);
-            return isWebp(decoded) ? decoded : null;
-        } catch (IllegalArgumentException ignored) {
-            return null;
-        }
-    }
-
     private static void attachImages(Object seedling, ClassLoader loader,
                                      Constructor<?> ctor, List<Object> children,
-                                     byte[] iconPng, byte[] productWebp,
-                                     byte[] productStaticPng) {
+                                     byte[] iconPng, byte[] cardIconPng) {
         try {
             Class<?> rawType = Class.forName(SDK_RAW, true, loader);
             Constructor<?> rawCtor = rawType.getConstructor(
@@ -197,27 +157,19 @@ public final class ExpressPickupStandardTree {
                         + Integer.toHexString(Arrays.hashCode(iconPng)) + ".png";
                 resources.put(iconKey, rawCtor.newInstance(iconKey, "image", iconPng));
                 children.add(node(ctor, "image", "A0", "src", iconKey));
-                children.add(node(ctor, "image", "D1", "src", iconKey));
-            }
-            if (productWebp != null && productStaticPng != null) {
-                String webpKey = "assets/images/express_d19_"
-                        + Integer.toHexString(Arrays.hashCode(productWebp)) + ".webp";
-                String staticKey = "assets/images/express_d19_static_"
-                        + Integer.toHexString(Arrays.hashCode(productStaticPng)) + ".png";
-                resources.put(webpKey, rawCtor.newInstance(webpKey, "image", productWebp));
-                resources.put(staticKey, rawCtor.newInstance(staticKey, "image", productStaticPng));
-                children.add(node(ctor, "image", "D19",
-                        "src", webpKey, "aod-static-image", staticKey));
-            } else if (productStaticPng != null) {
-                String staticKey = "assets/images/express_d19_static_"
-                        + Integer.toHexString(Arrays.hashCode(productStaticPng)) + ".png";
-                resources.put(staticKey, rawCtor.newInstance(staticKey, "image", productStaticPng));
-                children.add(node(ctor, "image", "D19", "src", staticKey));
-            } else if (productWebp != null) {
-                String webpKey = "assets/images/express_d19_"
-                        + Integer.toHexString(Arrays.hashCode(productWebp)) + ".webp";
-                resources.put(webpKey, rawCtor.newInstance(webpKey, "image", productWebp));
-                children.add(node(ctor, "image", "D19", "src", webpKey));
+                if (cardIconPng != null && !Arrays.equals(cardIconPng, iconPng)) {
+                    String cardKey = "assets/images/express_d1_"
+                            + Integer.toHexString(Arrays.hashCode(cardIconPng)) + ".png";
+                    resources.put(cardKey, rawCtor.newInstance(cardKey, "image", cardIconPng));
+                    children.add(node(ctor, "image", "D1", "src", cardKey));
+                } else {
+                    children.add(node(ctor, "image", "D1", "src", iconKey));
+                }
+            } else if (cardIconPng != null) {
+                String cardKey = "assets/images/express_d1_"
+                        + Integer.toHexString(Arrays.hashCode(cardIconPng)) + ".png";
+                resources.put(cardKey, rawCtor.newInstance(cardKey, "image", cardIconPng));
+                children.add(node(ctor, "image", "D1", "src", cardKey));
             }
             if (!resources.isEmpty()) {
                 seedling.getClass().getMethod("setRawDataMap", Map.class)
@@ -226,14 +178,6 @@ public final class ExpressPickupStandardTree {
         } catch (Throwable ignored) {
             // Keep the Standard text card available when EngineRawData is unavailable.
         }
-    }
-
-    private static boolean isWebp(byte[] data) {
-        return data != null && data.length > 16
-                && data[0] == 'R' && data[1] == 'I'
-                && data[2] == 'F' && data[3] == 'F'
-                && data[8] == 'W' && data[9] == 'E'
-                && data[10] == 'B' && data[11] == 'P';
     }
 
     private static String sanitizeHexColor(String raw, String fallback) {

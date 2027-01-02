@@ -67,12 +67,20 @@ final class ExpressPickupData {
     private static final Pattern DISCLAIMER_RE = Pattern.compile(
             "(?:如|若|如果|如您|若您)(?:已|已经)?(?:取件|取出|自提|签收)");
 
+    private static final String STATION_SUFFIX_PATTERN =
+            "(?:[·•・]|[ \\t]+(?!取件码|开柜码|取货码|自提码|提货码|请留意|请凭|请到|待取件|已取件|已取出|已自提|已签收|领取|凭码))[^，。；,;、\\n]{1,24}";
+
     private static final Pattern STATION_RE = Pattern.compile(
             "(?:已(?:放至|放入|存放(?:在|于)?|投递(?:至|到)?|到达|到)|请前往|前往|在|位于)"
-                    + "\\s*([^，。；,;、\\n]{2,30}?(?:驿站|快递柜|自提柜|取件柜|丰巢|代收点|生活馆|兔喜|熊猫快收|驿收发|近邻宝|速递易|蜜蜂箱|快递服务中心|快递中心店|快递中心|快递服务站|快递服务点|快递超市|快递站|快递点|收发中心|取件中心|服务站|服务点|收发室|自提点|门卫室|传达室|物业|前台|包裹站|快递屋|小邮局|便民点)(?:[（(][^）)]{1,16}[）)])?)");
+                    + "\\s*([^，。；,;、\\n]{2,30}?(?:驿站|快递柜|自提柜|取件柜|丰巢|代收点|生活馆|兔喜|熊猫快收|驿收发|近邻宝|速递易|蜜蜂箱|快递服务中心|快递中心店|快递中心|快递服务站|快递服务点|快递超市|快递站|快递点|收发中心|取件中心|服务站|服务点|收发室|自提点|门卫室|传达室|物业|前台|包裹站|快递屋|小邮局|便民点)(?:[（(][^）)]{1,16}[）)])?(?:"
+                    + STATION_SUFFIX_PATTERN + ")?)");
 
     private static final Pattern STATION_DIRECT_RE = Pattern.compile(
             "([^，。；,;、\\s\\n]{0,20}(?:菜鸟驿站|妈妈驿站|丰巢快递柜|丰巢|兔喜生活|兔喜|熊猫快收|驿收发|近邻宝|速递易|蜜蜂箱|快递服务中心|快递中心店|快递中心|快递服务站|快递服务点|快递超市|快递柜|自提柜|取件柜|快递站|快递点|收发中心|取件中心|服务站|服务点|收发室|门卫室|传达室|物业|前台|包裹站|快递屋|小邮局|便民点|驿站|代收点|自提点)(?:[（(][^）)]{1,16}[）)])?(?:[·•・][^，。；,;、\\s\\n]{1,24})?)");
+
+    private static final Pattern STATION_FIELD_RE = Pattern.compile(
+            "([^，。；,;、\\s\\n]{0,20}(?:菜鸟驿站|妈妈驿站|丰巢快递柜|丰巢|兔喜生活|兔喜|熊猫快收|驿收发|近邻宝|速递易|蜜蜂箱|快递服务中心|快递中心店|快递中心|快递服务站|快递服务点|快递超市|快递柜|自提柜|取件柜|快递站|快递点|收发中心|取件中心|服务站|服务点|收发室|门卫室|传达室|物业|前台|包裹站|快递屋|小邮局|便民点|驿站|代收点|自提点)(?:[（(][^）)]{1,16}[）)])?(?:"
+                    + STATION_SUFFIX_PATTERN + ")?)");
 
     private static final Pattern PICKUP_CODE_LABELED_RE = Pattern.compile(
             "(?:取件码|开柜码|取货码|自提码|提货码|凭码)[：:\\s#为是]*([A-Za-z0-9]+(?:-[A-Za-z0-9]+){0,4})(?![A-Za-z0-9_-]|[:：][0-9])");
@@ -227,7 +235,17 @@ final class ExpressPickupData {
             return null;
         }
         return buildFrame(focus, null, title, text, pkg, notificationKey, now,
-                islandIconPng, productWebp, productStaticPng);
+                islandIconPng, productWebp, productStaticPng, null);
+    }
+
+    static Result buildWithCardIcon(FocusData focus, String title, String text, String pkg,
+                                    String notificationKey, long now,
+                                    byte[] islandIconPng, byte[] cardIconPng) {
+        if (!isExpressPickup(pkg, focus, title, text)) {
+            return null;
+        }
+        return buildFrame(focus, null, title, text, pkg, notificationKey, now,
+                islandIconPng, null, null, cardIconPng);
     }
 
     static Result buildPrivate(FocusData source, FocusData visible,
@@ -248,32 +266,49 @@ final class ExpressPickupData {
                                String title, String text, String pkg,
                                String notificationKey, long now, byte[] islandIconPng,
                                byte[] productWebp, byte[] productStaticPng) {
+        return buildPrivateInternal(source, visible, title, text, pkg, notificationKey, now,
+                islandIconPng, productWebp, productStaticPng, null);
+    }
+
+    static Result buildPrivateWithCardIcon(FocusData source, FocusData visible,
+                                           String title, String text, String pkg,
+                                           String notificationKey, long now,
+                                           byte[] islandIconPng, byte[] cardIconPng) {
+        return buildPrivateInternal(source, visible, title, text, pkg, notificationKey, now,
+                islandIconPng, null, null, cardIconPng);
+    }
+
+    private static Result buildPrivateInternal(FocusData source, FocusData visible,
+                                               String title, String text, String pkg,
+                                               String notificationKey, long now,
+                                               byte[] islandIconPng, byte[] productWebp,
+                                               byte[] productStaticPng, byte[] cardIconPng) {
         boolean srcMatch = source != null && isExpressPickup(pkg, source, title, text);
         boolean visMatch = visible != null && isExpressPickup(pkg, visible, title, text);
         if (!srcMatch && !visMatch) {
             if (isExpressPickup(pkg, null, title, text)) {
                 return buildFrame(null, null, title, text, pkg, notificationKey, now,
-                        islandIconPng, productWebp, productStaticPng);
+                        islandIconPng, productWebp, productStaticPng, cardIconPng);
             }
             return null;
         }
         if (source == null) {
             return buildFrame(visible, null, title, text, pkg, notificationKey, now,
-                    islandIconPng, productWebp, productStaticPng);
+                    islandIconPng, productWebp, productStaticPng, cardIconPng);
         }
         if (!srcMatch) {
             return buildFrame(visible, null, title, text, pkg, notificationKey, now,
-                    islandIconPng, productWebp, productStaticPng);
+                    islandIconPng, productWebp, productStaticPng, cardIconPng);
         }
         return buildFrame(source, visMatch ? visible : null, title, text, pkg, notificationKey,
-                now, islandIconPng, productWebp, productStaticPng);
+                now, islandIconPng, productWebp, productStaticPng, cardIconPng);
     }
 
     private static Result buildFrame(FocusData source, FocusData fallback,
                                      String rawTitle, String rawText,
                                      String pkg, String key, long now,
                                      byte[] islandIconPng, byte[] productWebp,
-                                     byte[] productStaticPng) {
+                                     byte[] productStaticPng, byte[] cardIconPng) {
         String combinedSource = combineTexts(source, rawTitle, rawText);
         String combinedFallback = fallback == null ? "" : combineTexts(fallback, "", "");
         String combinedAll = combinedFallback.isEmpty()
@@ -288,7 +323,10 @@ final class ExpressPickupData {
         String endedStatus = ended
                 ? endedLabel(source, combinePrimaryStatus(source, rawTitle, rawText)) : "";
 
-        String station = extractStation(combinedSource);
+        String station = extractStationFromFields(source, fallback, rawTitle, rawText, pickupCode);
+        if (station.isEmpty()) {
+            station = extractStation(combinedSource);
+        }
         if (station.isEmpty() && fallback != null) {
             station = extractStation(combinedFallback);
         }
@@ -311,9 +349,7 @@ final class ExpressPickupData {
                 ? (carrierName + " · " + (isCabinet ? "开柜码" : "取件码"))
                 : (isCabinet ? "扫码开柜" : "取件码"));
         String capsuleText = ended ? ""
-                : (!pickupCode.isEmpty()
-                ? ((isCabinet ? "开柜码 " : "取件码 ") + pickupCode)
-                : "待取件");
+                : (!pickupCode.isEmpty() ? pickupCode : "待取件");
         String accentColor = resolveAccentColorHex(
                 source, fallback, carrier, isCabinet, station, combinedAll);
         String[] stationParts = splitStationDot(subtitle);
@@ -325,6 +361,10 @@ final class ExpressPickupData {
         String iconB64 = "";
         if (isPng(islandIconPng) && islandIconPng.length <= MAX_ICON_PNG_BYTES) {
             iconB64 = Base64.getEncoder().encodeToString(islandIconPng);
+        }
+        String cardIconB64 = "";
+        if (isPng(cardIconPng) && cardIconPng.length <= MAX_ICON_PNG_BYTES) {
+            cardIconB64 = Base64.getEncoder().encodeToString(cardIconPng);
         }
         String productWebpB64 = "";
         if (isWebp(productWebp) && productWebp.length <= MAX_PRODUCT_WEBP_BYTES) {
@@ -359,6 +399,9 @@ final class ExpressPickupData {
             if (!iconB64.isEmpty()) {
                 ui.put("islandIconB64", iconB64);
             }
+            if (!cardIconB64.isEmpty()) {
+                ui.put("cardIconB64", cardIconB64);
+            }
             if (!productWebpB64.isEmpty()) {
                 ui.put("productWebpB64", productWebpB64);
             }
@@ -374,6 +417,7 @@ final class ExpressPickupData {
             JSONObject options = new JSONObject();
             options.put("pageId", PAGE_INDEX);
             options.put("dataSourcePkgName", DATA_SOURCE_PKG);
+            options.put("importance", 4);
 
             JSONObject root = new JSONObject();
             root.put("options", options);
@@ -454,18 +498,8 @@ final class ExpressPickupData {
     }
 
     private static String buildSubtitle(String carrier, String station, boolean isCabinet) {
-        if (!station.isEmpty() && (station.contains("·") || station.length() > 12)) {
-            return station;
-        }
-        String carrierName = carrierShortName(carrier);
-        if (!carrierName.isEmpty() && !station.isEmpty()) {
-            return station.contains(carrierName) ? station : (carrierName + " · " + station);
-        }
         if (!station.isEmpty()) {
             return station;
-        }
-        if (!carrierName.isEmpty()) {
-            return carrierName + (isCabinet ? " · 快递柜" : " · 取件点");
         }
         return isCabinet ? "快递柜" : "取件点";
     }
@@ -487,7 +521,7 @@ final class ExpressPickupData {
             };
             for (String candidate : direct) {
                 String c = clean(candidate);
-                if (PickupCardHelper.looksLikeCode(c) && !isDateOrTimeLike(c)) {
+                if (PickupCardHelper.looksLikeCode(c) && !isTimeOrShortNumber(c)) {
                     return c;
                 }
             }
@@ -495,7 +529,7 @@ final class ExpressPickupData {
                 String right = clean(focus.islandRightText);
                 if (right.length() >= 2 && right.length() <= 24
                         && right.matches(".*[0-9].*")
-                        && !isDateOrTimeLike(right)
+                        && !isTimeOrShortNumber(right)
                         && !"取件码".equals(right) && !"待取件".equals(right)
                         && !"已取件".equals(right) && !"已记住".equals(right)
                         && !"记忆中".equals(right)) {
@@ -507,20 +541,19 @@ final class ExpressPickupData {
         Matcher m = PICKUP_CODE_LABELED_RE.matcher(combined);
         while (m.find()) {
             String candidate = m.group(1);
-            if (PickupCardHelper.looksLikeCode(candidate) && !isDateOrTimeLike(candidate)) {
+            if (PickupCardHelper.looksLikeCode(candidate) && !isTimeOrShortNumber(candidate)) {
                 return candidate;
             }
         }
         String helperLabeled = PickupCardHelper.labeledCode(combined);
-        if (!helperLabeled.isEmpty() && !isDateOrTimeLike(helperLabeled)) {
+        if (!helperLabeled.isEmpty() && !isTimeOrShortNumber(helperLabeled)) {
             return helperLabeled;
         }
         return "";
     }
 
-    private static boolean isDateOrTimeLike(String token) {
+    private static boolean isTimeOrShortNumber(String token) {
         if (token == null || token.isEmpty()) return true;
-        if (token.matches("20\\d{2}")) return true;
         if (token.matches("\\d{1,2}")) return true;
         if (token.matches("\\d{1,2}[:：]\\d{2}")) return true;
         return false;
@@ -550,15 +583,55 @@ final class ExpressPickupData {
         return "";
     }
 
+    private static String extractStationFromFields(FocusData source, FocusData fallback,
+                                                   String rawTitle, String rawText,
+                                                   String pickupCode) {
+        String[] fields = {
+                source != null ? source.rvViews.get("memory_scene_focus_subtitle") : null,
+                source != null ? source.subTitle : null,
+                source != null ? source.content : null,
+                rawTitle,
+                rawText,
+                fallback != null ? fallback.subTitle : null,
+                fallback != null ? fallback.content : null
+        };
+        for (String field : fields) {
+            if (field == null || field.trim().isEmpty()) {
+                continue;
+            }
+            Matcher m = STATION_RE.matcher(field);
+            if (m.find()) {
+                String candidate = trimStation(m.group(1), pickupCode);
+                if (candidate.length() >= 2) {
+                    return candidate;
+                }
+            }
+        }
+        String best = "";
+        for (String field : fields) {
+            if (field == null || field.trim().isEmpty()) {
+                continue;
+            }
+            Matcher f = STATION_FIELD_RE.matcher(field);
+            if (f.find()) {
+                String candidate = trimStation(f.group(1), pickupCode);
+                if (candidate.length() >= 2 && candidate.length() > best.length()) {
+                    best = candidate;
+                }
+            }
+        }
+        return best;
+    }
+
     static String extractStation(String combined) {
         if (combined == null || combined.isEmpty()) return "";
         Matcher m = STATION_RE.matcher(combined);
         if (m.find()) {
-            return trimStation(m.group(1));
+            return trimStation(m.group(1), "");
         }
         Matcher d = STATION_DIRECT_RE.matcher(combined);
         if (d.find()) {
-            String candidate = trimStation(d.group(1));
+            String candidate = trimStation(d.group(1), "");
             if (candidate.length() >= 2) {
                 return candidate;
             }
@@ -566,11 +639,16 @@ final class ExpressPickupData {
         return "";
     }
 
-    private static String trimStation(String raw) {
+    private static String trimStation(String raw, String pickupCode) {
         if (raw == null) return "";
         String s = raw.trim();
         s = s.replaceAll("^(?:您的|你的|包裹|快递(?!(?:柜|中心|服务|超市|站|点))|快件|取件码[：:\\s]*[A-Za-z0-9-]*\\s*)", "").trim();
         s = s.replaceAll("^(?:已|被|由|请到|到|至|在|于)", "").trim();
+        s = s.replaceAll("[ \\t]+", " ").trim();
+        s = s.replaceAll("\\s+(?:请留意.*|请凭.*|待取件|取件码.*|开柜码.*|领取.*)$", "").trim();
+        if (pickupCode != null && !pickupCode.isEmpty() && s.endsWith(" " + pickupCode)) {
+            s = s.substring(0, s.length() - pickupCode.length() - 1).trim();
+        }
         return s;
     }
 
