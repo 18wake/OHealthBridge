@@ -135,7 +135,28 @@ final class HyperOsFocusParser {
         }
 
         boolean isMemoryDeliveryIsland() {
-            return "pickup_code".equalsIgnoreCase(islandPicKey);
+            if ("pickup_code".equalsIgnoreCase(islandPicKey)) {
+                return true;
+            }
+            if (!isMemoryBusiness() || islandPicKey == null || islandPicKey.isEmpty()) {
+                return false;
+            }
+            String key = islandPicKey.toLowerCase(java.util.Locale.US);
+            if (!key.startsWith("ic_logo_")) {
+                return false;
+            }
+            String[] couriers = {
+                    "sf-express", "sfexpress", "zto", "yto", "sto",
+                    "yd", "yunda", "jt", "jdl", "jdlogistics",
+                    "ems", "post", "11183", "youzheng", "cainiao",
+                    "deppon", "zhaijisong"
+            };
+            for (String courier : couriers) {
+                if (key.contains(courier)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         boolean isMemoryCalendarIsland() {

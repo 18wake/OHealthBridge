@@ -4,6 +4,8 @@ import android.app.Notification;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.drawable.Icon;
 import android.os.Bundle;
 import android.os.Parcelable;
@@ -13,7 +15,6 @@ import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -42,9 +43,7 @@ public final class ExpressPickupChannel {
     static final int MAX_PENDING_ATTEMPTS = TaobaoSeedlingPolicy.MAX_PENDING_ATTEMPTS;
     static final long RETRY_DELAY_MS = TaobaoSeedlingPolicy.RETRY_DELAY_MS;
     private static final int MAX_RAW_ICON_BYTES = 24000;
-    private static final int MAX_ICON_DIM = 96;
-    private static final int MAX_PRODUCT_WEBP_BYTES = 140000;
-    private static final int MAX_PRODUCT_PNG_BYTES = 48000;
+    private static final int MAX_ICON_DIM = 70;
 
     private static volatile boolean sRegistered;
     private static long eventEpoch;
@@ -52,9 +51,6 @@ public final class ExpressPickupChannel {
     private static final UmsChannel CHANNEL = UmsChannel.of(ExpressPickupData.SERVICE_ID);
     private static final SlotTable SLOTS = new SlotTable(SLOT_COUNT);
     private static final byte[][] SLOT_ICONS = new byte[SLOT_COUNT][];
-    private static final byte[][] SLOT_PRODUCT_RAW = new byte[SLOT_COUNT][];
-    private static final byte[][] SLOT_PRODUCT_WEBP = new byte[SLOT_COUNT][];
-    private static final byte[][] SLOT_PRODUCT_PNG = new byte[SLOT_COUNT][];
     private static final String[] SLOT_CODES = new String[SLOT_COUNT];
     private static final int[] SLOT_QUALITY = new int[SLOT_COUNT];
     @SuppressWarnings("unchecked")
@@ -226,9 +222,6 @@ public final class ExpressPickupChannel {
                 ? focus.productRawPng : null;
 
         Result data;
-        byte[] productWebp = null;
-        byte[] productStaticPng = null;
-        boolean productChanged = false;
         if (notification.visibility == Notification.VISIBILITY_PRIVATE) {
             FocusData publicFocus = notification.publicVersion != null
                     ? parsePublicSafely(notification.publicVersion, context, pkg)
@@ -240,47 +233,23 @@ public final class ExpressPickupChannel {
                     && publicFocus.productRawPng != null && publicFocus.productRawPng.length > 0) {
                 rawProduct = publicFocus.productRawPng;
             }
-            if (rawProduct != null) {
-                if (existingSlot >= 0 && Arrays.equals(rawProduct, SLOT_PRODUCT_RAW[existingSlot])) {
-                    productWebp = SLOT_PRODUCT_WEBP[existingSlot];
-                    productStaticPng = SLOT_PRODUCT_PNG[existingSlot];
-                } else {
-                    productWebp = encodeProductWebp(rawProduct);
-                    productStaticPng = encodeProductStaticPng(rawProduct);
-                    productChanged = true;
-                }
-            } else if (existingSlot >= 0) {
-                productWebp = SLOT_PRODUCT_WEBP[existingSlot];
-                productStaticPng = SLOT_PRODUCT_PNG[existingSlot];
+            if (icon == null && rawProduct != null) {
+                icon = normalizeIconPng(rawProduct);
             }
-            if (icon == null && productStaticPng != null) {
-                icon = normalizeIconPng(productStaticPng);
-            }
-            data = ExpressPickupData.buildPrivate(
+            byte[] cardIcon = padIconForMultiTexts(icon);
+            data = ExpressPickupData.buildPrivateWithCardIcon(
                     focus, publicFocus, body[0], body[1], pkg, key,
-                    System.currentTimeMillis(), icon, productWebp, productStaticPng);
+                    System.currentTimeMillis(), icon, cardIcon);
         } else if (focus != null && focus.cancelled) {
             return releaseOwnedSlotLocked(key, postTime, bumpEpoch);
         } else {
-            if (rawProduct != null) {
-                if (existingSlot >= 0 && Arrays.equals(rawProduct, SLOT_PRODUCT_RAW[existingSlot])) {
-                    productWebp = SLOT_PRODUCT_WEBP[existingSlot];
-                    productStaticPng = SLOT_PRODUCT_PNG[existingSlot];
-                } else {
-                    productWebp = encodeProductWebp(rawProduct);
-                    productStaticPng = encodeProductStaticPng(rawProduct);
-                    productChanged = true;
-                }
-            } else if (existingSlot >= 0) {
-                productWebp = SLOT_PRODUCT_WEBP[existingSlot];
-                productStaticPng = SLOT_PRODUCT_PNG[existingSlot];
+            if (icon == null && rawProduct != null) {
+                icon = normalizeIconPng(rawProduct);
             }
-            if (icon == null && productStaticPng != null) {
-                icon = normalizeIconPng(productStaticPng);
-            }
-            data = ExpressPickupData.build(
+            byte[] cardIcon = padIconForMultiTexts(icon);
+            data = ExpressPickupData.buildWithCardIcon(
                     focus, body[0], body[1], pkg, key, System.currentTimeMillis(),
-                    icon, productWebp, productStaticPng);
+                    icon, cardIcon);
         }
 
         if (data == null) {
@@ -305,11 +274,6 @@ public final class ExpressPickupChannel {
                 if (icon != null && icon.length > 0) {
                     SLOT_ICONS[sameCodeSlot] = icon;
                 }
-                if (rawProduct != null && productChanged) {
-                    SLOT_PRODUCT_RAW[sameCodeSlot] = rawProduct;
-                    SLOT_PRODUCT_WEBP[sameCodeSlot] = productWebp;
-                    SLOT_PRODUCT_PNG[sameCodeSlot] = productStaticPng;
-                }
                 SLOT_CODES[sameCodeSlot] = data.pickupCode;
                 SLOT_QUALITY[sameCodeSlot] = quality;
                 if (bumpEpoch) bumpEventEpochLocked();
@@ -322,11 +286,8 @@ public final class ExpressPickupChannel {
             return false;
         }
         if (existingSlot != slot) {
-            // Reassigning an evicted slot: clear previous owner icon, product and code before storing new one.
+            // Reassigning an evicted slot: clear previous owner icon and code before storing new one.
             SLOT_ICONS[slot] = null;
-            SLOT_PRODUCT_RAW[slot] = null;
-            SLOT_PRODUCT_WEBP[slot] = null;
-            SLOT_PRODUCT_PNG[slot] = null;
             SLOT_CODES[slot] = null;
             SLOT_QUALITY[slot] = 0;
             SLOT_ALIAS_KEYS[slot].clear();
@@ -334,11 +295,6 @@ public final class ExpressPickupChannel {
         SLOT_ALIAS_KEYS[slot].add(key);
         if (icon != null && icon.length > 0) {
             SLOT_ICONS[slot] = icon;
-        }
-        if (rawProduct != null && productChanged) {
-            SLOT_PRODUCT_RAW[slot] = rawProduct;
-            SLOT_PRODUCT_WEBP[slot] = productWebp;
-            SLOT_PRODUCT_PNG[slot] = productStaticPng;
         }
         boolean newLiveCard = !data.ended
                 && (existingSlot != slot || SLOT_CODES[slot] == null
@@ -348,10 +304,8 @@ public final class ExpressPickupChannel {
         if (newLiveCard && !CompatFluidChannel.hasActiveCode(normCode)) {
             SLOT_PENDING_VIBRATE[slot] = true;
         }
-        if (newLiveCard || productChanged) {
-            Xp.log(TAG, "slot=" + slot + " icon=" + byteLen(icon)
-                    + " d19Webp=" + byteLen(productWebp)
-                    + " d19Png=" + byteLen(productStaticPng));
+        if (newLiveCard) {
+            Xp.log(TAG, "slot=" + slot + " icon=" + byteLen(icon) + " d19=off");
         }
         if (bumpEpoch) bumpEventEpochLocked();
         return POLICIES[slot].handleFlash(key, postTime,
@@ -375,9 +329,6 @@ public final class ExpressPickupChannel {
 
     private static void clearSlotStateLocked(int slot) {
         SLOT_ICONS[slot] = null;
-        SLOT_PRODUCT_RAW[slot] = null;
-        SLOT_PRODUCT_WEBP[slot] = null;
-        SLOT_PRODUCT_PNG[slot] = null;
         SLOT_CODES[slot] = null;
         SLOT_QUALITY[slot] = 0;
         SLOT_ALIAS_KEYS[slot].clear();
@@ -615,14 +566,14 @@ public final class ExpressPickupChannel {
 
     private static void applyWatchOutput(Bundle data, boolean fromTransport) {
         if (data == null) return;
-        data.putString("KEY_TYPES", "center:access-code");
+        data.putString("KEY_TYPES", "center:multi-texts");
         data.putBoolean("KEY_NOTIFY_FORCE_SHOW", true);
         data.putInt("F1_COLOR", ExpressPickupStandardTree.BG_COLOR_START);
         data.putInt("F1_COLOR_START", ExpressPickupStandardTree.BG_COLOR_START);
         data.putInt("F1_COLOR_END", ExpressPickupStandardTree.BG_COLOR_END);
         data.remove("B");
         MiumsCompatBridge.pruneAccessCodeBundle(data);
-        restoreC2Text(data);
+        ensureMultiTextsBottomRow(data);
     }
 
     private static void captureTreeC2(Object seedlingUIData) {
@@ -633,68 +584,76 @@ public final class ExpressPickupChannel {
             Object children = root.getClass().getMethod("getChildren").invoke(root);
             if (!(children instanceof Iterable<?>)) return;
             String b1 = null;
-            String c2 = null;
+            String c25 = null;
             for (Object node : (Iterable<?>) children) {
                 if (node == null) continue;
                 Object levelObj = node.getClass().getMethod("getLevel").invoke(node);
                 if (levelObj == null) continue;
                 String level = String.valueOf(levelObj);
-                if (!"B1".equals(level) && !"C2".equals(level)) continue;
+                if (!"B1".equals(level) && !"C25".equals(level)) continue;
                 Object props = node.getClass().getMethod("getProps").invoke(node);
                 if (!(props instanceof Map<?, ?>)) continue;
                 Object textObj = ((Map<?, ?>) props).get("text");
                 if (textObj == null) continue;
                 if ("B1".equals(level)) b1 = String.valueOf(textObj);
-                else if ("C2".equals(level)) c2 = String.valueOf(textObj);
+                else if ("C25".equals(level)) c25 = String.valueOf(textObj);
             }
-            if (b1 != null && c2 != null) {
-                ExpressPickupStandardTree.rememberC2(b1, c2);
+            if (b1 != null && c25 != null) {
+                ExpressPickupStandardTree.rememberC2(b1, c25);
             }
         } catch (Throwable ignored) {
         }
     }
 
     /**
-     * OPPO 健康 {@code g0#j} 对 {@code 536878933} 硬编码把 {@code C2}/{@code C3}
-     * 覆盖成 {@code "取件点:" + C1}；此处按 {@code B1} 取件码还原真实取件点文案。
+     * 确保 {@code center:multi-texts} 底部全宽行 {@code C25} 显示完整驿站名，
+     * 保留 {@code C2}（手表端右上第二行），并移除 {@code C1}/{@code C3}/{@code B4}
+     * （防止 OPPO 健康 {@code g0#j} 把 {@code C2} 覆写为 {@code "取件点:" + C1}、
+     * 右上多出第三行或把 {@code C25} 压缩为 180px）。
      */
-    private static void restoreC2Text(Bundle data) {
+    private static void ensureMultiTextsBottomRow(Bundle data) {
         try {
             ArrayList<Parcelable> texts = data.getParcelableArrayList("KEY_TEXTS");
             if (texts == null || texts.isEmpty()) return;
             String b1Text = null;
-            for (Object item : texts) {
+            Object b1Item = null;
+            int c25Index = -1;
+            for (int i = texts.size() - 1; i >= 0; i--) {
+                Object item = texts.get(i);
                 if (item == null) continue;
                 Object lvl = item.getClass().getMethod("getLevel").invoke(item);
-                if ("B1".equals(lvl)) {
+                if ("C1".equals(lvl) || "C3".equals(lvl) || "B4".equals(lvl)) {
+                    texts.remove(i);
+                    continue;
+                }
+                if ("B1".equals(lvl) && b1Item == null) {
+                    b1Item = item;
                     Object txt = item.getClass().getMethod("getText").invoke(item);
                     b1Text = txt == null ? null : String.valueOf(txt);
-                    break;
                 }
             }
-            String desiredC2 = ExpressPickupStandardTree.lookupC2(b1Text);
-            if (desiredC2 == null || desiredC2.isEmpty()) return;
-            Constructor<?> ctor = null;
             for (int i = 0; i < texts.size(); i++) {
                 Object item = texts.get(i);
                 if (item == null) continue;
                 Object lvl = item.getClass().getMethod("getLevel").invoke(item);
-                if (!"C2".equals(lvl)) continue;
-                Class<?> cls = item.getClass();
-                if (ctor == null) {
-                    ctor = cls.getConstructor(String.class, String.class, int.class,
-                            long.class, boolean.class, int.class, int.class, ArrayList.class);
+                if ("C25".equals(lvl)) {
+                    c25Index = i;
+                    break;
                 }
-                long countDown = (Long) cls.getMethod("getTargetCountDownTime").invoke(item);
-                boolean startText = (Boolean) cls.getMethod("getStartText").invoke(item);
-                int step = (Integer) cls.getMethod("getStep").invoke(item);
-                int bgColor = (Integer) cls.getMethod("getBgColor").invoke(item);
-                ArrayList<?> spans = (ArrayList<?>) cls.getMethod("getSpans").invoke(item);
-                Object fixed = ctor.newInstance(desiredC2, "C2",
-                        ExpressPickupStandardTree.C2_COLOR, countDown, startText,
-                        step, bgColor, spans);
-                if (fixed instanceof Parcelable) {
-                    texts.set(i, (Parcelable) fixed);
+            }
+            String desiredBottom = ExpressPickupStandardTree.lookupC2(b1Text);
+            if (desiredBottom == null || desiredBottom.isEmpty() || b1Item == null) return;
+            Class<?> cls = b1Item.getClass();
+            Constructor<?> ctor = cls.getConstructor(String.class, String.class, int.class,
+                    long.class, boolean.class, int.class, int.class, ArrayList.class);
+            Object fixed = ctor.newInstance(desiredBottom, "C25",
+                    ExpressPickupStandardTree.C2_COLOR, 0L, false,
+                    0, 0, new ArrayList<Object>());
+            if (fixed instanceof Parcelable) {
+                if (c25Index >= 0) {
+                    texts.set(c25Index, (Parcelable) fixed);
+                } else {
+                    texts.add((Parcelable) fixed);
                 }
             }
         } catch (Throwable ignored) {
@@ -757,33 +716,53 @@ public final class ExpressPickupChannel {
         return null;
     }
 
-    private static byte[] encodeProductWebp(byte[] rawProduct) {
-        try {
-            byte[] webp = PickupCardHelper.encodeProductWebpForCard(rawProduct, MAX_PRODUCT_WEBP_BYTES);
-            if (webp == null || webp.length == 0) return null;
-            return PickupCardHelper.webpWithNonce(webp, PickupCardHelper.nextWebpNonce());
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    private static byte[] encodeProductStaticPng(byte[] rawProduct) {
-        try {
-            byte[] png = PickupCardHelper.scaleProductStaticPng(rawProduct, 130, MAX_PRODUCT_PNG_BYTES);
-            if (png == null || png.length == 0) return null;
-            return PickupCardHelper.pngWithNonce(png, PickupCardHelper.nextPngNonce());
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
     private static int byteLen(byte[] data) {
         return data == null ? 0 : data.length;
     }
 
+    /**
+     * 将 D1 卡片图标放入 84×84 透明画布（内部 logo 缩放到 66×66，置于 y=4..70），
+     * 底部预留 14px 透明缓冲，防止手表端 res/U0.xml 在上方行高度 75px 时裁切圆形图标下边缘。
+     */
+    private static byte[] padIconForMultiTexts(byte[] iconPng) {
+        if (iconPng == null || iconPng.length == 0) return null;
+        final int canvasSize = 84;
+        final int logoSize = 66;
+        final int topMargin = 4;
+        Bitmap src = null;
+        Bitmap scaled = null;
+        Bitmap canvasBmp = null;
+        try {
+            src = BitmapFactory.decodeByteArray(iconPng, 0, iconPng.length);
+            if (src == null) return iconPng;
+            int w = src.getWidth();
+            int h = src.getHeight();
+            int maxSide = Math.max(w, h);
+            if (maxSide <= 0) return iconPng;
+            int dw = Math.max(1, w * logoSize / maxSide);
+            int dh = Math.max(1, h * logoSize / maxSide);
+            scaled = (dw == w && dh == h) ? src : Bitmap.createScaledBitmap(src, dw, dh, true);
+            canvasBmp = Bitmap.createBitmap(canvasSize, canvasSize, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(canvasBmp);
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+            float left = (canvasSize - dw) / 2f;
+            float top = topMargin + (logoSize - dh) / 2f;
+            canvas.drawBitmap(scaled, left, top, paint);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            if (!canvasBmp.compress(Bitmap.CompressFormat.PNG, 100, out)) return iconPng;
+            byte[] bytes = out.toByteArray();
+            return bytes.length > 0 ? bytes : iconPng;
+        } catch (Throwable ignored) {
+            return iconPng;
+        } finally {
+            if (canvasBmp != null && !canvasBmp.isRecycled()) canvasBmp.recycle();
+            if (scaled != null && scaled != src && !scaled.isRecycled()) scaled.recycle();
+            if (src != null && !src.isRecycled()) src.recycle();
+        }
+    }
+
     private static byte[] normalizeIconPng(byte[] png) {
         if (png == null || png.length == 0) return null;
-        if (png.length <= MAX_RAW_ICON_BYTES) return png;
         Bitmap src = null;
         Bitmap scaled = null;
         try {
@@ -793,6 +772,9 @@ public final class ExpressPickupChannel {
             int h = src.getHeight();
             int maxSide = Math.max(w, h);
             if (maxSide <= 0) return null;
+            if (maxSide <= MAX_ICON_DIM && png.length <= MAX_RAW_ICON_BYTES) {
+                return png;
+            }
             int tw = maxSide > MAX_ICON_DIM ? Math.max(1, w * MAX_ICON_DIM / maxSide) : w;
             int th = maxSide > MAX_ICON_DIM ? Math.max(1, h * MAX_ICON_DIM / maxSide) : h;
             scaled = (tw == w && th == h) ? src : Bitmap.createScaledBitmap(src, tw, th, true);
